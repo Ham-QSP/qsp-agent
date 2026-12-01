@@ -2,6 +2,8 @@
 name = "qsp-agent"
 version = "0.1.0"
 edition = "2021"
+# webrtc 0.21 (rtc-mdns) needs Rust 1.91
+rust-version = "1.91"
 
 [[bin]]
 name = "qspd"
@@ -18,7 +20,11 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 toml = "1.1"
 thiserror = "2.0"
-webrtc = "0.17"
+webrtc = "0.21"
+# Types used by the webrtc 0.21 API that it does not re-export (Sample, codecs, track encodings)
+rtc = { version = "0.21", default-features = false }
+# Required to implement webrtc::peer_connection::PeerConnectionEventHandler
+async-trait = "0.1"
 anyhow = "1.0"
 bytes = "1.11"
 chrono = "0.4"
@@ -35,6 +41,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 qsp-proto-files = { git = "https://github.com/ham-qsp/qsp-proto-files.git", tag = "v0.1.8" }
 
 hamlib = { path = "../lib-hamlib" }
+
+[dev-dependencies]
+# webrtc 0.17 enabled these tokio features, 0.21 does not: #[tokio::test] and tokio::select! in tests
+tokio = { version = "1.52", features = ["macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tracing-journald = "0.3"

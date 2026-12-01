@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM --platform=$TARGETPLATFORM rust:1.88-bookworm AS builder
+FROM --platform=$TARGETPLATFORM rust:1.91-bookworm AS builder
 
 ARG BUILD_VERSION_OVERRIDE=""
 

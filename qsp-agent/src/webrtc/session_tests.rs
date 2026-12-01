@@ -1,0 +1,717 @@
+/*
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License,
+or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>
+ */
+
+//! End-to-end test of the agent WebRTC session: a real client peer connects
+//! to `WebrtcSession::create_session` over localhost (no ICE server), receives
+//! the audio track and talks to a dummy hamlib transceiver through the
+//! protobuf data channel.
+//!
+//! The client peer lives behind `TestClient`; the test functions do not use
+//! any type of the webrtc crate.
+
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use bytes::{Bytes, BytesMut};
+use flume::{Receiver, Sender};
+use prost::Message;
+use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentControlPayload;
+use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPayload;
+use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage as TransceiverPayload;
+use qsp_proto_files::qsp::message::v1::{
+    AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFrequencyMessage,
+};
+use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::Instant;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, RTCConfiguration, RTCIceGatheringState, RTCPeerConnectionState,
+    RTCSessionDescription, Registry,
+};
+use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+
+use crate::audio::AudioEncodedFrame;
+use crate::configuration::Configuration;
+use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
+use crate::webrtc::webrtc_session::WebrtcSession;
+use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
+
+/// Upper bound of every wait of a test.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Window in which a message that must not come is waited for.
+const QUIET: Duration = Duration::from_secs(1);
+
+const DUMMY_RIG_MODEL: u32 = 1;
+
+/// Hamlib has process-global state: tests using a transceiver run serially.
+async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
+    static HAMLIB_TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+    HAMLIB_TEST_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .await
+}
+
+fn dummy_transceiver() -> Arc<TransceiverManager> {
+    let configuration: Configuration = toml::from_str(&format!(
+        r#"
+        name = "test agent"
+        description = "session test"
+
+        [signaling_server]
+        url = "ws://localhost:1/server/session"
+        agentId = "test"
+        agentSecret = "test"
+
+        [transceiver]
+        model = {DUMMY_RIG_MODEL}
+        statePollingInterval = 100
+        "#
+    ))
+    .expect("valid test configuration");
+
+    TransceiverManager::new(configuration).expect("dummy transceiver")
+}
+
+/// Starts an agent session (no ICE server) connected to a test client.
+async fn start_session() -> (
+    WebrtcSession,
+    TestClient,
+    Sender<AudioEncodedFrame>,
+    Arc<TransceiverManager>,
+) {
+    let transceiver = dummy_transceiver();
+    let (frame_sender, frame_receiver) = flume::unbounded();
+    let agent_transceiver = transceiver.clone();
+
+    let (client, session) = TestClient::connect(|offer| async move {
+        let session =
+            WebrtcSession::create_session(offer, frame_receiver, agent_transceiver, Vec::new())
+                .await?;
+        let agent_sdp = session.agent_sdp.as_ref().clone();
+        Ok((session, agent_sdp))
+    })
+    .await;
+
+    (session, client, frame_sender, transceiver)
+}
+
+fn hello() -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Agent(AgentMessage {
+            agent_message: Some(AgentPayload::Hello(HelloCommand {
+                protocol_version_major: 0,
+                protocol_version_minor: 1,
+            })),
+        })),
+    }
+}
+
+fn frequency(frequency: u64) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::FrequencyMessage(TrxFrequencyMessage {
+                vfo_id: 0,
+                frequency,
+            })),
+        })),
+    }
+}
+
+fn frame(value: u8) -> AudioEncodedFrame {
+    AudioEncodedFrame {
+        bytes: Bytes::from(vec![value; 40]),
+        duration: Duration::from_millis(20),
+    }
+}
+
+fn as_frequency(message: &AgentControlMessage) -> Option<u64> {
+    match &message.message {
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::FrequencyMessage(frequency)),
+        })) => Some(frequency.frequency),
+        _ => None,
+    }
+}
+
+/// Waits for the next message, `None` when nothing comes within `timeout`.
+async fn next_message(client: &TestClient, timeout: Duration) -> Option<AgentControlMessage> {
+    tokio::time::timeout(timeout, client.messages.recv_async())
+        .await
+        .ok()
+        .and_then(|message| message.ok())
+}
+
+/// Reads messages until the transceiver capabilities arrive and returns them
+/// together with the messages received before.
+async fn read_until_capabilities(
+    client: &TestClient,
+) -> (
+    qsp_proto_files::qsp::message::v1::TrxCapabilitiesMessage,
+    Vec<AgentControlMessage>,
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut before = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .expect("transceiver capabilities within TIMEOUT");
+        match message.message {
+            Some(AgentControlPayload::Transceiver(TransceiverMessage {
+                transceiver_message: Some(TransceiverPayload::TrxCapabilitiesMessage(caps)),
+            })) => return (caps, before),
+            _ => before.push(message),
+        }
+    }
+}
+
+#[tokio::test]
+async fn audio_frames_reach_the_client() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    let expected: Vec<Vec<u8>> = vec![vec![1; 40], vec![2; 40], vec![3; 40]];
+    let mut received: Vec<Vec<u8>> = Vec::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    let mut next_value = 0u8;
+    let deadline = tokio::time::sleep(TIMEOUT);
+    tokio::pin!(deadline);
+
+    while received.len() < expected.len() {
+        tokio::select! {
+            _ = ticker.tick() => {
+                frames.send(frame(next_value % 3 + 1)).unwrap();
+                next_value = next_value.wrapping_add(1);
+            }
+            payload = client.audio_payloads.recv_async() => {
+                let payload = payload.expect("audio stream open").to_vec();
+                if received.last() != Some(&payload) {
+                    received.push(payload);
+                }
+            }
+            _ = &mut deadline => break,
+        }
+    }
+
+    // The cycle may start anywhere (first packets can be lost while the track
+    // becomes writable), but the payloads and their order must be preserved.
+    let rotations: Vec<Vec<Vec<u8>>> = (0..expected.len())
+        .map(|start| {
+            (0..expected.len())
+                .map(|i| expected[(start + i) % expected.len()].clone())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rotations.contains(&received),
+        "received {received:?} is not a rotation of {expected:?}"
+    );
+}
+
+#[tokio::test]
+async fn hello_returns_the_transceiver_capabilities() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    let expected = transceiver.get_caps();
+    assert_eq!(capabilities.rig_model, DUMMY_RIG_MODEL);
+    assert_eq!(capabilities.model_name, expected.model_name);
+}
+
+#[tokio::test]
+async fn a_frequency_command_after_hello_comes_back_as_a_frequency_update() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(frequency(14_074_000)).await;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(&client, remaining)
+            .await
+            .expect("frequency update 14_074_000 within TIMEOUT");
+        if as_frequency(&message) == Some(14_074_000) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_command_before_hello_is_ignored() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(frequency(7_074_000)).await;
+    assert!(
+        next_message(&client, QUIET).await.is_none(),
+        "no message expected before hello"
+    );
+
+    client.send(hello()).await;
+    let (_, before_capabilities) = read_until_capabilities(&client).await;
+    assert!(before_capabilities
+        .iter()
+        .all(|message| as_frequency(message) != Some(7_074_000)));
+
+    let quiet_end = Instant::now() + QUIET;
+    while let Some(message) =
+        next_message(&client, quiet_end.saturating_duration_since(Instant::now())).await
+    {
+        assert_ne!(as_frequency(&message), Some(7_074_000));
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_offer_is_an_error() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (_frames, frame_receiver) = flume::unbounded();
+
+    let result =
+        WebrtcSession::create_session("not an sdp".into(), frame_receiver, transceiver, Vec::new())
+            .await;
+
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn deleting_a_session_closes_its_peer_connection() {
+    let _guard = hamlib_test_guard().await;
+    let (session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    drop(session);
+
+    assert!(
+        client.wait_peer_connection_down(TIMEOUT).await,
+        "client peer connection Disconnected, Failed or Closed within TIMEOUT"
+    );
+}
+
+/// Opus payload type of the client offer, other than the agent default (111).
+const CLIENT_OPUS_PAYLOAD_TYPE: u8 = 109;
+
+#[tokio::test]
+async fn audio_uses_the_opus_payload_type_of_the_offer() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (frames, frame_receiver) = flume::unbounded();
+    let (client, _session) = TestClient::connect_with_opus_payload_type(
+        Some(CLIENT_OPUS_PAYLOAD_TYPE),
+        |offer| async move {
+            let session =
+                WebrtcSession::create_session(offer, frame_receiver, transceiver, Vec::new())
+                    .await?;
+            let agent_sdp = session.agent_sdp.as_ref().clone();
+            Ok((session, agent_sdp))
+        },
+    )
+    .await;
+    client.wait_data_channel_open().await;
+
+    assert_eq!(
+        client.answer_opus_payload_type(),
+        Some(CLIENT_OPUS_PAYLOAD_TYPE),
+        "answer SDP Opus rtpmap"
+    );
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    let deadline = tokio::time::sleep(TIMEOUT);
+    tokio::pin!(deadline);
+    let received = loop {
+        tokio::select! {
+            _ = ticker.tick() => frames.send(frame(1)).unwrap(),
+            payload = client.audio_payloads.recv_async() => break payload.is_ok(),
+            _ = &mut deadline => break false,
+        }
+    };
+    assert!(received, "audio frames within TIMEOUT");
+    assert_eq!(
+        client.last_audio_payload_type(),
+        client.answer_opus_payload_type(),
+        "RTP payload type of the audio sender"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_session_releases_its_peer_connection() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (frames, frame_receiver) = flume::unbounded::<AudioEncodedFrame>();
+    // The transceiver manager also holds itself (state polling thread).
+    let references_before = Arc::strong_count(&transceiver);
+
+    let result = WebrtcSession::create_session(
+        "not an sdp".into(),
+        frame_receiver,
+        transceiver.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert!(result.is_err());
+
+    // The connection event handler holds the transceiver manager and the
+    // audio sender holds the frame receiver: both are released once the
+    // peer connection is closed and its driver stopped.
+    let deadline = Instant::now() + TIMEOUT;
+    while (Arc::strong_count(&transceiver) > references_before || frames.receiver_count() > 0)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&transceiver),
+        references_before,
+        "event handler released"
+    );
+    assert_eq!(frames.receiver_count(), 0, "audio sender ended");
+}
+
+/// Upper bound of the answer when an ICE server never answers (the signaling
+/// server waits 10 s for it).
+const ANSWER_WITH_SILENT_ICE_SERVER: Duration = Duration::from_secs(7);
+
+#[tokio::test]
+async fn the_answer_does_not_wait_for_an_ice_server_that_never_answers() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (_frames, frame_receiver) = flume::unbounded();
+    // A STUN server that receives the requests and never answers
+    let silent_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ice_server = format!("stun:{}", silent_server.local_addr().unwrap());
+
+    let (client, (elapsed, agent_sdp)) = TestClient::connect(|offer| async move {
+        let start = Instant::now();
+        let session =
+            WebrtcSession::create_session(offer, frame_receiver, transceiver, vec![ice_server])
+                .await?;
+        let elapsed = start.elapsed();
+        let agent_sdp = session.agent_sdp.as_ref().clone();
+        Ok(((elapsed, agent_sdp.clone()), agent_sdp))
+    })
+    .await;
+    drop(client);
+
+    assert!(
+        elapsed < ANSWER_WITH_SILENT_ICE_SERVER,
+        "answer after {elapsed:?}"
+    );
+    assert!(
+        agent_sdp
+            .lines()
+            .any(|line| line.starts_with("a=candidate:") && line.contains(" typ host")),
+        "answer with a host candidate"
+    );
+}
+
+#[tokio::test]
+async fn the_session_manager_returns_an_error_for_an_invalid_offer() {
+    let _guard = hamlib_test_guard().await;
+    let (_frames, frame_receiver) = flume::unbounded();
+    let manager = WebrtcSessionManager::with_audio_receiver(frame_receiver, dummy_transceiver());
+
+    let result = manager.add_session("not an sdp".into()).await;
+
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn a_deleted_session_releases_its_transceiver_event_loop() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    // The transceiver manager also holds itself (state polling thread).
+    let references_before = Arc::strong_count(&transceiver);
+    let (_frames, frame_receiver) = flume::unbounded();
+    let agent_transceiver = transceiver.clone();
+    let (client, session) = TestClient::connect(|offer| async move {
+        let session =
+            WebrtcSession::create_session(offer, frame_receiver, agent_transceiver, Vec::new())
+                .await?;
+        let agent_sdp = session.agent_sdp.as_ref().clone();
+        Ok((session, agent_sdp))
+    })
+    .await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    read_until_capabilities(&client).await;
+
+    drop(session);
+
+    // State changes make the event loop of the session send on its closed channel
+    let deadline = Instant::now() + TIMEOUT;
+    let mut frequency = 14_000_000;
+    while Arc::strong_count(&transceiver) > references_before && Instant::now() < deadline {
+        frequency += 1_000;
+        transceiver.set_frequency(0, frequency);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&transceiver),
+        references_before,
+        "session event handler and event loop released"
+    );
+}
+
+/// The browser side of the session: a WebRTC client peer exposing channels.
+struct TestClient {
+    peer_connection: Arc<dyn PeerConnection>,
+    data_channel: Arc<dyn DataChannel>,
+    data_channel_open: tokio::sync::watch::Receiver<bool>,
+    peer_connection_state: tokio::sync::watch::Receiver<RTCPeerConnectionState>,
+    /// RTP payloads of the received audio track.
+    audio_payloads: Receiver<Bytes>,
+    /// RTP payload type of the last received audio packet.
+    last_audio_payload_type: Arc<std::sync::Mutex<Option<u8>>>,
+    /// Answer SDP of the agent.
+    answer_sdp: String,
+    /// Decoded messages received on the data channel.
+    messages: Receiver<AgentControlMessage>,
+}
+
+/// Events of the client peer connection.
+struct TestClientHandler {
+    gathering_complete: Arc<tokio::sync::Notify>,
+    peer_connection_state: tokio::sync::watch::Sender<RTCPeerConnectionState>,
+    audio_sender: Sender<Bytes>,
+    last_audio_payload_type: Arc<std::sync::Mutex<Option<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for TestClientHandler {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gathering_complete.notify_one();
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        let _ = self.peer_connection_state.send(state);
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let audio_sender = self.audio_sender.clone();
+        let last_audio_payload_type = self.last_audio_payload_type.clone();
+        tokio::spawn(async move {
+            while let Some(event) = track.poll().await {
+                if let TrackRemoteEvent::OnRtpPacket(packet) = event {
+                    *last_audio_payload_type.lock().unwrap() = Some(packet.header.payload_type);
+                    if audio_sender.send(packet.payload).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl TestClient {
+    /// Creates the client offer, hands it to `agent` which returns whatever it
+    /// created together with its answer SDP, and applies this answer.
+    async fn connect<T, Fut>(agent: impl FnOnce(String) -> Fut) -> (TestClient, T)
+    where
+        Fut: Future<Output = Result<(T, String)>>,
+    {
+        Self::connect_with_opus_payload_type(None, agent).await
+    }
+
+    /// `connect`, with the client offering only Opus under `opus_payload_type`
+    /// when given (default codecs otherwise).
+    async fn connect_with_opus_payload_type<T, Fut>(
+        opus_payload_type: Option<u8>,
+        agent: impl FnOnce(String) -> Fut,
+    ) -> (TestClient, T)
+    where
+        Fut: Future<Output = Result<(T, String)>>,
+    {
+        let mut media_engine = MediaEngine::default();
+        match opus_payload_type {
+            None => media_engine.register_default_codecs().unwrap(),
+            Some(payload_type) => media_engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        rtp_codec: RTCRtpCodec {
+                            mime_type: MIME_TYPE_OPUS.to_owned(),
+                            clock_rate: 48000,
+                            channels: 2,
+                            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                            rtcp_feedback: vec![],
+                        },
+                        payload_type,
+                    },
+                    RtpCodecKind::Audio,
+                )
+                .unwrap(),
+        }
+        let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
+
+        let (audio_sender, audio_payloads) = flume::unbounded();
+        let (state_sender, peer_connection_state) =
+            tokio::sync::watch::channel(RTCPeerConnectionState::New);
+        let gathering_complete = Arc::new(tokio::sync::Notify::new());
+        let last_audio_payload_type = Arc::new(std::sync::Mutex::new(None));
+        let handler = Arc::new(TestClientHandler {
+            gathering_complete: gathering_complete.clone(),
+            peer_connection_state: state_sender,
+            audio_sender,
+            last_audio_payload_type: last_audio_payload_type.clone(),
+        });
+
+        let peer_connection: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(RTCConfiguration::default())
+                .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
+                .with_handler(handler)
+                .with_udp_addrs(vec!["0.0.0.0:0"])
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        peer_connection
+            .add_transceiver_from_kind(
+                RtpCodecKind::Audio,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let data_channel = peer_connection
+            .create_data_channel("qsp-control", None)
+            .await
+            .unwrap();
+        let (open_sender, data_channel_open) = tokio::sync::watch::channel(false);
+        let (message_sender, messages) = flume::unbounded();
+        let events = data_channel.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.poll().await {
+                match event {
+                    DataChannelEvent::OnOpen => {
+                        let _ = open_sender.send(true);
+                    }
+                    DataChannelEvent::OnMessage(message) => {
+                        if let Ok(message) = AgentControlMessage::decode(message.data) {
+                            let _ = message_sender.send(message);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // No trickle ICE: the offer is handed over once gathering is complete
+        let offer = peer_connection.create_offer(None).await.unwrap();
+        peer_connection.set_local_description(offer).await.unwrap();
+        gathering_complete.notified().await;
+        let offer_sdp = peer_connection.local_description().await.unwrap().sdp;
+
+        let (agent_value, agent_sdp) = agent(offer_sdp).await.expect("agent session");
+        peer_connection
+            .set_remote_description(RTCSessionDescription::answer(agent_sdp.clone()).unwrap())
+            .await
+            .unwrap();
+
+        (
+            TestClient {
+                peer_connection,
+                data_channel,
+                data_channel_open,
+                peer_connection_state,
+                audio_payloads,
+                last_audio_payload_type,
+                answer_sdp: agent_sdp,
+                messages,
+            },
+            agent_value,
+        )
+    }
+
+    async fn send(&self, message: AgentControlMessage) {
+        let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+        self.data_channel.send(bytes).await.unwrap();
+    }
+
+    async fn wait_data_channel_open(&self) {
+        let mut open = self.data_channel_open.clone();
+        tokio::time::timeout(TIMEOUT, open.wait_for(|open| *open))
+            .await
+            .expect("data channel open within TIMEOUT")
+            .unwrap();
+    }
+
+    /// RTP payload type of the last received audio packet.
+    fn last_audio_payload_type(&self) -> Option<u8> {
+        *self.last_audio_payload_type.lock().unwrap()
+    }
+
+    /// Payload type of the Opus rtpmap in the agent answer.
+    fn answer_opus_payload_type(&self) -> Option<u8> {
+        self.answer_sdp.lines().find_map(|line| {
+            let (payload_type, codec) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+            codec
+                .to_ascii_lowercase()
+                .starts_with("opus/")
+                .then(|| payload_type.parse().ok())?
+        })
+    }
+
+    /// Whether the client peer connection becomes Disconnected, Failed or
+    /// Closed within `timeout`.
+    async fn wait_peer_connection_down(&self, timeout: Duration) -> bool {
+        let mut state = self.peer_connection_state.clone();
+        tokio::time::timeout(
+            timeout,
+            state.wait_for(|state| {
+                matches!(
+                    state,
+                    RTCPeerConnectionState::Disconnected
+                        | RTCPeerConnectionState::Failed
+                        | RTCPeerConnectionState::Closed
+                )
+            }),
+        )
+        .await
+        .is_ok_and(|state| state.is_ok())
+    }
+}
+
+impl Drop for TestClient {
+    fn drop(&mut self) {
+        let peer_connection = self.peer_connection.clone();
+        tokio::spawn(async move {
+            let _ = peer_connection.close().await;
+        });
+    }
+}

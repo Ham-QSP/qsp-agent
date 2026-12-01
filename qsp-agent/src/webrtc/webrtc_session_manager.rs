@@ -24,6 +24,8 @@ use crate::hardware::audio_io::AudioSessionManager;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::webrtc::webrtc_session::WebrtcSession;
 
+const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
+
 pub struct WebrtcSessionManager {
     sessions: Mutex<Vec<WebrtcSession>>,
     encoded_receiver: Receiver<AudioEncodedFrame>,
@@ -44,14 +46,28 @@ impl WebrtcSessionManager {
         }
     }
 
+    /// A manager reading the given encoded audio (no audio device).
+    #[cfg(test)]
+    pub(crate) fn with_audio_receiver(
+        encoded_receiver: Receiver<AudioEncodedFrame>,
+        transceiver_manager: Arc<TransceiverManager>,
+    ) -> Self {
+        Self {
+            sessions: Mutex::new(Vec::new()),
+            _session_manager: Arc::new(Mutex::new(AudioSessionManager::new())),
+            encoded_receiver,
+            transceiver_manager,
+        }
+    }
+
     pub async fn add_session(&self, client_sdp: String) -> Result<(Box<String>, Arc<String>)> {
         let session = WebrtcSession::create_session(
             client_sdp,
             self.encoded_receiver.clone(),
             self.transceiver_manager.clone(),
+            vec![STUN_SERVERS.to_owned()],
         )
-        .await
-        .expect("Start RTC session failed");
+        .await?;
         let mut sessions = self.sessions.lock().unwrap();
         let uuid = session.agent_rtc_uuid.clone();
         let agent_sdp = Box::new(session.agent_sdp.as_ref().clone());

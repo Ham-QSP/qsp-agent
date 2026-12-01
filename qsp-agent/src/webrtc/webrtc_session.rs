@@ -15,41 +15,132 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use flume::Receiver;
 use prost::Message;
 use qsp_proto_files::qsp::message::v1::AgentControlMessage;
+use rtc::media::Sample;
+use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
 use tokio::sync::Notify;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_OPUS};
-use webrtc::api::APIBuilder;
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::interceptor::registry::Registry;
-use webrtc::media::Sample;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
-use webrtc::track::track_local::TrackLocal;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::MediaStreamTrack;
+use webrtc::peer_connection::{
+    register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceConnectionState,
+    RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
+};
 
 use crate::audio::AudioEncodedFrame;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::webrtc::command_session::CommandSession;
 
+/// Upper bound of the ICE gathering before the answer is returned.
+const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct WebrtcSession {
     pub agent_rtc_uuid: Arc<String>,
-    peer_rtc_connection: Option<Arc<RTCPeerConnection>>,
+    peer_rtc_connection: Option<Arc<dyn PeerConnection>>,
     encoded_receiver: Receiver<AudioEncodedFrame>,
     command_session: Arc<Mutex<Option<CommandSession>>>,
     pub agent_sdp: Arc<String>,
+    audio_start: Arc<Notify>,
+    connected: Arc<AtomicBool>,
+}
+
+/// Receives the events of the agent peer connection (the callbacks of webrtc 0.17).
+struct SessionEventHandler {
+    /// Wakes the audio sender once the ICE connection is established.
+    audio_start: Arc<Notify>,
+    /// Cleared when the peer connection fails, stops the audio sender.
+    connected: Arc<AtomicBool>,
+    /// Signalled (with a stored permit) once ICE gathering is complete.
+    gathering_complete: Arc<Notify>,
+    command_session_store: Arc<Mutex<Option<CommandSession>>>,
+    transceiver_manager: Arc<TransceiverManager>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for SessionEventHandler {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gathering_complete.notify_one();
+        }
+    }
+
+    // This will notify you when the peer has connected/disconnected
+    async fn on_ice_connection_state_change(&self, connection_state: RTCIceConnectionState) {
+        info!("Ice Connection State has changed {}", connection_state);
+        if connection_state == RTCIceConnectionState::Connected {
+            self.audio_start.notify_waiters();
+        }
+    }
+
+    async fn on_connection_state_change(&self, s: RTCPeerConnectionState) {
+        debug!("Peer Connection State has changed: {}", s);
+        // Wait until PeerConnection has had no network activity for 30 seconds or another failure. It may be reconnected using an ICE Restart.
+        // Use webrtc.PeerConnectionStateDisconnected if you are interested in detecting faster timeout.
+        // Note that the PeerConnection may come back from PeerConnectionStateDisconnected.
+        if s == RTCPeerConnectionState::Failed {
+            info!("Peer Connection has gone to failed exiting");
+            self.connected.store(false, Ordering::Relaxed);
+        }
+    }
+
+    async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
+        let d_id = data_channel.id();
+        *self.command_session_store.lock().unwrap() = Some(CommandSession::new(
+            data_channel.clone(),
+            self.transceiver_manager.clone(),
+        ));
+        let command_session = Arc::clone(&self.command_session_store);
+
+        // Callbacks run on the peer connection driver: the channel is read in its own task.
+        // Messages of the channel are handled one after the other, in order.
+        let _ = tokio::task::Builder::new()
+            .name("DataChannel reader")
+            .spawn(async move {
+                let d_label = data_channel.label().await.unwrap_or_default();
+                debug!("New DataChannel {d_label} {d_id}");
+                while let Some(event) = data_channel.poll().await {
+                    match event {
+                        DataChannelEvent::OnOpen => {
+                            debug!("Data channel '{d_label}'-'{d_id}' open. ");
+                        }
+                        DataChannelEvent::OnClose => {
+                            debug!("Data channel closed");
+                            break;
+                        }
+                        // Register protobuf message handling
+                        DataChannelEvent::OnMessage(msg) => {
+                            match AgentControlMessage::decode(msg.data) {
+                                Ok(message) => {
+                                    if let Some(command_session) =
+                                        command_session.lock().unwrap().as_mut()
+                                    {
+                                        command_session.command_received(&message);
+                                    }
+                                }
+                                Err(error) => {
+                                    error!(
+                                        "Failed to decode AgentControlMessage from DataChannel '{d_label}': {error}"
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+    }
 }
 
 impl WebrtcSession {
@@ -57,6 +148,7 @@ impl WebrtcSession {
         client_sdp: String,
         encoded_receiver: Receiver<AudioEncodedFrame>,
         transceiver_manager: Arc<TransceiverManager>,
+        ice_server_urls: Vec<String>,
     ) -> Result<WebrtcSession> {
         debug!("Starting webRTC session");
         // Create a MediaEngine object to configure the supported codec
@@ -65,73 +157,89 @@ impl WebrtcSession {
         m.register_default_codecs()?;
 
         // Create a InterceptorRegistry. This is the user configurable RTP/RTCP Pipeline.
-        // This provides NACKs, RTCP Reports and other features. If you use `webrtc.NewPeerConnection`
-        // this is enabled by default. If you are manually managing You MUST create a InterceptorRegistry
-        // for each PeerConnection.
-        let mut registry = Registry::new();
-
-        // Use the default set of Interceptors
-        registry = register_default_interceptors(registry, &mut m)?;
-
-        // Create the API object with the MediaEngine
-        let api = APIBuilder::new()
-            .with_media_engine(m)
-            .with_interceptor_registry(registry)
-            .build();
+        // This provides NACKs, RTCP Reports and other features.
+        let registry = register_default_interceptors(Registry::new(), &mut m)?;
 
         // Prepare the configuration
-        let rtc_config = RTCConfiguration {
-            ice_servers: vec![RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
+        let rtc_config = RTCConfigurationBuilder::new()
+            .with_ice_servers(if ice_server_urls.is_empty() {
+                vec![]
+            } else {
+                vec![RTCIceServer {
+                    urls: ice_server_urls,
+                    ..Default::default()
+                }]
+            })
+            .build();
+
+        let audio_start = Arc::new(Notify::new());
+        let connected = Arc::new(AtomicBool::new(true));
+        let gathering_complete = Arc::new(Notify::new());
+        let command_session = Arc::new(Mutex::new(None));
+        let handler = Arc::new(SessionEventHandler {
+            audio_start: audio_start.clone(),
+            connected: connected.clone(),
+            gathering_complete: gathering_complete.clone(),
+            command_session_store: Arc::clone(&command_session),
+            transceiver_manager,
+        });
 
         // Create a new RTCPeerConnection
-        let peer_connection = Arc::new(api.new_peer_connection(rtc_config).await?);
+        let peer_connection: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(rtc_config)
+                .with_media_engine(m)
+                .with_interceptor_registry(registry)
+                .with_handler(handler)
+                .with_udp_addrs(vec!["0.0.0.0:0"])
+                .build()
+                .await?,
+        );
         debug!("RTC peer connection created");
 
-        let notify_tx = Arc::new(Notify::new());
-        let notify_audio = notify_tx.clone();
+        // The sockets are bound: from here on, an error or a cancellation drops this
+        // session, which closes the peer connection and stops the audio sender.
+        let mut session = WebrtcSession {
+            agent_rtc_uuid: Arc::new(Uuid::new_v4().to_string()),
+            peer_rtc_connection: Some(peer_connection.clone()),
+            encoded_receiver: encoded_receiver.clone(),
+            command_session,
+            agent_sdp: Arc::new(String::new()),
+            audio_start: audio_start.clone(),
+            connected: connected.clone(),
+        };
 
         // Create a audio track
+        let audio_ssrc = Uuid::new_v4().as_u128() as u32;
         let audio_track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_OPUS.to_owned(),
-                //channels: 1,
-                ..Default::default()
-            },
-            "audio".to_owned(),
-            "webrtc-rs".to_owned(),
-        ));
+            Instant::now(),
+            MediaStreamTrack::new(
+                "webrtc-rs".to_owned(),
+                "audio".to_owned(),
+                "audio".to_owned(),
+                RtpCodecKind::Audio,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(audio_ssrc),
+                        ..Default::default()
+                    },
+                    codec: RTCRtpCodec {
+                        mime_type: MIME_TYPE_OPUS.to_owned(),
+                        clock_rate: 48000,
+                        channels: 2,
+                        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                        rtcp_feedback: vec![],
+                    },
+                    ..Default::default()
+                }],
+            ),
+        )?);
 
         // Add this newly created track to the PeerConnection
+        // (RTCP is read by the interceptors of the peer connection driver)
         let rtp_sender = peer_connection
-            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal>)
             .await?;
-
-        let connected = Arc::new(AtomicBool::new(true));
-        // Read incoming RTCP packets
-        // Before these packets are returned they are processed by interceptors. For things
-        // like NACK this needs to be called.
-        let connected_rtcp_reader = connected.clone();
-        let _ = tokio::task::Builder::new()
-            .name("RTCP Reader")
-            .spawn(async move {
-                let mut rtcp_buf = vec![0u8; 1500];
-                debug!("Start thread: RTCP reader");
-                while connected_rtcp_reader.load(Ordering::Relaxed) {
-                    match rtp_sender.read(&mut rtcp_buf).await {
-                        Ok(_size) => {}
-                        Err(e) => {
-                            error!("RTCP send thread error: {}", e);
-                            break;
-                        }
-                    }
-                }
-                debug!("End thread: RTCP reader");
-            });
 
         // SENDER
         let connected_sender = connected.clone();
@@ -140,18 +248,36 @@ impl WebrtcSession {
             .name("Audio sender")
             .spawn(async move {
                 // Wait for connection established
-                let _ = notify_audio.notified().await;
+                let _ = audio_start.notified().await;
+                if !connected_sender.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+
+                // The payload type negotiated for the (single) codec of the sender
+                let payload_type = rtp_sender
+                    .get_parameters()
+                    .await?
+                    .rtp_parameters
+                    .codecs
+                    .first()
+                    .map(|codec| codec.payload_type)
+                    .ok_or_else(|| anyhow!("audio sender has no negotiated codec"))?;
 
                 debug!("Start thread : Send the audio from the encoder");
                 while connected_sender.load(Ordering::Relaxed) {
                     match audio_receiver.recv_async().await {
                         Ok(frame) => {
                             audio_track
-                                .write_sample(&Sample {
-                                    data: frame.bytes,
-                                    duration: frame.duration,
-                                    ..Default::default()
-                                })
+                                .write_sample(
+                                    audio_ssrc,
+                                    payload_type,
+                                    &Sample {
+                                        data: frame.bytes,
+                                        duration: frame.duration,
+                                        ..Sample::new(Instant::now())
+                                    },
+                                    &[],
+                                )
                                 .await?;
                         }
                         Err(_) => {
@@ -166,45 +292,6 @@ impl WebrtcSession {
 
         debug!("Audio track created");
 
-        // Set the handler for ICE connection state
-        // This will notify you when the peer has connected/disconnected
-        peer_connection.on_ice_connection_state_change(Box::new(
-            move |connection_state: RTCIceConnectionState| {
-                info!("Ice Connection State has changed {}", connection_state);
-                if connection_state == RTCIceConnectionState::Connected {
-                    notify_tx.notify_waiters();
-                }
-                Box::pin(async {})
-            },
-        ));
-
-        // Set the handler for Peer connection state
-        // This will notify you when the peer has connected/disconnected
-        let connected_store = connected.clone();
-        peer_connection.on_peer_connection_state_change(Box::new(
-            move |s: RTCPeerConnectionState| {
-                debug!("Peer Connection State has changed: {}", s);
-                // Remove session
-                // Wait until PeerConnection has had no network activity for 30 seconds or another failure. It may be reconnected using an ICE Restart.
-                // Use webrtc.PeerConnectionStateDisconnected if you are interested in detecting faster timeout.
-                // Note that the PeerConnection may come back from PeerConnectionStateDisconnected.
-                info!("Peer Connection has gone to failed exiting");
-                if s == RTCPeerConnectionState::Failed {
-                    // let _ = done_tx.try_send(());
-                    connected_store.store(false, Ordering::Relaxed);
-                }
-
-                Box::pin(async {})
-            },
-        ));
-
-        let command_session = Arc::new(Mutex::new(None));
-        Self::register_data_channel_handler(
-            &peer_connection,
-            Arc::clone(&command_session),
-            transceiver_manager,
-        );
-
         // Wait for the offer to be pasted
         let offer = RTCSessionDescription::offer(client_sdp)?;
         debug!("client SDP offer created");
@@ -216,9 +303,6 @@ impl WebrtcSession {
         let answer = peer_connection.create_answer(None).await?;
         debug!("RTC answer created");
 
-        // Create channel that is blocked until ICE Gathering is complete
-        let mut gather_complete = peer_connection.gathering_complete_promise().await;
-
         // Sets the LocalDescription, and starts our UDP listeners
         peer_connection.set_local_description(answer).await?;
         debug!("Local description set");
@@ -227,8 +311,20 @@ impl WebrtcSession {
         // we do this because we only can exchange one signaling message
         // in a production application you should exchange ICE Candidates via OnICECandidate
         //TODO Check this comment about OnIceCandidate
-        let _ = gather_complete.recv().await;
-        debug!("ICE gathering complete");
+        // Bounded like webrtc 0.17 (5 s STUN gathering): an ICE server that never answers
+        // must not delay the answer past the signaling server timeout (10 s). The local
+        // description then holds the candidates gathered so far.
+        if tokio::time::timeout(ICE_GATHERING_TIMEOUT, gathering_complete.notified())
+            .await
+            .is_ok()
+        {
+            debug!("ICE gathering complete");
+        } else {
+            warn!(
+                "ICE gathering not complete after {:?}, answering with the candidates gathered so far",
+                ICE_GATHERING_TIMEOUT
+            );
+        }
 
         let mut agent_sdp: Option<String> = Option::None;
         // Get the answer to return to the server, then to the browser
@@ -238,61 +334,37 @@ impl WebrtcSession {
             error!("generate local_description failed!");
         }
 
-        let session = WebrtcSession {
-            agent_rtc_uuid: Arc::new(Uuid::new_v4().to_string()),
-            peer_rtc_connection: Some(peer_connection),
-            encoded_receiver,
-            command_session,
-            agent_sdp: Arc::new(agent_sdp.unwrap()),
-        };
+        session.agent_sdp =
+            Arc::new(agent_sdp.ok_or_else(|| anyhow!("local description unavailable"))?);
         Ok(session)
     }
+}
 
-    fn register_data_channel_handler(
-        peer_connection: &Arc<RTCPeerConnection>,
-        command_session_store: Arc<Mutex<Option<CommandSession>>>,
-        transceiver_manager: Arc<TransceiverManager>,
-    ) {
-        peer_connection.on_data_channel(Box::new(move |data_channel: Arc<RTCDataChannel>| {
-            let d_label = data_channel.label().to_owned();
-            let d_id = data_channel.id();
-            debug!("New DataChannel {d_label} {d_id}");
-            *command_session_store.lock().unwrap() = Some(CommandSession::new(data_channel.clone(), transceiver_manager.clone()));
-            let command_session_for_messages = Arc::clone(&command_session_store);
-
-            Box::pin(async move {
-                let d_label2 = d_label.clone();
-                let d_id2 = d_id;
-                data_channel.on_close(Box::new(move || {
-                    debug!("Data channel closed");
-                    Box::pin(async {})
-                }));
-
-                data_channel.on_open(Box::new(move || {
-                    debug!("Data channel '{d_label2}'-'{d_id2}' open. ");
-
-                    Box::pin(async {})
-                }));
-
-                // Register protobuf message handling
-                let command_session = Arc::clone(&command_session_for_messages);
-                data_channel.on_message(Box::new(move |msg: DataChannelMessage| {
-                    match AgentControlMessage::decode(msg.data) {
-                        Ok(message) => {
-                            if let Some(command_session) = command_session.lock().unwrap().as_mut() {
-                                command_session.command_received(&message);
-                            }
-                        }
-                        Err(error) => {
-                            error!(
-                            "Failed to decode AgentControlMessage from DataChannel '{d_label}': {error}"
-                        );
-                        }
+impl Drop for WebrtcSession {
+    /// A dropped webrtc 0.21 peer connection keeps its driver and sockets running:
+    /// close it when the session is removed.
+    fn drop(&mut self) {
+        // Stop the audio sender, also when it still waits for the connection
+        // (stored permit: it may not be waiting yet).
+        self.connected.store(false, Ordering::Relaxed);
+        self.audio_start.notify_one();
+        // The event handler (owned by the connection) holds the command session, which
+        // holds the data channel (which refers to the connection): break this cycle.
+        if let Ok(mut command_session) = self.command_session.lock() {
+            command_session.take();
+        }
+        let Some(peer_connection) = self.peer_rtc_connection.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(error) = peer_connection.close().await {
+                        error!("Failed to close the peer connection: {error}");
                     }
-
-                    Box::pin(async {})
-                }));
-            })
-        }));
+                });
+            }
+            Err(_) => error!("No runtime to close the peer connection"),
+        }
     }
 }

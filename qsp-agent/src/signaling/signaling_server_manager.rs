@@ -179,7 +179,16 @@ impl SignalingServerManager {
             }
             AgentSocketMessage::ClientInitMessage { data, exchange_id } => {
                 info!("Received client init");
-                let (agent_sdp, uuid) = webrtc_session_manager.add_session(data.sdp).await?;
+                // The signaling protocol has no error reply to a client init (the server
+                // closes the agent connection on any agent error message): log and send
+                // nothing, the server times the exchange out.
+                let (agent_sdp, uuid) = match webrtc_session_manager.add_session(data.sdp).await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        error!("Failed to start the WebRTC session: {error}");
+                        return Ok(None);
+                    }
+                };
                 debug!(
                     "Client init complete. Send client init response with uuid={}",
                     uuid
