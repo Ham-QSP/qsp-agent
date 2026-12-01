@@ -49,6 +49,8 @@ pub struct WebrtcSession {
     encoded_receiver: Receiver<AudioEncodedFrame>,
     command_session: Arc<Mutex<Option<CommandSession>>>,
     pub agent_sdp: Arc<String>,
+    audio_start: Arc<Notify>,
+    connected: Arc<AtomicBool>,
 }
 
 /// Receives the events of the agent peer connection (the callbacks of webrtc 0.17).
@@ -192,6 +194,18 @@ impl WebrtcSession {
         );
         debug!("RTC peer connection created");
 
+        // The sockets are bound: from here on, an error or a cancellation drops this
+        // session, which closes the peer connection and stops the audio sender.
+        let mut session = WebrtcSession {
+            agent_rtc_uuid: Arc::new(Uuid::new_v4().to_string()),
+            peer_rtc_connection: Some(peer_connection.clone()),
+            encoded_receiver: encoded_receiver.clone(),
+            command_session,
+            agent_sdp: Arc::new(String::new()),
+            audio_start: audio_start.clone(),
+            connected: connected.clone(),
+        };
+
         // Create a audio track
         let audio_ssrc = Uuid::new_v4().as_u128() as u32;
         let audio_track = Arc::new(TrackLocalStaticSample::new(
@@ -232,6 +246,9 @@ impl WebrtcSession {
             .spawn(async move {
                 // Wait for connection established
                 let _ = audio_start.notified().await;
+                if !connected_sender.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
 
                 // The payload type negotiated for the (single) codec of the sender
                 let payload_type = rtp_sender
@@ -302,13 +319,8 @@ impl WebrtcSession {
             error!("generate local_description failed!");
         }
 
-        let session = WebrtcSession {
-            agent_rtc_uuid: Arc::new(Uuid::new_v4().to_string()),
-            peer_rtc_connection: Some(peer_connection),
-            encoded_receiver,
-            command_session,
-            agent_sdp: Arc::new(agent_sdp.ok_or_else(|| anyhow!("local description unavailable"))?),
-        };
+        session.agent_sdp =
+            Arc::new(agent_sdp.ok_or_else(|| anyhow!("local description unavailable"))?);
         Ok(session)
     }
 }
@@ -317,6 +329,10 @@ impl Drop for WebrtcSession {
     /// A dropped webrtc 0.21 peer connection keeps its driver and sockets running:
     /// close it when the session is removed.
     fn drop(&mut self) {
+        // Stop the audio sender, also when it still waits for the connection
+        // (stored permit: it may not be waiting yet).
+        self.connected.store(false, Ordering::Relaxed);
+        self.audio_start.notify_one();
         // The event handler (owned by the connection) holds the command session, which
         // holds the data channel (which refers to the connection): break this cycle.
         if let Ok(mut command_session) = self.command_session.lock() {

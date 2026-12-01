@@ -35,7 +35,8 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage a
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFrequencyMessage,
 };
-use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
+use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
@@ -315,6 +316,85 @@ async fn deleting_a_session_closes_its_peer_connection() {
     );
 }
 
+/// Opus payload type of the client offer, other than the agent default (111).
+const CLIENT_OPUS_PAYLOAD_TYPE: u8 = 109;
+
+#[tokio::test]
+async fn audio_uses_the_opus_payload_type_of_the_offer() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (frames, frame_receiver) = flume::unbounded();
+    let (client, _session) = TestClient::connect_with_opus_payload_type(
+        Some(CLIENT_OPUS_PAYLOAD_TYPE),
+        |offer| async move {
+            let session =
+                WebrtcSession::create_session(offer, frame_receiver, transceiver, Vec::new())
+                    .await?;
+            let agent_sdp = session.agent_sdp.as_ref().clone();
+            Ok((session, agent_sdp))
+        },
+    )
+    .await;
+    client.wait_data_channel_open().await;
+
+    assert_eq!(
+        client.answer_opus_payload_type(),
+        Some(CLIENT_OPUS_PAYLOAD_TYPE),
+        "answer SDP Opus rtpmap"
+    );
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    let deadline = tokio::time::sleep(TIMEOUT);
+    tokio::pin!(deadline);
+    let received = loop {
+        tokio::select! {
+            _ = ticker.tick() => frames.send(frame(1)).unwrap(),
+            payload = client.audio_payloads.recv_async() => break payload.is_ok(),
+            _ = &mut deadline => break false,
+        }
+    };
+    assert!(received, "audio frames within TIMEOUT");
+    assert_eq!(
+        client.last_audio_payload_type(),
+        client.answer_opus_payload_type(),
+        "RTP payload type of the audio sender"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_session_releases_its_peer_connection() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (frames, frame_receiver) = flume::unbounded::<AudioEncodedFrame>();
+    // The transceiver manager also holds itself (state polling thread).
+    let references_before = Arc::strong_count(&transceiver);
+
+    let result = WebrtcSession::create_session(
+        "not an sdp".into(),
+        frame_receiver,
+        transceiver.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert!(result.is_err());
+
+    // The connection event handler holds the transceiver manager and the
+    // audio sender holds the frame receiver: both are released once the
+    // peer connection is closed and its driver stopped.
+    let deadline = Instant::now() + TIMEOUT;
+    while (Arc::strong_count(&transceiver) > references_before || frames.receiver_count() > 0)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&transceiver),
+        references_before,
+        "event handler released"
+    );
+    assert_eq!(frames.receiver_count(), 0, "audio sender ended");
+}
+
 /// The browser side of the session: a WebRTC client peer exposing channels.
 struct TestClient {
     peer_connection: Arc<dyn PeerConnection>,
@@ -323,6 +403,10 @@ struct TestClient {
     peer_connection_state: tokio::sync::watch::Receiver<RTCPeerConnectionState>,
     /// RTP payloads of the received audio track.
     audio_payloads: Receiver<Bytes>,
+    /// RTP payload type of the last received audio packet.
+    last_audio_payload_type: Arc<std::sync::Mutex<Option<u8>>>,
+    /// Answer SDP of the agent.
+    answer_sdp: String,
     /// Decoded messages received on the data channel.
     messages: Receiver<AgentControlMessage>,
 }
@@ -332,6 +416,7 @@ struct TestClientHandler {
     gathering_complete: Arc<tokio::sync::Notify>,
     peer_connection_state: tokio::sync::watch::Sender<RTCPeerConnectionState>,
     audio_sender: Sender<Bytes>,
+    last_audio_payload_type: Arc<std::sync::Mutex<Option<u8>>>,
 }
 
 #[async_trait::async_trait]
@@ -348,9 +433,11 @@ impl PeerConnectionEventHandler for TestClientHandler {
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         let audio_sender = self.audio_sender.clone();
+        let last_audio_payload_type = self.last_audio_payload_type.clone();
         tokio::spawn(async move {
             while let Some(event) = track.poll().await {
                 if let TrackRemoteEvent::OnRtpPacket(packet) = event {
+                    *last_audio_payload_type.lock().unwrap() = Some(packet.header.payload_type);
                     if audio_sender.send(packet.payload).is_err() {
                         break;
                     }
@@ -367,18 +454,49 @@ impl TestClient {
     where
         Fut: Future<Output = Result<(T, String)>>,
     {
+        Self::connect_with_opus_payload_type(None, agent).await
+    }
+
+    /// `connect`, with the client offering only Opus under `opus_payload_type`
+    /// when given (default codecs otherwise).
+    async fn connect_with_opus_payload_type<T, Fut>(
+        opus_payload_type: Option<u8>,
+        agent: impl FnOnce(String) -> Fut,
+    ) -> (TestClient, T)
+    where
+        Fut: Future<Output = Result<(T, String)>>,
+    {
         let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs().unwrap();
+        match opus_payload_type {
+            None => media_engine.register_default_codecs().unwrap(),
+            Some(payload_type) => media_engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        rtp_codec: RTCRtpCodec {
+                            mime_type: MIME_TYPE_OPUS.to_owned(),
+                            clock_rate: 48000,
+                            channels: 2,
+                            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                            rtcp_feedback: vec![],
+                        },
+                        payload_type,
+                    },
+                    RtpCodecKind::Audio,
+                )
+                .unwrap(),
+        }
         let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
 
         let (audio_sender, audio_payloads) = flume::unbounded();
         let (state_sender, peer_connection_state) =
             tokio::sync::watch::channel(RTCPeerConnectionState::New);
         let gathering_complete = Arc::new(tokio::sync::Notify::new());
+        let last_audio_payload_type = Arc::new(std::sync::Mutex::new(None));
         let handler = Arc::new(TestClientHandler {
             gathering_complete: gathering_complete.clone(),
             peer_connection_state: state_sender,
             audio_sender,
+            last_audio_payload_type: last_audio_payload_type.clone(),
         });
 
         let peer_connection: Arc<dyn PeerConnection> = Arc::new(
@@ -435,7 +553,7 @@ impl TestClient {
 
         let (agent_value, agent_sdp) = agent(offer_sdp).await.expect("agent session");
         peer_connection
-            .set_remote_description(RTCSessionDescription::answer(agent_sdp).unwrap())
+            .set_remote_description(RTCSessionDescription::answer(agent_sdp.clone()).unwrap())
             .await
             .unwrap();
 
@@ -446,6 +564,8 @@ impl TestClient {
                 data_channel_open,
                 peer_connection_state,
                 audio_payloads,
+                last_audio_payload_type,
+                answer_sdp: agent_sdp,
                 messages,
             },
             agent_value,
@@ -463,6 +583,22 @@ impl TestClient {
             .await
             .expect("data channel open within TIMEOUT")
             .unwrap();
+    }
+
+    /// RTP payload type of the last received audio packet.
+    fn last_audio_payload_type(&self) -> Option<u8> {
+        *self.last_audio_payload_type.lock().unwrap()
+    }
+
+    /// Payload type of the Opus rtpmap in the agent answer.
+    fn answer_opus_payload_type(&self) -> Option<u8> {
+        self.answer_sdp.lines().find_map(|line| {
+            let (payload_type, codec) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+            codec
+                .to_ascii_lowercase()
+                .starts_with("opus/")
+                .then(|| payload_type.parse().ok())?
+        })
     }
 
     /// Whether the client peer connection becomes Disconnected, Failed or
