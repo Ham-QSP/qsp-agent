@@ -188,6 +188,12 @@ Example:
 RUST_LOG=debug ./target/debug/qspd --config ./config.toml
 ```
 
+The WebRTC core (`rtc` target) logs every packet written at debug level, so it is capped at `info` even when the configured level is `debug` or `trace`. To see its debug logs, set `RUST_LOG` explicitly:
+
+```bash
+RUST_LOG=debug,rtc=debug ./target/debug/qspd --config ./config.toml
+```
+
 ## Daemon Mode
 
 On Unix, the agent can detach itself with:

@@ -105,6 +105,8 @@ fn init_tracing(
         tracing_subscriber::EnvFilter::builder()
             .with_default_directive(default_log_directive(log_level))
             .from_env_lossy()
+            // The WebRTC core logs every packet written at debug level: keep it quiet unless RUST_LOG asks for it
+            .add_directive("rtc=info".parse().expect("static log directive"))
     });
 
     if daemon {
