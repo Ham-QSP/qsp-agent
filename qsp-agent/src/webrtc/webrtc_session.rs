@@ -15,7 +15,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use flume::Receiver;
@@ -27,7 +27,7 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::sync::Notify;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
@@ -42,6 +42,9 @@ use webrtc::peer_connection::{
 use crate::audio::AudioEncodedFrame;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::webrtc::command_session::CommandSession;
+
+/// Upper bound of the ICE gathering before the answer is returned.
+const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct WebrtcSession {
     pub agent_rtc_uuid: Arc<String>,
@@ -308,8 +311,20 @@ impl WebrtcSession {
         // we do this because we only can exchange one signaling message
         // in a production application you should exchange ICE Candidates via OnICECandidate
         //TODO Check this comment about OnIceCandidate
-        gathering_complete.notified().await;
-        debug!("ICE gathering complete");
+        // Bounded like webrtc 0.17 (5 s STUN gathering): an ICE server that never answers
+        // must not delay the answer past the signaling server timeout (10 s). The local
+        // description then holds the candidates gathered so far.
+        if tokio::time::timeout(ICE_GATHERING_TIMEOUT, gathering_complete.notified())
+            .await
+            .is_ok()
+        {
+            debug!("ICE gathering complete");
+        } else {
+            warn!(
+                "ICE gathering not complete after {:?}, answering with the candidates gathered so far",
+                ICE_GATHERING_TIMEOUT
+            );
+        }
 
         let mut agent_sdp: Option<String> = Option::None;
         // Get the answer to return to the server, then to the browser

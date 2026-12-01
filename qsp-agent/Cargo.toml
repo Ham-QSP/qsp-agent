@@ -2,6 +2,8 @@
 name = "qsp-agent"
 version = "0.1.0"
 edition = "2021"
+# webrtc 0.21 (rtc-mdns) needs Rust 1.91
+rust-version = "1.91"
 
 [[bin]]
 name = "qspd"

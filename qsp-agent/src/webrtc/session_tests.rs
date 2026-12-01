@@ -52,6 +52,7 @@ use crate::audio::AudioEncodedFrame;
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::webrtc::webrtc_session::WebrtcSession;
+use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
 
 /// Upper bound of every wait of a test.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -393,6 +394,91 @@ async fn a_failed_session_releases_its_peer_connection() {
         "event handler released"
     );
     assert_eq!(frames.receiver_count(), 0, "audio sender ended");
+}
+
+/// Upper bound of the answer when an ICE server never answers (the signaling
+/// server waits 10 s for it).
+const ANSWER_WITH_SILENT_ICE_SERVER: Duration = Duration::from_secs(7);
+
+#[tokio::test]
+async fn the_answer_does_not_wait_for_an_ice_server_that_never_answers() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (_frames, frame_receiver) = flume::unbounded();
+    // A STUN server that receives the requests and never answers
+    let silent_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ice_server = format!("stun:{}", silent_server.local_addr().unwrap());
+
+    let (client, (elapsed, agent_sdp)) = TestClient::connect(|offer| async move {
+        let start = Instant::now();
+        let session =
+            WebrtcSession::create_session(offer, frame_receiver, transceiver, vec![ice_server])
+                .await?;
+        let elapsed = start.elapsed();
+        let agent_sdp = session.agent_sdp.as_ref().clone();
+        Ok(((elapsed, agent_sdp.clone()), agent_sdp))
+    })
+    .await;
+    drop(client);
+
+    assert!(
+        elapsed < ANSWER_WITH_SILENT_ICE_SERVER,
+        "answer after {elapsed:?}"
+    );
+    assert!(
+        agent_sdp
+            .lines()
+            .any(|line| line.starts_with("a=candidate:") && line.contains(" typ host")),
+        "answer with a host candidate"
+    );
+}
+
+#[tokio::test]
+async fn the_session_manager_returns_an_error_for_an_invalid_offer() {
+    let _guard = hamlib_test_guard().await;
+    let (_frames, frame_receiver) = flume::unbounded();
+    let manager = WebrtcSessionManager::with_audio_receiver(frame_receiver, dummy_transceiver());
+
+    let result = manager.add_session("not an sdp".into()).await;
+
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn a_deleted_session_releases_its_transceiver_event_loop() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    // The transceiver manager also holds itself (state polling thread).
+    let references_before = Arc::strong_count(&transceiver);
+    let (_frames, frame_receiver) = flume::unbounded();
+    let agent_transceiver = transceiver.clone();
+    let (client, session) = TestClient::connect(|offer| async move {
+        let session =
+            WebrtcSession::create_session(offer, frame_receiver, agent_transceiver, Vec::new())
+                .await?;
+        let agent_sdp = session.agent_sdp.as_ref().clone();
+        Ok((session, agent_sdp))
+    })
+    .await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    read_until_capabilities(&client).await;
+
+    drop(session);
+
+    // State changes make the event loop of the session send on its closed channel
+    let deadline = Instant::now() + TIMEOUT;
+    let mut frequency = 14_000_000;
+    while Arc::strong_count(&transceiver) > references_before && Instant::now() < deadline {
+        frequency += 1_000;
+        transceiver.set_frequency(0, frequency);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&transceiver),
+        references_before,
+        "session event handler and event loop released"
+    );
 }
 
 /// The browser side of the session: a WebRTC client peer exposing channels.

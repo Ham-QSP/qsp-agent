@@ -37,6 +37,7 @@ use qsp_proto_files::qsp::message::v1::{
 use std::sync::Arc;
 use tracing::{debug, error, warn};
 use webrtc::data_channel::DataChannel;
+use webrtc::error::Error;
 
 pub struct CommandSession {
     hello_done: bool,
@@ -231,15 +232,21 @@ impl CommandSession {
         let mut receiver = transceiver_manager.add_state_update_receiver();
         transceiver_manager.send_current_state();
         while let Some(message) = receiver.recv().await {
-            match message.parameter {
+            let channel_open = match message.parameter {
                 TransceiverParameter::Frequency { freq } => {
                     evt_freq_updated(freq, message.subsystem, Arc::clone(&data_channel)).await
                 }
                 TransceiverParameter::Mode { mode } => {
                     evt_mode_updated(mode, message.subsystem, Arc::clone(&data_channel)).await
                 }
+            };
+            // The session is gone: stop, which releases the data channel (and its peer
+            // connection) and unregisters the state receiver.
+            if !channel_open {
+                break;
             }
         }
+        debug!("CommandSession transceiver event loop ended");
     }
 }
 
@@ -373,7 +380,7 @@ async fn evt_freq_updated(
     freq: u64,
     transceiver_subsystem: TransceiverSubsystem,
     data_channel: Arc<dyn DataChannel>,
-) {
+) -> bool {
     match transceiver_subsystem {
         TransceiverSubsystem::Vfo { id } => {
             let message = AgentControlMessage {
@@ -389,9 +396,14 @@ async fn evt_freq_updated(
 
             let bytes = BytesMut::from(message.encode_to_vec().as_slice());
             match data_channel.send(bytes).await {
-                Ok(_) => debug!("Sent VFO {id} frequency update to DataChannel: {freq}"),
+                Ok(_) => {
+                    debug!("Sent VFO {id} frequency update to DataChannel: {freq}");
+                    true
+                }
+                Err(Error::ErrDataChannelClosed) => false,
                 Err(error) => {
-                    error!("Failed to send VFO {id} frequency update to DataChannel: {error}")
+                    error!("Failed to send VFO {id} frequency update to DataChannel: {error}");
+                    true
                 }
             }
         }
@@ -402,7 +414,7 @@ async fn evt_mode_updated(
     mode: TransceiverMode,
     transceiver_subsystem: TransceiverSubsystem,
     data_channel: Arc<dyn DataChannel>,
-) {
+) -> bool {
     match transceiver_subsystem {
         TransceiverSubsystem::Vfo { id } => {
             let mode_value = transceiver_mode_to_trx_vfo_mode(mode);
@@ -420,9 +432,14 @@ async fn evt_mode_updated(
 
             let bytes = BytesMut::from(message.encode_to_vec().as_slice());
             match data_channel.send(bytes).await {
-                Ok(_) => debug!("Sent VFO {id} mode update to DataChannel: {mode:?}"),
+                Ok(_) => {
+                    debug!("Sent VFO {id} mode update to DataChannel: {mode:?}");
+                    true
+                }
+                Err(Error::ErrDataChannelClosed) => false,
                 Err(error) => {
-                    error!("Failed to send VFO {id} mode update to DataChannel: {error}")
+                    error!("Failed to send VFO {id} mode update to DataChannel: {error}");
+                    true
                 }
             }
         }
