@@ -28,7 +28,7 @@ cpal = "0.18"
 opus = "0.3"
 uuid = { version = "1.23", features = ["v4"] }
 prost = "0.14"
-nix = "0"
+nix = { version = "0.32", features = ["fs", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

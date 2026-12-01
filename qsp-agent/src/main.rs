@@ -25,13 +25,13 @@ use crate::hardware::audio_io::AudioSessionManager;
 use crate::signaling::signaling_server_manager::SignalingServerManager;
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
 use clap::Parser;
-use nix::fcntl::{flock, open, FlockArg, OFlag};
+use nix::fcntl::{open, Flock, FlockArg, OFlag};
 use nix::sys::stat::Mode;
-use nix::unistd::{close, dup2, fork, setsid, ForkResult};
+use nix::unistd::{dup2_stderr, dup2_stdin, dup2_stdout, fork, setsid, ForkResult};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::io::{Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
@@ -188,11 +188,12 @@ fn daemonize(cli: &command_line::Cli) -> Result<(), io::Error> {
     setsid().map_err(io::Error::other)?;
 
     let devnull = open("/dev/null", OFlag::O_RDWR, Mode::empty()).map_err(io::Error::other)?;
-    dup2(devnull, 0).map_err(io::Error::other)?;
-    dup2(devnull, 1).map_err(io::Error::other)?;
-    dup2(devnull, 2).map_err(io::Error::other)?;
-    if devnull > 2 {
-        close(devnull).map_err(io::Error::other)?;
+    dup2_stdin(&devnull).map_err(io::Error::other)?;
+    dup2_stdout(&devnull).map_err(io::Error::other)?;
+    dup2_stderr(&devnull).map_err(io::Error::other)?;
+    if devnull.as_raw_fd() <= 2 {
+        // /dev/null was opened on a standard descriptor: dropping it would close that descriptor
+        let _ = devnull.into_raw_fd();
     }
 
     Ok(())
@@ -221,7 +222,8 @@ fn write_pid_file(path: &Path) -> Result<(), io::Error> {
     fs::write(path, format!("{}\n", std::process::id()))
 }
 
-fn lock_file(path: &Path) -> Result<File, io::Error> {
+/// The lock is held as long as the returned value lives.
+fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -229,14 +231,15 @@ fn lock_file(path: &Path) -> Result<File, io::Error> {
         fs::create_dir_all(parent)?;
     }
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(path)?;
 
-    flock(file.as_raw_fd(), FlockArg::LockExclusiveNonblock).map_err(io::Error::other)?;
+    let mut file = Flock::lock(file, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, errno)| io::Error::other(errno))?;
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
@@ -261,4 +264,27 @@ async fn start_server(config: Configuration) {
     signal_server_session
         .start(config.signaling_server.url)
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_file;
+
+    #[test]
+    fn lock_file_is_exclusive_until_released() {
+        let path = std::env::temp_dir().join(format!("qspd-lock-test-{}.lock", std::process::id()));
+
+        let first = lock_file(&path).expect("first lock");
+        assert!(
+            lock_file(&path).is_err(),
+            "a second lock must fail while the first is held"
+        );
+
+        drop(first);
+        assert!(
+            lock_file(&path).is_ok(),
+            "the lock must be free once released"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
