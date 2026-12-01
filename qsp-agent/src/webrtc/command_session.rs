@@ -19,7 +19,7 @@ use crate::hardware::transceiver::transceiver_state::{
 use crate::webrtc::transceiver_mapping::{
     band_to_transceiver_band, transceiver_mode_to_trx_vfo_mode, trx_vfo_mode_to_transceiver_mode,
 };
-use bytes::Bytes;
+use bytes::BytesMut;
 use hamlib::hamlib::{RigCaps, RigFrequencyRange};
 use hamlib::rig::RigVfoOperation;
 use prost::Message;
@@ -36,17 +36,17 @@ use qsp_proto_files::qsp::message::v1::{
 };
 use std::sync::Arc;
 use tracing::{debug, error, warn};
-use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::DataChannel;
 
 pub struct CommandSession {
     hello_done: bool,
-    data_channel: Arc<RTCDataChannel>,
+    data_channel: Arc<dyn DataChannel>,
     transceiver_manager: Arc<TransceiverManager>,
 }
 
 impl CommandSession {
     pub fn new(
-        data_channel: Arc<RTCDataChannel>,
+        data_channel: Arc<dyn DataChannel>,
         transceiver_manager: Arc<TransceiverManager>,
     ) -> Self {
         Self {
@@ -205,7 +205,7 @@ impl CommandSession {
         }
     }
 
-    async fn send_transceiver_caps(data_channel: Arc<RTCDataChannel>, caps: RigCaps) {
+    async fn send_transceiver_caps(data_channel: Arc<dyn DataChannel>, caps: RigCaps) {
         let message = AgentControlMessage {
             message: Some(Transceiver(
                 qsp_proto_files::qsp::message::v1::TransceiverMessage {
@@ -216,15 +216,15 @@ impl CommandSession {
             )),
         };
 
-        let bytes = Bytes::from(message.encode_to_vec());
-        match data_channel.send(&bytes).await {
+        let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+        match data_channel.send(bytes).await {
             Ok(_) => debug!("Sent transceiver capabilities to DataChannel"),
             Err(error) => error!("Failed to send transceiver capabilities to DataChannel: {error}"),
         }
     }
 
     async fn transceiver_event_loop(
-        data_channel: Arc<RTCDataChannel>,
+        data_channel: Arc<dyn DataChannel>,
         transceiver_manager: Arc<TransceiverManager>,
     ) {
         debug!("CommandSession transceiver event loop started");
@@ -372,7 +372,7 @@ fn rig_vfo_flags_from_hamlib_vfo(vfo: u32) -> Vec<i32> {
 async fn evt_freq_updated(
     freq: u64,
     transceiver_subsystem: TransceiverSubsystem,
-    data_channel: Arc<RTCDataChannel>,
+    data_channel: Arc<dyn DataChannel>,
 ) {
     match transceiver_subsystem {
         TransceiverSubsystem::Vfo { id } => {
@@ -387,8 +387,8 @@ async fn evt_freq_updated(
                 )),
             };
 
-            let bytes = Bytes::from(message.encode_to_vec());
-            match data_channel.send(&bytes).await {
+            let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+            match data_channel.send(bytes).await {
                 Ok(_) => debug!("Sent VFO {id} frequency update to DataChannel: {freq}"),
                 Err(error) => {
                     error!("Failed to send VFO {id} frequency update to DataChannel: {error}")
@@ -401,7 +401,7 @@ async fn evt_freq_updated(
 async fn evt_mode_updated(
     mode: TransceiverMode,
     transceiver_subsystem: TransceiverSubsystem,
-    data_channel: Arc<RTCDataChannel>,
+    data_channel: Arc<dyn DataChannel>,
 ) {
     match transceiver_subsystem {
         TransceiverSubsystem::Vfo { id } => {
@@ -418,8 +418,8 @@ async fn evt_mode_updated(
                 )),
             };
 
-            let bytes = Bytes::from(message.encode_to_vec());
-            match data_channel.send(&bytes).await {
+            let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+            match data_channel.send(bytes).await {
                 Ok(_) => debug!("Sent VFO {id} mode update to DataChannel: {mode:?}"),
                 Err(error) => {
                     error!("Failed to send VFO {id} mode update to DataChannel: {error}")

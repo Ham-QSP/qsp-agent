@@ -26,7 +26,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use flume::{Receiver, Sender};
 use prost::Message;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentControlPayload;
@@ -35,19 +35,17 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage a
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFrequencyMessage,
 };
+use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::api::APIBuilder;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::interceptor::registry::Registry;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
-use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
-use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, RTCConfiguration, RTCIceGatheringState, RTCPeerConnectionState,
+    RTCSessionDescription, Registry,
+};
+use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 
 use crate::audio::AudioEncodedFrame;
 use crate::configuration::Configuration;
@@ -303,15 +301,63 @@ async fn an_invalid_offer_is_an_error() {
     assert!(result.is_err());
 }
 
+#[tokio::test]
+async fn deleting_a_session_closes_its_peer_connection() {
+    let _guard = hamlib_test_guard().await;
+    let (session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    drop(session);
+
+    assert!(
+        client.wait_peer_connection_down(TIMEOUT).await,
+        "client peer connection Disconnected, Failed or Closed within TIMEOUT"
+    );
+}
+
 /// The browser side of the session: a WebRTC client peer exposing channels.
 struct TestClient {
-    peer_connection: Arc<RTCPeerConnection>,
-    data_channel: Arc<RTCDataChannel>,
+    peer_connection: Arc<dyn PeerConnection>,
+    data_channel: Arc<dyn DataChannel>,
     data_channel_open: tokio::sync::watch::Receiver<bool>,
+    peer_connection_state: tokio::sync::watch::Receiver<RTCPeerConnectionState>,
     /// RTP payloads of the received audio track.
     audio_payloads: Receiver<Bytes>,
     /// Decoded messages received on the data channel.
     messages: Receiver<AgentControlMessage>,
+}
+
+/// Events of the client peer connection.
+struct TestClientHandler {
+    gathering_complete: Arc<tokio::sync::Notify>,
+    peer_connection_state: tokio::sync::watch::Sender<RTCPeerConnectionState>,
+    audio_sender: Sender<Bytes>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for TestClientHandler {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gathering_complete.notify_one();
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        let _ = self.peer_connection_state.send(state);
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let audio_sender = self.audio_sender.clone();
+        tokio::spawn(async move {
+            while let Some(event) = track.poll().await {
+                if let TrackRemoteEvent::OnRtpPacket(packet) = event {
+                    if audio_sender.send(packet.payload).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl TestClient {
@@ -324,34 +370,35 @@ impl TestClient {
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs().unwrap();
         let registry = register_default_interceptors(Registry::new(), &mut media_engine).unwrap();
-        let api = APIBuilder::new()
-            .with_media_engine(media_engine)
-            .with_interceptor_registry(registry)
-            .build();
-        let peer_connection = Arc::new(
-            api.new_peer_connection(RTCConfiguration::default())
+
+        let (audio_sender, audio_payloads) = flume::unbounded();
+        let (state_sender, peer_connection_state) =
+            tokio::sync::watch::channel(RTCPeerConnectionState::New);
+        let gathering_complete = Arc::new(tokio::sync::Notify::new());
+        let handler = Arc::new(TestClientHandler {
+            gathering_complete: gathering_complete.clone(),
+            peer_connection_state: state_sender,
+            audio_sender,
+        });
+
+        let peer_connection: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(RTCConfiguration::default())
+                .with_media_engine(media_engine)
+                .with_interceptor_registry(registry)
+                .with_handler(handler)
+                .with_udp_addrs(vec!["0.0.0.0:0"])
+                .build()
                 .await
                 .unwrap(),
         );
 
-        let (audio_sender, audio_payloads) = flume::unbounded();
-        peer_connection.on_track(Box::new(move |track, _, _| {
-            let audio_sender = audio_sender.clone();
-            Box::pin(async move {
-                while let Ok((packet, _)) = track.read_rtp().await {
-                    if audio_sender.send(packet.payload).is_err() {
-                        break;
-                    }
-                }
-            })
-        }));
-
         peer_connection
             .add_transceiver_from_kind(
-                RTPCodecType::Audio,
+                RtpCodecKind::Audio,
                 Some(RTCRtpTransceiverInit {
                     direction: RTCRtpTransceiverDirection::Recvonly,
-                    send_encodings: Vec::new(),
+                    ..Default::default()
                 }),
             )
             .await
@@ -362,23 +409,28 @@ impl TestClient {
             .await
             .unwrap();
         let (open_sender, data_channel_open) = tokio::sync::watch::channel(false);
-        data_channel.on_open(Box::new(move || {
-            let _ = open_sender.send(true);
-            Box::pin(async {})
-        }));
         let (message_sender, messages) = flume::unbounded();
-        data_channel.on_message(Box::new(move |message| {
-            if let Ok(message) = AgentControlMessage::decode(message.data) {
-                let _ = message_sender.send(message);
+        let events = data_channel.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.poll().await {
+                match event {
+                    DataChannelEvent::OnOpen => {
+                        let _ = open_sender.send(true);
+                    }
+                    DataChannelEvent::OnMessage(message) => {
+                        if let Ok(message) = AgentControlMessage::decode(message.data) {
+                            let _ = message_sender.send(message);
+                        }
+                    }
+                    _ => {}
+                }
             }
-            Box::pin(async {})
-        }));
+        });
 
         // No trickle ICE: the offer is handed over once gathering is complete
         let offer = peer_connection.create_offer(None).await.unwrap();
-        let mut gather_complete = peer_connection.gathering_complete_promise().await;
         peer_connection.set_local_description(offer).await.unwrap();
-        let _ = gather_complete.recv().await;
+        gathering_complete.notified().await;
         let offer_sdp = peer_connection.local_description().await.unwrap().sdp;
 
         let (agent_value, agent_sdp) = agent(offer_sdp).await.expect("agent session");
@@ -392,6 +444,7 @@ impl TestClient {
                 peer_connection,
                 data_channel,
                 data_channel_open,
+                peer_connection_state,
                 audio_payloads,
                 messages,
             },
@@ -400,8 +453,8 @@ impl TestClient {
     }
 
     async fn send(&self, message: AgentControlMessage) {
-        let bytes = Bytes::from(message.encode_to_vec());
-        self.data_channel.send(&bytes).await.unwrap();
+        let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+        self.data_channel.send(bytes).await.unwrap();
     }
 
     async fn wait_data_channel_open(&self) {
@@ -410,6 +463,25 @@ impl TestClient {
             .await
             .expect("data channel open within TIMEOUT")
             .unwrap();
+    }
+
+    /// Whether the client peer connection becomes Disconnected, Failed or
+    /// Closed within `timeout`.
+    async fn wait_peer_connection_down(&self, timeout: Duration) -> bool {
+        let mut state = self.peer_connection_state.clone();
+        tokio::time::timeout(
+            timeout,
+            state.wait_for(|state| {
+                matches!(
+                    state,
+                    RTCPeerConnectionState::Disconnected
+                        | RTCPeerConnectionState::Failed
+                        | RTCPeerConnectionState::Closed
+                )
+            }),
+        )
+        .await
+        .is_ok_and(|state| state.is_ok())
     }
 }
 
