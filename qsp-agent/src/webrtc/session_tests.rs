@@ -206,7 +206,7 @@ async fn audio_frames_reach_the_client() {
             }
             payload = client.audio_payloads.recv_async() => {
                 let payload = payload.expect("audio stream open").to_vec();
-                if !received.contains(&payload) {
+                if received.last() != Some(&payload) {
                     received.push(payload);
                 }
             }
@@ -214,7 +214,19 @@ async fn audio_frames_reach_the_client() {
         }
     }
 
-    assert_eq!(received, expected);
+    // The cycle may start anywhere (first packets can be lost while the track
+    // becomes writable), but the payloads and their order must be preserved.
+    let rotations: Vec<Vec<Vec<u8>>> = (0..expected.len())
+        .map(|start| {
+            (0..expected.len())
+                .map(|i| expected[(start + i) % expected.len()].clone())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rotations.contains(&received),
+        "received {received:?} is not a rotation of {expected:?}"
+    );
 }
 
 #[tokio::test]
@@ -270,7 +282,10 @@ async fn a_command_before_hello_is_ignored() {
         .iter()
         .all(|message| as_frequency(message) != Some(7_074_000)));
 
-    while let Some(message) = next_message(&client, QUIET).await {
+    let quiet_end = Instant::now() + QUIET;
+    while let Some(message) =
+        next_message(&client, quiet_end.saturating_duration_since(Instant::now())).await
+    {
         assert_ne!(as_frequency(&message), Some(7_074_000));
     }
 }
