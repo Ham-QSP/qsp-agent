@@ -25,7 +25,7 @@ chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 flume = "0.12"
 cpal = "0.18"
-opus = "0.3"
+opus = "0.4"
 uuid = { version = "1.23", features = ["v4"] }
 prost = "0.14"
 nix = { version = "0.32", features = ["fs", "process"] }

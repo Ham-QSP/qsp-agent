@@ -37,9 +37,9 @@ For local builds on Debian or Ubuntu, install:
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
+  cmake \
   libasound2-dev \
   libhamlib-dev \
-  libopus-dev \
   pkg-config
 ```
 
@@ -49,11 +49,12 @@ For local builds on openSUSE (Tumbleweed or Leap), install:
 sudo zypper install -y \
   alsa-devel \
   clang-devel \
+  cmake \
   hamlib-devel \
-  libopus-devel \
   pkgconf-pkg-config
 ```
 
+`cmake` builds the Opus library, which is linked statically into the agent.
 `clang-devel` provides the `libclang` library that `bindgen` needs to generate
 the Hamlib bindings.
 
