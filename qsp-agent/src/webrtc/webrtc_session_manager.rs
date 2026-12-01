@@ -24,6 +24,8 @@ use crate::hardware::audio_io::AudioSessionManager;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::webrtc::webrtc_session::WebrtcSession;
 
+const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
+
 pub struct WebrtcSessionManager {
     sessions: Mutex<Vec<WebrtcSession>>,
     encoded_receiver: Receiver<AudioEncodedFrame>,
@@ -49,6 +51,7 @@ impl WebrtcSessionManager {
             client_sdp,
             self.encoded_receiver.clone(),
             self.transceiver_manager.clone(),
+            vec![STUN_SERVERS.to_owned()],
         )
         .await
         .expect("Start RTC session failed");

@@ -17,3 +17,6 @@ pub mod command_session;
 mod transceiver_mapping;
 pub(crate) mod webrtc_session;
 pub(crate) mod webrtc_session_manager;
+
+#[cfg(test)]
+mod session_tests;

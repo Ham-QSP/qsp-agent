@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use flume::Receiver;
 use prost::Message;
 use qsp_proto_files::qsp::message::v1::AgentControlMessage;
@@ -57,6 +57,7 @@ impl WebrtcSession {
         client_sdp: String,
         encoded_receiver: Receiver<AudioEncodedFrame>,
         transceiver_manager: Arc<TransceiverManager>,
+        ice_server_urls: Vec<String>,
     ) -> Result<WebrtcSession> {
         debug!("Starting webRTC session");
         // Create a MediaEngine object to configure the supported codec
@@ -81,10 +82,14 @@ impl WebrtcSession {
 
         // Prepare the configuration
         let rtc_config = RTCConfiguration {
-            ice_servers: vec![RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-                ..Default::default()
-            }],
+            ice_servers: if ice_server_urls.is_empty() {
+                vec![]
+            } else {
+                vec![RTCIceServer {
+                    urls: ice_server_urls,
+                    ..Default::default()
+                }]
+            },
             ..Default::default()
         };
 
@@ -243,7 +248,7 @@ impl WebrtcSession {
             peer_rtc_connection: Some(peer_connection),
             encoded_receiver,
             command_session,
-            agent_sdp: Arc::new(agent_sdp.unwrap()),
+            agent_sdp: Arc::new(agent_sdp.ok_or_else(|| anyhow!("local description unavailable"))?),
         };
         Ok(session)
     }
