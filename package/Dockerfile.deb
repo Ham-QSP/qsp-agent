@@ -10,13 +10,13 @@ ENV CARGO_TERM_COLOR=always \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     clang \
+    cmake \
     dpkg-dev \
     git \
     gzip \
     libasound2-dev \
     libclang-dev \
     libhamlib-dev \
-    libopus-dev \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
