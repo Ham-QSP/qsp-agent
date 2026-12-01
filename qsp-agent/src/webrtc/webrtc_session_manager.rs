@@ -27,7 +27,7 @@ use crate::webrtc::webrtc_session::WebrtcSession;
 const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
 
 pub struct WebrtcSessionManager {
-    sessions: Mutex<Vec<WebrtcSession>>,
+    sessions: Arc<Mutex<Vec<WebrtcSession>>>,
     encoded_receiver: Receiver<AudioEncodedFrame>,
     _session_manager: Arc<Mutex<AudioSessionManager>>,
     transceiver_manager: Arc<TransceiverManager>,
@@ -39,7 +39,7 @@ impl WebrtcSessionManager {
         transceiver_manager: Arc<TransceiverManager>,
     ) -> Self {
         Self {
-            sessions: Mutex::new(Vec::new()),
+            sessions: Arc::new(Mutex::new(Vec::new())),
             _session_manager: session_manager.clone(),
             encoded_receiver: session_manager.lock().unwrap().get_audio_receiver(),
             transceiver_manager,
@@ -53,7 +53,7 @@ impl WebrtcSessionManager {
         transceiver_manager: Arc<TransceiverManager>,
     ) -> Self {
         Self {
-            sessions: Mutex::new(Vec::new()),
+            sessions: Arc::new(Mutex::new(Vec::new())),
             _session_manager: Arc::new(Mutex::new(AudioSessionManager::new())),
             encoded_receiver,
             transceiver_manager,
@@ -72,24 +72,41 @@ impl WebrtcSessionManager {
         let uuid = session.agent_rtc_uuid.clone();
         let agent_sdp = Box::new(session.agent_sdp.as_ref().clone());
 
+        // A session whose peer connection failed or closed (browser gone) is removed,
+        // which closes the connection and frees its sockets and tasks.
+        let ended = session.ended();
+        let all_sessions = self.sessions.clone();
+        let ended_uuid = uuid.clone();
+        tokio::spawn(async move {
+            ended.notified().await;
+            if Self::remove(&all_sessions, &ended_uuid) {
+                info!("Session {} ended, removed", ended_uuid);
+            }
+        });
+
         sessions.push(session);
         Ok((agent_sdp, uuid))
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
+
     pub async fn delete_session(&self, uuid: String) {
-        let mut sessions = self.sessions.lock().unwrap();
+        if Self::remove(&self.sessions, &uuid) {
+            debug!("Delete session {}", uuid)
+        } else {
+            info!("Failed to delete session: uuid {} not found", uuid)
+        }
+    }
+
+    /// Whether a session with this uuid was found and removed.
+    fn remove(sessions: &Mutex<Vec<WebrtcSession>>, uuid: &str) -> bool {
+        let mut sessions = sessions.lock().unwrap();
         let position = sessions
             .iter()
-            .position(|s| uuid.eq(s.agent_rtc_uuid.as_str()));
-
-        match position {
-            Some(position) => {
-                sessions.remove(position);
-                debug!("Delete session {}", uuid)
-            }
-            None => {
-                info!("Failed to delete session: uuid {} not found", uuid)
-            }
-        };
+            .position(|s| uuid == s.agent_rtc_uuid.as_str());
+        position.map(|position| sessions.remove(position)).is_some()
     }
 }
