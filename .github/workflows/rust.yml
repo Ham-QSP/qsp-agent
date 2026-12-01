@@ -41,6 +41,9 @@ jobs:
 
   coverage:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
 
     steps:
       - uses: actions/checkout@v7
@@ -62,14 +65,48 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Generate coverage summary
+      - name: Run tests with coverage
+        run: cargo llvm-cov --workspace --locked --no-report
+
+      - name: Generate coverage reports
         run: |
-          {
-            echo '## Code coverage'
-            echo '```'
-            cargo llvm-cov --workspace --locked --summary-only
-            echo '```'
-          } >> "${GITHUB_STEP_SUMMARY}"
+          cargo llvm-cov report --json --summary-only --output-path coverage.json
+          cargo llvm-cov report --html --output-dir coverage-html
+
+      - name: Format coverage summary
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -r --arg root "${GITHUB_WORKSPACE}/" --arg run_url "${RUN_URL}" '
+            def pct: if .count == 0 then "–" else "\(.percent * 10 | round / 10) %" end;
+            def icon: if .count == 0 then "⚪" elif .percent >= 80 then "🟢" elif .percent >= 50 then "🟡" else "🔴" end;
+            .data[0] as $d
+            | "## Code coverage: \($d.totals.lines | pct) of lines \($d.totals.lines | icon)",
+              "",
+              "| | File | Lines | Functions | Regions |",
+              "|---|---|---:|---:|---:|",
+              ($d.files | sort_by(.filename)[] |
+                "| \(.summary.lines | icon) | `\(.filename | ltrimstr($root))` | \(.summary.lines | pct) (\(.summary.lines.covered)/\(.summary.lines.count)) | \(.summary.functions | pct) | \(.summary.regions | pct) |"),
+              "| | **Total** | **\($d.totals.lines | pct)** (\($d.totals.lines.covered)/\($d.totals.lines.count)) | **\($d.totals.functions | pct)** | **\($d.totals.regions | pct)** |",
+              "",
+              "Line by line report: `coverage-html` artifact of [the CI run](\($run_url))."
+          ' coverage.json > coverage.md
+          cat coverage.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload HTML coverage report
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-html
+          path: coverage-html/html
+          if-no-files-found: error
+
+      # A pull request from a fork gets a read-only token and cannot comment
+      - name: Comment coverage on the pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: marocchino/sticky-pull-request-comment@v3
+        with:
+          header: coverage
+          path: coverage.md
 
   package-deb:
     needs: build-and-test
