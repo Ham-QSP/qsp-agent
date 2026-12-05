@@ -96,9 +96,9 @@ jobs:
           ' coverage.json > coverage.md
           cat coverage.md >> "${GITHUB_STEP_SUMMARY}"
 
-      # A pull request from a fork has no access to the Sonar token
+      # A pull request from a fork or from Dependabot has no access to the Sonar token
       - name: SonarCloud scan
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
         uses: SonarSource/sonarqube-scan-action@v6
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
