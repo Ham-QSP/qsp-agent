@@ -47,6 +47,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install build dependencies
         run: |
@@ -72,6 +74,7 @@ jobs:
         run: |
           cargo llvm-cov report --json --summary-only --output-path coverage.json
           cargo llvm-cov report --html --output-dir coverage-html
+          cargo llvm-cov report --lcov --output-path lcov.info
 
       - name: Format coverage summary
         env:
@@ -92,6 +95,13 @@ jobs:
               "Line by line report: `coverage-html` artifact of [the CI run](\($run_url))."
           ' coverage.json > coverage.md
           cat coverage.md >> "${GITHUB_STEP_SUMMARY}"
+
+      # A pull request from a fork has no access to the Sonar token
+      - name: SonarCloud scan
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: SonarSource/sonarqube-scan-action@v6
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
       - name: Upload HTML coverage report
         uses: actions/upload-artifact@v7
