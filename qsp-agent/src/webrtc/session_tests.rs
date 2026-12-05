@@ -481,6 +481,46 @@ async fn a_deleted_session_releases_its_transceiver_event_loop() {
     );
 }
 
+/// Upper bound of the agent noticing that the client left (ICE failure).
+const LEAVE_DETECTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn a_session_whose_client_leaves_is_removed_from_the_manager() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+    let (_frames, frame_receiver) = flume::unbounded();
+    let manager = Arc::new(WebrtcSessionManager::with_audio_receiver(
+        frame_receiver,
+        transceiver.clone(),
+    ));
+    // The transceiver manager also holds itself (state polling thread), the session manager holds it too.
+    let references_before = Arc::strong_count(&transceiver);
+    let agent_manager = manager.clone();
+    let (client, _) = TestClient::connect(|offer| async move {
+        let (agent_sdp, _uuid) = agent_manager.add_session(offer).await?;
+        Ok(((), *agent_sdp))
+    })
+    .await;
+    client.wait_data_channel_open().await;
+    assert_eq!(manager.session_count(), 1, "session added");
+
+    let _ = client.peer_connection.close().await;
+
+    // The agent sees the client leave as Disconnected, then Failed after about 25 s
+    let deadline = Instant::now() + LEAVE_DETECTION_TIMEOUT;
+    while (manager.session_count() > 0 || Arc::strong_count(&transceiver) > references_before)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(manager.session_count(), 0, "session removed");
+    assert_eq!(
+        Arc::strong_count(&transceiver),
+        references_before,
+        "peer connection closed, its event handler released"
+    );
+}
+
 /// The browser side of the session: a WebRTC client peer exposing channels.
 struct TestClient {
     peer_connection: Arc<dyn PeerConnection>,

@@ -54,6 +54,8 @@ pub struct WebrtcSession {
     pub agent_sdp: Arc<String>,
     audio_start: Arc<Notify>,
     connected: Arc<AtomicBool>,
+    /// Signalled when the peer connection is over (failed or closed) or the session is dropped.
+    ended: Arc<Notify>,
 }
 
 /// Receives the events of the agent peer connection (the callbacks of webrtc 0.17).
@@ -64,6 +66,8 @@ struct SessionEventHandler {
     connected: Arc<AtomicBool>,
     /// Signalled (with a stored permit) once ICE gathering is complete.
     gathering_complete: Arc<Notify>,
+    /// Signalled when the peer connection fails or is closed.
+    ended: Arc<Notify>,
     command_session_store: Arc<Mutex<Option<CommandSession>>>,
     transceiver_manager: Arc<TransceiverManager>,
 }
@@ -92,6 +96,12 @@ impl PeerConnectionEventHandler for SessionEventHandler {
         if s == RTCPeerConnectionState::Failed {
             info!("Peer Connection has gone to failed exiting");
             self.connected.store(false, Ordering::Relaxed);
+        }
+        if matches!(
+            s,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            self.ended.notify_one();
         }
     }
 
@@ -144,6 +154,11 @@ impl PeerConnectionEventHandler for SessionEventHandler {
 }
 
 impl WebrtcSession {
+    /// Signalled (with a stored permit) when the peer connection failed or was closed.
+    pub(super) fn ended(&self) -> Arc<Notify> {
+        self.ended.clone()
+    }
+
     pub(super) async fn create_session(
         client_sdp: String,
         encoded_receiver: Receiver<AudioEncodedFrame>,
@@ -175,11 +190,13 @@ impl WebrtcSession {
         let audio_start = Arc::new(Notify::new());
         let connected = Arc::new(AtomicBool::new(true));
         let gathering_complete = Arc::new(Notify::new());
+        let ended = Arc::new(Notify::new());
         let command_session = Arc::new(Mutex::new(None));
         let handler = Arc::new(SessionEventHandler {
             audio_start: audio_start.clone(),
             connected: connected.clone(),
             gathering_complete: gathering_complete.clone(),
+            ended: ended.clone(),
             command_session_store: Arc::clone(&command_session),
             transceiver_manager,
         });
@@ -207,6 +224,7 @@ impl WebrtcSession {
             agent_sdp: Arc::new(String::new()),
             audio_start: audio_start.clone(),
             connected: connected.clone(),
+            ended,
         };
 
         // Create a audio track
@@ -348,6 +366,7 @@ impl Drop for WebrtcSession {
         // (stored permit: it may not be waiting yet).
         self.connected.store(false, Ordering::Relaxed);
         self.audio_start.notify_one();
+        self.ended.notify_one();
         // The event handler (owned by the connection) holds the command session, which
         // holds the data channel (which refers to the connection): break this cycle.
         if let Ok(mut command_session) = self.command_session.lock() {
