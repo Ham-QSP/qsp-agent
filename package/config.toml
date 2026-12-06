@@ -23,8 +23,10 @@ lockFile = "/run/qsp-agent/qsp-agent.lock"
 ###############################################################################
 # This section is the configuration to the central signal server
 # Mandatory parameters are the server url, Id and secret for authentication
+# Use `wss://` for a server behind TLS (the certificate is checked against the system
+# certificates, package `ca-certificates`) and `ws://` for a plain-text one, e.g. on a trusted network.
 [signaling_server]
-url = "ws://URL_TO_SIGNALING_SERVER:/server/session"
+url = "wss://URL_TO_SIGNALING_SERVER/signaling/server/session"
 agentId = "AGENT_ID_REGISTRED_IN_THE_SINAGLING_SERVER"
 agentSecret = "AGENT_SECRET_CONNECTION_KEY_SET_IN_THE_SINAGLING_SERVER"
 

@@ -104,6 +104,8 @@ library_packages="$(shared_library_packages "${package_root}/usr/bin/${binary_na
 dependencies="$(
     {
         printf 'adduser\n'
+        # The certificates that verify the TLS (wss://) connection to the signaling server
+        printf 'ca-certificates\n'
         printf '%s\n' "${library_packages}"
     } | sort -u | sed "s/^libc6\$/libc6 (>= ${glibc_version})/" | join_dependencies
 )"
