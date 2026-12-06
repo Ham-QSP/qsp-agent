@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
 use tracing_subscriber::prelude::*;
 
-const APPLICATION_VERSION: &str = "0.1.0";
+const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 const AGENT_TYPE_NAME: &str = "QSP Agent";
 
 fn main() {
