@@ -37,14 +37,30 @@ shared_library_packages() {
     ldd "${binary}" \
         | awk '/=> \// { print $3 } /^[[:space:]]*\// { print $1 }' \
         | while read -r library; do
-            if package_line="$(dpkg-query -S "${library}" 2>/dev/null | sed -n '1p')" \
+            # With merged /usr, ldd reports /lib/... while dpkg registered the
+            # file under /usr/lib/..., so look the resolved path up first.
+            if package_line="$(
+                    { dpkg-query -S "$(realpath "${library}")" 2>/dev/null \
+                        || dpkg-query -S "${library}" 2>/dev/null; } | sed -n '1p'
+                )" \
                 && [[ -n "${package_line}" ]]
             then
                 printf '%s\n' "${package_line%%:*}"
             else
-                printf 'warning: no package found for shared library %s\n' "${library}" >&2
+                # A missing dependency gives a package that cannot start, so stop here.
+                printf 'error: no package found for shared library %s\n' "${library}" >&2
+                return 1
             fi
         done
+}
+
+# Highest glibc symbol version the binary needs, as the minimum libc6 version.
+minimum_glibc_version() {
+    objdump -T "$1" \
+        | grep -o 'GLIBC_[0-9][0-9.]*' \
+        | sed 's/^GLIBC_//' \
+        | sort -u -V \
+        | tail -n 1
 }
 
 rm -rf "${build_root}"
@@ -75,11 +91,21 @@ install -m 0755 "${repo_root}/package/debian/postrm" "${debian_dir}/postrm"
 
 printf '/etc/qsp-agent/config.toml\n' > "${debian_dir}/conffiles"
 
+glibc_version="$(minimum_glibc_version "${package_root}/usr/bin/${binary_name}")"
+if [[ -z "${glibc_version}" ]]; then
+    echo "Failed to determine the minimum glibc version" >&2
+    exit 1
+fi
+
+library_packages="$(shared_library_packages "${package_root}/usr/bin/${binary_name}")"
+
+# libc6 gets a minimum version: without it apt would install the package on an
+# older distribution where the binary does not start.
 dependencies="$(
     {
         printf 'adduser\n'
-        shared_library_packages "${package_root}/usr/bin/${binary_name}"
-    } | sort -u | join_dependencies
+        printf '%s\n' "${library_packages}"
+    } | sort -u | sed "s/^libc6\$/libc6 (>= ${glibc_version})/" | join_dependencies
 )"
 
 if [[ -z "${dependencies}" ]]; then

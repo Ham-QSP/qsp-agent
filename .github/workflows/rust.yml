@@ -142,9 +142,11 @@ jobs:
           base_version="$(sed -n 's/^version = "\(.*\)"/\1/p' qsp-agent/Cargo.toml | head -n 1)"
           version_override=""
 
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            sanitized_tag="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c '0-9A-Za-z.-' '-' | sed 's/^-*//; s/-*$//')"
-            version_override="${base_version}+${sanitized_tag}"
+          # A release tag is the package version: bump qsp-agent/Cargo.toml
+          # before tagging, so the binary and the package report the same one.
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "v${base_version}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match the qsp-agent/Cargo.toml version ${base_version} (expected v${base_version})"
+            exit 1
           fi
 
           echo "version_override=${version_override}" >> "${GITHUB_OUTPUT}"
@@ -210,3 +212,20 @@ jobs:
           name: ${{ steps.release-meta.outputs.release_name }}
           prerelease: ${{ steps.release-meta.outputs.prerelease }}
           files: release-artifacts/*.deb
+
+      # The APT repository rebuilds from the published releases. Only a tag is
+      # announced: the release branch publishes prereleases, which APT skips.
+      - name: Notify the APT repository
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.APT_REPO_DISPATCH_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::warning::APT_REPO_DISPATCH_TOKEN is not set: the APT repository picks this release up at its next daily run."
+            exit 0
+          fi
+          gh api repos/f4fez/f4fez-apt-repo/dispatches \
+            -f event_type=package-released \
+            -f "client_payload[repository]=${GITHUB_REPOSITORY}" \
+            -f "client_payload[tag]=${RELEASE_TAG}"

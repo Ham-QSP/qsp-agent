@@ -3,9 +3,9 @@ Version: @VERSION@
 Section: net
 Priority: optional
 Architecture: @ARCHITECTURE@
-Maintainer: Florian MAZEN
+Maintainer: Florian MAZEN <76635263+f4fez@users.noreply.github.com>
 Depends: @DEPENDENCIES@
-Homepage: https://github.com/ham-qsp/qsp-remote-agent
+Homepage: https://github.com/Ham-QSP/qsp-agent
 Description: QSP remote radio agent daemon
  Service daemon that connects a local radio transceiver to remote clients
  through WebRTC using a signaling server.
