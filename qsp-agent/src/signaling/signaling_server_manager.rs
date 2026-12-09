@@ -59,6 +59,29 @@ async fn open_websocket(
     Ok(stream)
 }
 
+/// What to do with a frame received from the signaling server.
+#[derive(Debug, PartialEq)]
+enum Incoming {
+    /// A signaling message, to decode.
+    Text(String),
+    /// A frame that is not a signaling message: ping, pong, binary or empty. A proxy in front of the
+    /// server can send pings to keep the connection open; the WebSocket library answers them itself.
+    Ignore,
+    /// The server closes the connection.
+    Closed,
+}
+
+fn classify_frame(message: Message) -> Incoming {
+    match message {
+        Message::Text(text) if text.trim().is_empty() => Incoming::Ignore,
+        Message::Text(text) => Incoming::Text(text.to_string()),
+        Message::Close(_) => Incoming::Closed,
+        Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {
+            Incoming::Ignore
+        }
+    }
+}
+
 pub struct SignalingServerSession {
     agent_description: Arc<AgentDescription>,
 }
@@ -144,14 +167,18 @@ impl SignalingServerManager {
                 }
             };
             debug!("Received message: {}", message);
-            let message = match message.into_text() {
-                Ok(message) => message,
-                Err(err) => {
-                    error!("Error extracting signaling server message as text: {}", err);
+            let message = match classify_frame(message) {
+                Incoming::Text(message) => message,
+                Incoming::Ignore => {
+                    debug!("Ignored a frame that is not a signaling message (ping, pong, empty or binary)");
+                    continue;
+                }
+                Incoming::Closed => {
+                    info!("The signaling server closed the connection");
                     return Ok(());
                 }
             };
-            let msg = decode_agent_message(message.to_string())?;
+            let msg = decode_agent_message(message)?;
             let tx_message = SignalingServerManager::process_message(
                 self.webrtc_session_manager.clone(),
                 session.clone(),
@@ -315,6 +342,58 @@ mod tls_tests {
         assert!(
             result.is_err(),
             "a self-signed certificate must not be accepted with the system certificates"
+        );
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{classify_frame, Incoming};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+
+    #[test]
+    fn a_text_frame_is_a_signaling_message() {
+        let frame = classify_frame(Message::text(r#"{"type":"SERVER_HELLO"}"#));
+
+        assert_eq!(
+            frame,
+            Incoming::Text(r#"{"type":"SERVER_HELLO"}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn ping_and_pong_frames_are_not_signaling_messages() {
+        assert_eq!(
+            classify_frame(Message::Ping(Default::default())),
+            Incoming::Ignore
+        );
+        assert_eq!(
+            classify_frame(Message::Pong(Default::default())),
+            Incoming::Ignore
+        );
+    }
+
+    #[test]
+    fn an_empty_or_binary_frame_is_ignored() {
+        assert_eq!(classify_frame(Message::text("")), Incoming::Ignore);
+        assert_eq!(classify_frame(Message::text("  \n")), Incoming::Ignore);
+        assert_eq!(
+            classify_frame(Message::Binary(vec![1, 2, 3].into())),
+            Incoming::Ignore
+        );
+    }
+
+    #[test]
+    fn a_close_frame_ends_the_connection() {
+        assert_eq!(classify_frame(Message::Close(None)), Incoming::Closed);
+        let with_reason = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "bye".into(),
+        };
+        assert_eq!(
+            classify_frame(Message::Close(Some(with_reason))),
+            Incoming::Closed
         );
     }
 }
