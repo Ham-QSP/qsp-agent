@@ -22,7 +22,7 @@ mod webrtc;
 
 use crate::configuration::{Configuration, TracingLogLevel};
 use crate::hardware::audio_io::AudioSessionManager;
-use crate::signaling::signaling_server_manager::SignalingServerManager;
+use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
 use clap::Parser;
 use nix::fcntl::{open, Flock, FlockArg, OFlag};
@@ -33,6 +33,7 @@ use std::io;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
 use tracing_subscriber::prelude::*;
@@ -40,25 +41,30 @@ use tracing_subscriber::prelude::*;
 const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 const AGENT_TYPE_NAME: &str = "QSP Agent";
 
-fn main() {
+/// Exit status when the signaling server reports an irrecoverable error (a wrong secret, for instance):
+/// connecting again cannot help. It is EX_CONFIG of sysexits.h. The systemd service lists it in
+/// RestartPreventExitStatus, so that systemd does not start the daemon again either.
+const EXIT_STATUS_IRRECOVERABLE: u8 = 78;
+
+fn main() -> ExitCode {
     let cli = command_line::Cli::parse();
     let config_path = cli.config.clone().unwrap_or("config.toml".parse().unwrap());
     let config = match configuration::load_config(config_path) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("Failed to load configuration: {error}");
-            return;
+            return ExitCode::SUCCESS;
         }
     };
 
     if let Err(error) = daemonize(&cli) {
         eprintln!("Failed to daemonize: {error}");
-        return;
+        return ExitCode::SUCCESS;
     }
 
     if let Err(error) = init_tracing(cli.daemon, config.agent_log_level) {
         eprintln!("Failed to initialize tracing: {error}");
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let _lock_file = match lock_file(&config.lock_file) {
@@ -69,7 +75,7 @@ fn main() {
                 config.lock_file.display(),
                 error
             );
-            return;
+            return ExitCode::SUCCESS;
         }
     };
 
@@ -79,7 +85,7 @@ fn main() {
             config.pid_file.display(),
             error
         );
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -89,12 +95,16 @@ fn main() {
         Ok(runtime) => runtime,
         Err(error) => {
             error!("Failed to create Tokio runtime: {}", error);
-            return;
+            return ExitCode::SUCCESS;
         }
     };
 
-    runtime.block_on(start_server(config));
-    debug!("End !");
+    // Only returns when the signaling server reports an error that retrying cannot fix
+    let irrecoverable = runtime.block_on(start_server(config));
+    error!(
+        "{irrecoverable}. The agent stops and must not be started again before the cause is fixed."
+    );
+    ExitCode::from(EXIT_STATUS_IRRECOVERABLE)
 }
 
 fn init_tracing(
@@ -249,7 +259,7 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
     Ok(file)
 }
 
-async fn start_server(config: Configuration) {
+async fn start_server(config: Configuration) -> IrrecoverableError {
     let transceiver_manager =
         hardware::transceiver::transceiver_manager::TransceiverManager::new(config.clone())
             .unwrap();
@@ -265,7 +275,7 @@ async fn start_server(config: Configuration) {
 
     signal_server_session
         .start(config.signaling_server.url)
-        .await;
+        .await
 }
 
 #[cfg(test)]

@@ -45,6 +45,59 @@ pub enum SignalingServerError {
     ProtocolFormatError(#[from] serde_json::Error),
     #[error("Can't process signaling server message")]
     MessageProcessingFailed(#[from] anyhow::Error),
+    #[error(transparent)]
+    Irrecoverable(#[from] IrrecoverableError),
+}
+
+/// An error that the signaling server reports as not transient (a wrong secret, for instance): connecting
+/// again cannot help, so the agent stops instead of retrying.
+#[derive(thiserror::Error, Debug, PartialEq)]
+#[error("The signaling server reports an irrecoverable error {code}: {message}")]
+pub struct IrrecoverableError {
+    pub code: u32,
+    pub message: String,
+}
+
+/// An error message received from the signaling server. A transient one is logged and the connection
+/// goes on; an irrecoverable one stops the agent.
+fn handle_server_error(
+    code: u32,
+    message: &str,
+    irrecoverable: bool,
+) -> Result<(), IrrecoverableError> {
+    if irrecoverable {
+        Err(IrrecoverableError {
+            code,
+            message: message.to_string(),
+        })
+    } else {
+        warn!(
+            "The signaling server reported an error {}: {}",
+            code, message
+        );
+        Ok(())
+    }
+}
+
+/// What the agent does after a connection to the signaling server ended.
+#[derive(Debug, PartialEq)]
+enum NextStep {
+    /// Connect again after a delay; the counter of failed attempts restarts when the connection was a success.
+    Retry { reset_attempts: bool },
+    /// Do not connect again.
+    Stop(IrrecoverableError),
+}
+
+fn next_step(result: Result<(), SignalingServerError>) -> NextStep {
+    match result {
+        Ok(()) => NextStep::Retry {
+            reset_attempts: true,
+        },
+        Err(SignalingServerError::Irrecoverable(error)) => NextStep::Stop(error),
+        Err(_) => NextStep::Retry {
+            reset_attempts: false,
+        },
+    }
 }
 
 /// Opens the WebSocket to the signaling server.
@@ -141,19 +194,26 @@ impl SignalingServerManager {
             connection_retry_delays: Arc::new(connection_retry_delays),
         }
     }
-    pub async fn start(self, url: String) {
+    /// Keeps the agent connected to the signaling server, reconnecting after a delay when the connection
+    /// ends. Returns only when the server reports an irrecoverable error: the agent must then stop.
+    pub async fn start(self, url: String) -> IrrecoverableError {
         let mut failed_attempts = 0usize;
 
         loop {
-            match self.clone().connect(url.clone()).await {
-                Ok(()) => {
-                    info!("Connection to signaling server closed. Scheduling reconnect.");
-                    failed_attempts = 0;
-                }
-                Err(err) => {
-                    error!("Error processing connection: {}", err);
-                    failed_attempts += 1;
-                }
+            let result = self.clone().connect(url.clone()).await;
+            match &result {
+                Ok(()) => info!("Connection to signaling server closed. Scheduling reconnect."),
+                Err(SignalingServerError::Irrecoverable(_)) => {}
+                Err(err) => error!("Error processing connection: {}", err),
+            }
+            match next_step(result) {
+                NextStep::Stop(error) => return error,
+                NextStep::Retry {
+                    reset_attempts: true,
+                } => failed_attempts = 0,
+                NextStep::Retry {
+                    reset_attempts: false,
+                } => failed_attempts += 1,
             }
 
             let retry_delay = self.retry_delay_for_failed_attempts(failed_attempts);
@@ -204,7 +264,11 @@ impl SignalingServerManager {
                 session.clone(),
                 msg,
             )
-            .await?;
+            .await
+            .map_err(|err| match err.downcast::<IrrecoverableError>() {
+                Ok(irrecoverable) => SignalingServerError::Irrecoverable(irrecoverable),
+                Err(err) => SignalingServerError::MessageProcessingFailed(err),
+            })?;
             if let Some(tx_message) = tx_message {
                 let tx_message_str = serde_json::to_string(&tx_message)?;
                 if let Err(err) = write.send(Message::Text(tx_message_str.into())).await {
@@ -265,12 +329,23 @@ impl SignalingServerManager {
                     exchange_id,
                 }))
             }
+            AgentSocketMessage::ErrorMessage {
+                error_code,
+                error_message,
+                irrecoverable,
+                ..
+            } => {
+                // Never answered with an error of our own: the two sides would answer each other forever
+                handle_server_error(error_code, &error_message, irrecoverable)?;
+                Ok(None)
+            }
             _ => {
                 info!("Received unexpected command type");
                 Ok(Some(AgentSocketMessage::ErrorMessage {
                     error_code: 102,
                     error_message: "Agent received invalid command name".to_string(),
                     exchange_id: Some(0),
+                    irrecoverable: false,
                 }))
             }
         }
@@ -430,6 +505,62 @@ mod frame_tests {
         assert_eq!(
             classify_frame(Message::Close(Some(frame))),
             Incoming::Closed("1001".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod irrecoverable_tests {
+    use super::{
+        handle_server_error, next_step, IrrecoverableError, NextStep, SignalingServerError,
+    };
+
+    fn irrecoverable() -> IrrecoverableError {
+        IrrecoverableError {
+            code: 104,
+            message: "Agent authentication failed".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_transient_error_of_the_server_does_not_stop_the_agent() {
+        assert_eq!(
+            handle_server_error(101, "Failed to decode message", false),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_irrecoverable_error_of_the_server_stops_the_agent() {
+        assert_eq!(
+            handle_server_error(104, "Agent authentication failed", true),
+            Err(irrecoverable())
+        );
+    }
+
+    #[test]
+    fn the_agent_stops_instead_of_retrying_on_an_irrecoverable_error() {
+        let result = Err(SignalingServerError::Irrecoverable(irrecoverable()));
+
+        assert_eq!(next_step(result), NextStep::Stop(irrecoverable()));
+    }
+
+    #[test]
+    fn the_agent_retries_after_a_closed_connection_and_after_a_failure() {
+        assert_eq!(
+            next_step(Ok(())),
+            NextStep::Retry {
+                reset_attempts: true
+            }
+        );
+        let failure = Err(SignalingServerError::MessageProcessingFailed(
+            anyhow::anyhow!("boom"),
+        ));
+        assert_eq!(
+            next_step(failure),
+            NextStep::Retry {
+                reset_attempts: false
+            }
         );
     }
 }
