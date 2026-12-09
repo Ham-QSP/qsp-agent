@@ -96,7 +96,7 @@ jobs:
       # A pull request from a fork or from Dependabot has no access to the Sonar token
       - name: SonarCloud scan
         if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
-        uses: SonarSource/sonarqube-scan-action@v6
+        uses: SonarSource/sonarqube-scan-action@v8
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
@@ -187,7 +187,7 @@ jobs:
           fi
 
       - name: Download package artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           pattern: qsp-agent-deb-*
