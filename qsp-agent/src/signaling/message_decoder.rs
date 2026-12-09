@@ -109,35 +109,33 @@ pub fn decode_agent_message(message_str: String) -> serde_json::Result<AgentSock
 mod tests {
     use super::{decode_agent_message, AgentSocketMessage};
 
-    fn error_of(json: &str) -> (u32, String, bool) {
-        match decode_agent_message(json.to_string()).expect("a decodable message") {
-            AgentSocketMessage::ErrorMessage {
-                error_code,
-                error_message,
-                irrecoverable,
-                ..
-            } => (error_code, error_message, irrecoverable),
-            _ => panic!("not an error message"),
-        }
+    /// The decoded message, seen as JSON: errorCode, errorMessage and irrecoverable.
+    fn decoded(json: &str) -> serde_json::Value {
+        let message = decode_agent_message(json.to_string()).expect("a decodable message");
+        serde_json::to_value(&message).expect("serializable")
     }
 
     #[test]
     fn an_error_of_the_server_is_decoded_with_its_irrecoverable_flag() {
         let json = r#"{"command":"ERROR","errorCode":104,"errorMessage":"Agent authentication failed","exchangeId":0,"irrecoverable":true}"#;
 
-        assert_eq!(
-            error_of(json),
-            (104, "Agent authentication failed".to_string(), true)
-        );
+        let error = decoded(json);
+
+        assert_eq!(error["errorCode"], 104);
+        assert_eq!(error["errorMessage"], "Agent authentication failed");
+        assert_eq!(error["irrecoverable"], true);
     }
 
     #[test]
     fn an_error_without_the_flag_is_not_irrecoverable() {
         let json = r#"{"command":"ERROR","errorCode":101,"errorMessage":"Failed to decode message","exchangeId":0}"#;
 
-        assert_eq!(
-            error_of(json),
-            (101, "Failed to decode message".to_string(), false)
+        let error = decoded(json);
+
+        assert_eq!(error["errorCode"], 101);
+        assert!(
+            error.get("irrecoverable").is_none(),
+            "false is not serialized"
         );
     }
 

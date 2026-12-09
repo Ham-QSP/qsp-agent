@@ -98,13 +98,17 @@ fn main() {
         }
     };
 
-    // Only returns when the signaling server reports an error that retrying cannot fix
-    let irrecoverable = runtime.block_on(start_server(config));
-    error!(
-        "{irrecoverable}. The agent stops and must not be started again before the cause is fixed."
-    );
-    // The lock file is released by the system when the process ends
-    std::process::exit(i32::from(EXIT_STATUS_IRRECOVERABLE));
+    // Only returns when the signaling server reports an error that retrying cannot fix. The lock file is
+    // released by the system when the process ends.
+    std::process::exit(irrecoverable_exit_status(
+        &runtime.block_on(start_server(config)),
+    ));
+}
+
+/// Logs why the agent stops and returns the exit status of the process.
+fn irrecoverable_exit_status(error: &IrrecoverableError) -> i32 {
+    error!("{error}. The agent stops and must not be started again before the cause is fixed.");
+    i32::from(EXIT_STATUS_IRRECOVERABLE)
 }
 
 fn init_tracing(
@@ -298,5 +302,21 @@ mod tests {
             "the lock must be free once released"
         );
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod exit_status_tests {
+    use super::{irrecoverable_exit_status, IrrecoverableError};
+
+    #[test]
+    fn an_irrecoverable_error_gives_the_status_that_systemd_does_not_restart() {
+        let error = IrrecoverableError {
+            code: 104,
+            message: "Agent authentication failed".to_string(),
+        };
+
+        // package/systemd/qsp-agent.service: RestartPreventExitStatus=78
+        assert_eq!(irrecoverable_exit_status(&error), 78);
     }
 }

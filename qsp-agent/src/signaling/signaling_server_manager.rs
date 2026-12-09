@@ -13,7 +13,6 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
-use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -43,8 +42,6 @@ pub enum SignalingServerError {
     ConnectionFailed(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("Can't connect the signaling server")]
     ProtocolFormatError(#[from] serde_json::Error),
-    #[error("Can't process signaling server message")]
-    MessageProcessingFailed(#[from] anyhow::Error),
     #[error(transparent)]
     Irrecoverable(#[from] IrrecoverableError),
 }
@@ -71,10 +68,7 @@ fn handle_server_error(
             message: message.to_string(),
         })
     } else {
-        warn!(
-            "The signaling server reported an error {}: {}",
-            code, message
-        );
+        warn!("The signaling server reported the error {code}: {message}");
         Ok(())
     }
 }
@@ -264,11 +258,7 @@ impl SignalingServerManager {
                 session.clone(),
                 msg,
             )
-            .await
-            .map_err(|err| match err.downcast::<IrrecoverableError>() {
-                Ok(irrecoverable) => SignalingServerError::Irrecoverable(irrecoverable),
-                Err(err) => SignalingServerError::MessageProcessingFailed(err),
-            })?;
+            .await?;
             if let Some(tx_message) = tx_message {
                 let tx_message_str = serde_json::to_string(&tx_message)?;
                 if let Err(err) = write.send(Message::Text(tx_message_str.into())).await {
@@ -297,7 +287,7 @@ impl SignalingServerManager {
         webrtc_session_manager: Arc<WebrtcSessionManager>,
         session: Arc<SignalingServerSession>,
         message: AgentSocketMessage,
-    ) -> Result<Option<AgentSocketMessage>> {
+    ) -> Result<Option<AgentSocketMessage>, IrrecoverableError> {
         match message {
             AgentSocketMessage::ServerHello { data } => {
                 info!("Got server hello. Server name is '{}'", data.server_name);
@@ -553,8 +543,8 @@ mod irrecoverable_tests {
                 reset_attempts: true
             }
         );
-        let failure = Err(SignalingServerError::MessageProcessingFailed(
-            anyhow::anyhow!("boom"),
+        let failure = Err(SignalingServerError::ProtocolFormatError(
+            serde_json::from_str::<u8>("not json").unwrap_err(),
         ));
         assert_eq!(
             next_step(failure),
@@ -578,10 +568,11 @@ mod server_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::mpsc;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+    use tokio_tungstenite::WebSocketStream;
 
     /// What the fake server does after the hello of the agent.
     #[derive(Clone)]
@@ -620,65 +611,10 @@ mod server_tests {
         let counter = connections.clone();
 
         tokio::spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
+            loop {
+                let (tcp, _) = listener.accept().await.expect("accept");
                 counter.fetch_add(1, Ordering::SeqCst);
-                let script = script.clone();
-                let sender = sender.clone();
-                tokio::spawn(async move {
-                    let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else {
-                        return;
-                    };
-                    let _ = socket.send(Message::text(server_hello())).await;
-                    // the hello of the agent
-                    if let Some(Ok(Message::Text(hello))) = socket.next().await {
-                        let _ = sender.send(serde_json::from_str(hello.as_str()).expect("json"));
-                    }
-                    match script {
-                        Script::Error { irrecoverable } => {
-                            let mut error = json!({"command": "ERROR", "errorCode": 104,
-                                "errorMessage": "Agent authentication failed", "exchangeId": 0});
-                            if irrecoverable {
-                                error["irrecoverable"] = json!(true);
-                            }
-                            let _ = socket.send(Message::text(error.to_string())).await;
-                            // what the agent answers, if anything
-                            let answer =
-                                tokio::time::timeout(Duration::from_millis(300), socket.next())
-                                    .await;
-                            if let Ok(Some(Ok(Message::Text(text)))) = answer {
-                                let _ =
-                                    sender.send(serde_json::from_str(text.as_str()).expect("json"));
-                            }
-                            let _ = socket
-                                .close(Some(CloseFrame {
-                                    code: CloseCode::Policy,
-                                    reason: "Agent authentication failed".into(),
-                                }))
-                                .await;
-                        }
-                        Script::PlainClose => {
-                            let _ = socket.close(None).await;
-                        }
-                        Script::UnexpectedCommand => {
-                            // an AGENT_HELLO sent to an agent makes no sense
-                            let _ = socket
-                                .send(Message::text(
-                                    json!({"command": "AGENT_HELLO", "data": {
-                                        "agentType": "x", "version": "0", "protocolMajorVersion": 0,
-                                        "protocolMinorVersion": 1, "agentName": "x",
-                                        "description": "x", "agentId": "x", "agentSecret": "x"
-                                    }})
-                                    .to_string(),
-                                ))
-                                .await;
-                            if let Some(Ok(Message::Text(text))) = socket.next().await {
-                                let _ =
-                                    sender.send(serde_json::from_str(text.as_str()).expect("json"));
-                            }
-                            let _ = socket.close(None).await;
-                        }
-                    }
-                });
+                tokio::spawn(serve(tcp, script.clone(), sender.clone()));
             }
         });
 
@@ -686,6 +622,69 @@ mod server_tests {
             url,
             connections,
             received,
+        }
+    }
+
+    /// The text of the next frame as JSON, or null when nothing comes in a moment.
+    async fn next_json(socket: &mut WebSocketStream<TcpStream>) -> Value {
+        let frame = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
+        frame
+            .ok()
+            .flatten()
+            .and_then(|frame| frame.ok()?.into_text().ok())
+            .map_or(Value::Null, |text| {
+                serde_json::from_str(text.as_str()).expect("json")
+            })
+    }
+
+    async fn serve(tcp: TcpStream, script: Script, sender: mpsc::UnboundedSender<Value>) {
+        let mut socket = tokio_tungstenite::accept_async(tcp)
+            .await
+            .expect("handshake");
+        socket
+            .send(Message::text(server_hello()))
+            .await
+            .expect("hello");
+        sender
+            .send(next_json(&mut socket).await)
+            .expect("the hello of the agent");
+        match script {
+            Script::Error { irrecoverable } => {
+                let mut error = json!({"command": "ERROR", "errorCode": 104,
+                    "errorMessage": "Agent authentication failed", "exchangeId": 0});
+                if irrecoverable {
+                    error["irrecoverable"] = json!(true);
+                }
+                socket
+                    .send(Message::text(error.to_string()))
+                    .await
+                    .expect("error");
+                // what the agent answers: nothing, for an error
+                sender
+                    .send(next_json(&mut socket).await)
+                    .expect("the answer");
+                let reason = CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "Agent authentication failed".into(),
+                };
+                socket.close(Some(reason)).await.expect("close");
+            }
+            Script::PlainClose => socket.close(None).await.expect("close"),
+            Script::UnexpectedCommand => {
+                // an AGENT_HELLO sent to an agent makes no sense
+                let command = json!({"command": "AGENT_HELLO", "data": {
+                    "agentType": "x", "version": "0", "protocolMajorVersion": 0,
+                    "protocolMinorVersion": 1, "agentName": "x",
+                    "description": "x", "agentId": "x", "agentSecret": "x"}});
+                socket
+                    .send(Message::text(command.to_string()))
+                    .await
+                    .expect("command");
+                sender
+                    .send(next_json(&mut socket).await)
+                    .expect("the answer");
+                socket.close(None).await.expect("close");
+            }
         }
     }
 
@@ -745,8 +744,14 @@ mod server_tests {
             hello["data"]["agentId"],
             "9a808d15-958c-4ac7-a789-5d9caed9e651"
         );
-        assert!(
-            server.received.try_recv().is_err(),
+        let answer = server
+            .received
+            .recv()
+            .await
+            .expect("what the agent answered");
+        assert_eq!(
+            answer,
+            Value::Null,
             "an error of the server is not answered"
         );
     }
@@ -770,6 +775,22 @@ mod server_tests {
             server.connections.load(Ordering::SeqCst) >= 2,
             "it connected again after the error"
         );
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_fails_is_retried() {
+        let _hamlib = hamlib_test_guard().await;
+        // nothing listens on this port any more
+        let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!(
+            "ws://{}/server/session",
+            closed.local_addr().expect("address")
+        );
+        drop(closed);
+
+        let outcome = tokio::time::timeout(Duration::from_millis(2500), manager().start(url)).await;
+
+        assert!(outcome.is_err(), "the agent keeps trying");
     }
 
     #[tokio::test]
