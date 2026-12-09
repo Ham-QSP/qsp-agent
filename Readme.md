@@ -99,7 +99,7 @@ name = "My Station"
 description = "Remote HF station"
 
 [signaling_server]
-url = "ws://signaling.example.net/server/session"
+url = "wss://signaling.example.net/signaling/server/session"
 agentId = "YOUR_AGENT_ID"
 agentSecret = "YOUR_AGENT_SECRET"
 

@@ -10,5 +10,5 @@ dist/
 build/
 out/
 
-.local
-!.local/config.toml
+.env-local
+!.env-local/config.toml

@@ -19,8 +19,12 @@ use std::time::Duration;
 use tracing::{debug, error, info};
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
 use tokio::time::sleep;
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, tungstenite::protocol::Message, Connector, MaybeTlsStream,
+    WebSocketStream,
+};
 
 use crate::configuration::Configuration;
 use crate::signaling::message_decoder::{
@@ -40,6 +44,42 @@ pub enum SignalingServerError {
     ProtocolFormatError(#[from] serde_json::Error),
     #[error("Can't process signaling server message")]
     MessageProcessingFailed(#[from] anyhow::Error),
+}
+
+/// Opens the WebSocket to the signaling server.
+///
+/// `ws://` is plain text. `wss://` is TLS, and the certificate of the server is checked against the
+/// certificates of the system (the `ca-certificates` package on Debian) unless `connector` says
+/// otherwise.
+async fn open_websocket(
+    url: &str,
+    connector: Option<Connector>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::Error> {
+    let (stream, _) = connect_async_tls_with_config(url, None, false, connector).await?;
+    Ok(stream)
+}
+
+/// What to do with a frame received from the signaling server.
+#[derive(Debug, PartialEq)]
+enum Incoming {
+    /// A signaling message, to decode.
+    Text(String),
+    /// A frame that is not a signaling message: ping, pong, binary or empty. A proxy in front of the
+    /// server can send pings to keep the connection open; the WebSocket library answers them itself.
+    Ignore,
+    /// The server closes the connection.
+    Closed,
+}
+
+fn classify_frame(message: Message) -> Incoming {
+    match message {
+        Message::Text(text) if text.trim().is_empty() => Incoming::Ignore,
+        Message::Text(text) => Incoming::Text(text.to_string()),
+        Message::Close(_) => Incoming::Closed,
+        Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {
+            Incoming::Ignore
+        }
+    }
 }
 
 pub struct SignalingServerSession {
@@ -111,7 +151,7 @@ impl SignalingServerManager {
 
     async fn connect(self, url: String) -> Result<(), SignalingServerError> {
         debug!("Connecting the signaling server '{}'...", url);
-        let (ws_stream, _) = connect_async(&url).await?;
+        let ws_stream = open_websocket(&url, None).await?;
         debug!("WebSocket connection established");
         let (mut write, mut read) = ws_stream.split();
         let session = Arc::new(SignalingServerManager::create_session(
@@ -127,14 +167,18 @@ impl SignalingServerManager {
                 }
             };
             debug!("Received message: {}", message);
-            let message = match message.into_text() {
-                Ok(message) => message,
-                Err(err) => {
-                    error!("Error extracting signaling server message as text: {}", err);
+            let message = match classify_frame(message) {
+                Incoming::Text(message) => message,
+                Incoming::Ignore => {
+                    debug!("Ignored a frame that is not a signaling message (ping, pong, empty or binary)");
+                    continue;
+                }
+                Incoming::Closed => {
+                    info!("The signaling server closed the connection");
                     return Ok(());
                 }
             };
-            let msg = decode_agent_message(message.to_string())?;
+            let msg = decode_agent_message(message)?;
             let tx_message = SignalingServerManager::process_message(
                 self.webrtc_session_manager.clone(),
                 session.clone(),
@@ -210,5 +254,146 @@ impl SignalingServerManager {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::open_websocket;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+    use tokio_tungstenite::Connector;
+
+    /// A TLS WebSocket server with a self-signed certificate for `localhost` that echoes one message.
+    /// Returns its port and its certificate.
+    async fn start_tls_echo_server() -> (u16, CertificateDer<'static>) {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("self-signed certificate");
+        let certificate = certified.cert.der().clone();
+        let key =
+            PrivateKeyDer::try_from(certified.signing_key.serialize_der()).expect("private key");
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .expect("server TLS configuration");
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+
+        tokio::spawn(async move {
+            // The client that does not trust the certificate gives up during the handshake.
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(mut websocket) = tokio_tungstenite::accept_async(tls).await else {
+                        return;
+                    };
+                    if let Some(Ok(message)) = websocket.next().await {
+                        let _ = websocket.send(message).await;
+                    }
+                });
+            }
+        });
+
+        (port, certificate)
+    }
+
+    #[tokio::test]
+    async fn wss_connects_to_a_server_whose_certificate_is_trusted() {
+        let (port, certificate) = start_tls_echo_server().await;
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).expect("trusted certificate");
+        let connector = Connector::Rustls(Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+
+        let mut websocket = open_websocket(&format!("wss://localhost:{port}/"), Some(connector))
+            .await
+            .expect("wss connection");
+        websocket
+            .send(Message::text("hello"))
+            .await
+            .expect("send over TLS");
+
+        let echoed = websocket
+            .next()
+            .await
+            .expect("an answer")
+            .expect("a message");
+        assert_eq!(echoed, Message::text("hello"));
+    }
+
+    #[tokio::test]
+    async fn wss_refuses_a_certificate_the_system_does_not_trust() {
+        let (port, _certificate) = start_tls_echo_server().await;
+
+        let result = open_websocket(&format!("wss://localhost:{port}/"), None).await;
+
+        assert!(
+            result.is_err(),
+            "a self-signed certificate must not be accepted with the system certificates"
+        );
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{classify_frame, Incoming};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+
+    #[test]
+    fn a_text_frame_is_a_signaling_message() {
+        let frame = classify_frame(Message::text(r#"{"type":"SERVER_HELLO"}"#));
+
+        assert_eq!(
+            frame,
+            Incoming::Text(r#"{"type":"SERVER_HELLO"}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn ping_and_pong_frames_are_not_signaling_messages() {
+        assert_eq!(
+            classify_frame(Message::Ping(Default::default())),
+            Incoming::Ignore
+        );
+        assert_eq!(
+            classify_frame(Message::Pong(Default::default())),
+            Incoming::Ignore
+        );
+    }
+
+    #[test]
+    fn an_empty_or_binary_frame_is_ignored() {
+        assert_eq!(classify_frame(Message::text("")), Incoming::Ignore);
+        assert_eq!(classify_frame(Message::text("  \n")), Incoming::Ignore);
+        assert_eq!(
+            classify_frame(Message::Binary(vec![1, 2, 3].into())),
+            Incoming::Ignore
+        );
+    }
+
+    #[test]
+    fn a_close_frame_ends_the_connection() {
+        assert_eq!(classify_frame(Message::Close(None)), Incoming::Closed);
+        let with_reason = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "bye".into(),
+        };
+        assert_eq!(
+            classify_frame(Message::Close(Some(with_reason))),
+            Incoming::Closed
+        );
     }
 }

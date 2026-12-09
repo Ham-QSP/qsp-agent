@@ -11,7 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 tokio = { version= "1.52", features = [ "tracing"] }
-tokio-tungstenite = "0.30"
+# TLS (wss://) with rustls and the certificates of the system (ca-certificates)
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 futures = "0.3"
 futures-channel = "0.3"
 futures-util = "0.3"
@@ -45,6 +46,9 @@ hamlib = { path = "../lib-hamlib" }
 [dev-dependencies]
 # webrtc 0.17 enabled these tokio features, 0.21 does not: #[tokio::test] and tokio::select! in tests
 tokio = { version = "1.52", features = ["macros"] }
+# A TLS WebSocket server with a self-signed certificate, to test wss:// (same rustls and ring as the agent)
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tracing-journald = "0.3"
