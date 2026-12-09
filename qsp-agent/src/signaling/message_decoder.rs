@@ -25,8 +25,7 @@ pub enum AgentSocketMessage {
     ServerHello { data: ServerDescription },
     #[serde(rename = "AGENT_HELLO")]
     AgentHello { data: Arc<AgentDescription> },
-    // The server names it "ERROR"; "MESSAGE_ERROR" is what the agent used before the two agreed
-    #[serde(rename = "ERROR", alias = "MESSAGE_ERROR")]
+    #[serde(rename = "ERROR")]
     ErrorMessage {
         #[serde(rename = "errorCode")]
         error_code: u32,
@@ -143,14 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn the_former_command_name_is_still_decoded() {
-        let json = r#"{"command":"MESSAGE_ERROR","errorCode":102,"errorMessage":"invalid","exchangeId":0,"irrecoverable":true}"#;
-
-        assert_eq!(error_of(json), (102, "invalid".to_string(), true));
-    }
-
-    #[test]
-    fn an_error_sent_by_the_agent_uses_the_name_of_the_server_and_omits_a_false_flag() {
+    fn an_error_sent_by_the_agent_is_named_error_and_omits_a_false_flag() {
         let message = AgentSocketMessage::ErrorMessage {
             error_code: 102,
             error_message: "Agent received invalid command name".to_string(),
