@@ -16,14 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
 use tokio_tungstenite::{
-    connect_async_tls_with_config, tungstenite::protocol::Message, Connector, MaybeTlsStream,
-    WebSocketStream,
+    connect_async_tls_with_config,
+    tungstenite::protocol::{frame::CloseFrame, Message},
+    Connector, MaybeTlsStream, WebSocketStream,
 };
 
 use crate::configuration::Configuration;
@@ -67,15 +68,30 @@ enum Incoming {
     /// A frame that is not a signaling message: ping, pong, binary or empty. A proxy in front of the
     /// server can send pings to keep the connection open; the WebSocket library answers them itself.
     Ignore,
-    /// The server closes the connection.
-    Closed,
+    /// The server closes the connection. Holds what it said: the status code and the reason, empty when the
+    /// close frame has none (e.g. "1008 Agent authentication failed").
+    Closed(String),
+}
+
+fn describe_close(frame: Option<CloseFrame>) -> String {
+    match frame {
+        None => String::new(),
+        Some(frame) => {
+            let code = u16::from(frame.code);
+            if frame.reason.is_empty() {
+                code.to_string()
+            } else {
+                format!("{code} {}", frame.reason)
+            }
+        }
+    }
 }
 
 fn classify_frame(message: Message) -> Incoming {
     match message {
         Message::Text(text) if text.trim().is_empty() => Incoming::Ignore,
         Message::Text(text) => Incoming::Text(text.to_string()),
-        Message::Close(_) => Incoming::Closed,
+        Message::Close(frame) => Incoming::Closed(describe_close(frame)),
         Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {
             Incoming::Ignore
         }
@@ -173,8 +189,12 @@ impl SignalingServerManager {
                     debug!("Ignored a frame that is not a signaling message (ping, pong, empty or binary)");
                     continue;
                 }
-                Incoming::Closed => {
+                Incoming::Closed(reason) if reason.is_empty() => {
                     info!("The signaling server closed the connection");
+                    return Ok(());
+                }
+                Incoming::Closed(reason) => {
+                    warn!("The signaling server closed the connection: {}", reason);
                     return Ok(());
                 }
             };
@@ -386,14 +406,30 @@ mod frame_tests {
 
     #[test]
     fn a_close_frame_ends_the_connection() {
-        assert_eq!(classify_frame(Message::Close(None)), Incoming::Closed);
+        assert_eq!(
+            classify_frame(Message::Close(None)),
+            Incoming::Closed(String::new())
+        );
         let with_reason = CloseFrame {
-            code: CloseCode::Normal,
-            reason: "bye".into(),
+            code: CloseCode::Policy,
+            reason: "Agent authentication failed".into(),
         };
         assert_eq!(
             classify_frame(Message::Close(Some(with_reason))),
-            Incoming::Closed
+            Incoming::Closed("1008 Agent authentication failed".to_string())
+        );
+    }
+
+    #[test]
+    fn a_close_frame_without_a_reason_still_gives_its_code() {
+        let frame = CloseFrame {
+            code: CloseCode::Away,
+            reason: "".into(),
+        };
+
+        assert_eq!(
+            classify_frame(Message::Close(Some(frame))),
+            Incoming::Closed("1001".to_string())
         );
     }
 }
