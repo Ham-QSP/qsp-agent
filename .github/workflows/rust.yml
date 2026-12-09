@@ -41,9 +41,6 @@ jobs:
 
   coverage:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
 
     steps:
       - uses: actions/checkout@v7
@@ -109,14 +106,6 @@ jobs:
           name: coverage-html
           path: coverage-html/html
           if-no-files-found: error
-
-      # A pull request from a fork gets a read-only token and cannot comment
-      - name: Comment coverage on the pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        uses: marocchino/sticky-pull-request-comment@v3
-        with:
-          header: coverage
-          path: coverage.md
 
   package-deb:
     needs: build-and-test
