@@ -33,7 +33,6 @@ use std::io;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
 use tracing_subscriber::prelude::*;
@@ -46,25 +45,25 @@ const AGENT_TYPE_NAME: &str = "QSP Agent";
 /// RestartPreventExitStatus, so that systemd does not start the daemon again either.
 const EXIT_STATUS_IRRECOVERABLE: u8 = 78;
 
-fn main() -> ExitCode {
+fn main() {
     let cli = command_line::Cli::parse();
     let config_path = cli.config.clone().unwrap_or("config.toml".parse().unwrap());
     let config = match configuration::load_config(config_path) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("Failed to load configuration: {error}");
-            return ExitCode::SUCCESS;
+            return;
         }
     };
 
     if let Err(error) = daemonize(&cli) {
         eprintln!("Failed to daemonize: {error}");
-        return ExitCode::SUCCESS;
+        return;
     }
 
     if let Err(error) = init_tracing(cli.daemon, config.agent_log_level) {
         eprintln!("Failed to initialize tracing: {error}");
-        return ExitCode::SUCCESS;
+        return;
     }
 
     let _lock_file = match lock_file(&config.lock_file) {
@@ -75,7 +74,7 @@ fn main() -> ExitCode {
                 config.lock_file.display(),
                 error
             );
-            return ExitCode::SUCCESS;
+            return;
         }
     };
 
@@ -85,7 +84,7 @@ fn main() -> ExitCode {
             config.pid_file.display(),
             error
         );
-        return ExitCode::SUCCESS;
+        return;
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -95,7 +94,7 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => {
             error!("Failed to create Tokio runtime: {}", error);
-            return ExitCode::SUCCESS;
+            return;
         }
     };
 
@@ -104,7 +103,8 @@ fn main() -> ExitCode {
     error!(
         "{irrecoverable}. The agent stops and must not be started again before the cause is fixed."
     );
-    ExitCode::from(EXIT_STATUS_IRRECOVERABLE)
+    // The lock file is released by the system when the process ends
+    std::process::exit(i32::from(EXIT_STATUS_IRRECOVERABLE));
 }
 
 fn init_tracing(

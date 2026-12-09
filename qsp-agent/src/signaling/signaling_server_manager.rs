@@ -564,3 +564,248 @@ mod irrecoverable_tests {
         );
     }
 }
+
+/// The whole connection loop (`start`, `connect`, the processing of the messages) against a local
+/// WebSocket server that plays the signaling server.
+#[cfg(test)]
+mod server_tests {
+    use super::{IrrecoverableError, SignalingServerManager};
+    use crate::configuration::Configuration;
+    use crate::webrtc::session_tests::{dummy_transceiver, hamlib_test_guard};
+    use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+
+    /// What the fake server does after the hello of the agent.
+    #[derive(Clone)]
+    enum Script {
+        /// An error message, then a close frame with a reason.
+        Error { irrecoverable: bool },
+        /// A close frame without any reason.
+        PlainClose,
+        /// A command that an agent does not expect.
+        UnexpectedCommand,
+    }
+
+    struct FakeServer {
+        url: String,
+        connections: Arc<AtomicUsize>,
+        /// The text messages received from the agent, by connection (the hello included).
+        received: mpsc::UnboundedReceiver<Value>,
+    }
+
+    fn server_hello() -> String {
+        json!({"command": "SERVER_HELLO", "data": {
+            "serverType": "fake", "version": "0", "protocolMajorVersion": 0,
+            "protocolMinorVersion": 1, "serverName": "fake"
+        }})
+        .to_string()
+    }
+
+    async fn start_server(script: Script) -> FakeServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!(
+            "ws://{}/server/session",
+            listener.local_addr().expect("address")
+        );
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (sender, received) = mpsc::unbounded_channel();
+        let counter = connections.clone();
+
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let script = script.clone();
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else {
+                        return;
+                    };
+                    let _ = socket.send(Message::text(server_hello())).await;
+                    // the hello of the agent
+                    if let Some(Ok(Message::Text(hello))) = socket.next().await {
+                        let _ = sender.send(serde_json::from_str(hello.as_str()).expect("json"));
+                    }
+                    match script {
+                        Script::Error { irrecoverable } => {
+                            let mut error = json!({"command": "ERROR", "errorCode": 104,
+                                "errorMessage": "Agent authentication failed", "exchangeId": 0});
+                            if irrecoverable {
+                                error["irrecoverable"] = json!(true);
+                            }
+                            let _ = socket.send(Message::text(error.to_string())).await;
+                            // what the agent answers, if anything
+                            let answer =
+                                tokio::time::timeout(Duration::from_millis(300), socket.next())
+                                    .await;
+                            if let Ok(Some(Ok(Message::Text(text)))) = answer {
+                                let _ =
+                                    sender.send(serde_json::from_str(text.as_str()).expect("json"));
+                            }
+                            let _ = socket
+                                .close(Some(CloseFrame {
+                                    code: CloseCode::Policy,
+                                    reason: "Agent authentication failed".into(),
+                                }))
+                                .await;
+                        }
+                        Script::PlainClose => {
+                            let _ = socket.close(None).await;
+                        }
+                        Script::UnexpectedCommand => {
+                            // an AGENT_HELLO sent to an agent makes no sense
+                            let _ = socket
+                                .send(Message::text(
+                                    json!({"command": "AGENT_HELLO", "data": {
+                                        "agentType": "x", "version": "0", "protocolMajorVersion": 0,
+                                        "protocolMinorVersion": 1, "agentName": "x",
+                                        "description": "x", "agentId": "x", "agentSecret": "x"
+                                    }})
+                                    .to_string(),
+                                ))
+                                .await;
+                            if let Some(Ok(Message::Text(text))) = socket.next().await {
+                                let _ =
+                                    sender.send(serde_json::from_str(text.as_str()).expect("json"));
+                            }
+                            let _ = socket.close(None).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        FakeServer {
+            url,
+            connections,
+            received,
+        }
+    }
+
+    fn manager() -> SignalingServerManager {
+        let configuration: Configuration = toml::from_str(
+            r#"
+            name = "test agent"
+            description = "server test"
+
+            [signaling_server]
+            url = "ws://localhost:1/server/session"
+            agentId = "9a808d15-958c-4ac7-a789-5d9caed9e651"
+            agentSecret = "a-secret"
+            connectionRetryDelaySeconds = [1]
+
+            [transceiver]
+            model = 1
+            "#,
+        )
+        .expect("valid test configuration");
+        let (_sender, receiver) = flume::unbounded();
+        let webrtc = Arc::new(WebrtcSessionManager::with_audio_receiver(
+            receiver,
+            dummy_transceiver(),
+        ));
+        SignalingServerManager::new(configuration, webrtc)
+    }
+
+    #[tokio::test]
+    async fn an_irrecoverable_error_stops_the_agent_after_one_connection() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut server = start_server(Script::Error {
+            irrecoverable: true,
+        })
+        .await;
+
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(5), manager().start(server.url.clone()))
+                .await
+                .expect("the agent must stop, not retry");
+
+        assert_eq!(
+            stopped,
+            IrrecoverableError {
+                code: 104,
+                message: "Agent authentication failed".to_string()
+            }
+        );
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+        let hello = server
+            .received
+            .recv()
+            .await
+            .expect("the hello of the agent");
+        assert_eq!(hello["command"], "AGENT_HELLO");
+        assert_eq!(
+            hello["data"]["agentId"],
+            "9a808d15-958c-4ac7-a789-5d9caed9e651"
+        );
+        assert!(
+            server.received.try_recv().is_err(),
+            "an error of the server is not answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transient_error_does_not_stop_the_agent_which_connects_again() {
+        let _hamlib = hamlib_test_guard().await;
+        let server = start_server(Script::Error {
+            irrecoverable: false,
+        })
+        .await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(3500),
+            manager().start(server.url.clone()),
+        )
+        .await;
+
+        assert!(outcome.is_err(), "the agent keeps trying");
+        assert!(
+            server.connections.load(Ordering::SeqCst) >= 2,
+            "it connected again after the error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_without_a_reason_is_retried() {
+        let _hamlib = hamlib_test_guard().await;
+        let server = start_server(Script::PlainClose).await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(3500),
+            manager().start(server.url.clone()),
+        )
+        .await;
+
+        assert!(outcome.is_err(), "the agent keeps trying");
+        assert!(server.connections.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_command_is_answered_with_an_error_the_server_can_decode() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut server = start_server(Script::UnexpectedCommand).await;
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            manager().start(server.url.clone()),
+        )
+        .await;
+
+        let _hello = server.received.recv().await.expect("the hello");
+        let answer = server
+            .received
+            .recv()
+            .await
+            .expect("the answer to the command");
+        assert_eq!(answer["command"], "ERROR", "the name the server knows");
+        assert_eq!(answer["errorCode"], 102);
+        assert!(answer.get("irrecoverable").is_none());
+    }
+}
