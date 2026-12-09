@@ -25,7 +25,7 @@ pub enum AgentSocketMessage {
     ServerHello { data: ServerDescription },
     #[serde(rename = "AGENT_HELLO")]
     AgentHello { data: Arc<AgentDescription> },
-    #[serde(rename = "MESSAGE_ERROR")]
+    #[serde(rename = "ERROR")]
     ErrorMessage {
         #[serde(rename = "errorCode")]
         error_code: u32,
@@ -33,6 +33,10 @@ pub enum AgentSocketMessage {
         error_message: String,
         #[serde(rename = "exchangeId")]
         exchange_id: Option<u32>,
+        /// True when retrying cannot help (a wrong secret, for instance): the receiver stops.
+        /// Absent means false, as for a server that does not know the field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        irrecoverable: bool,
     },
     #[serde(rename = "CLIENT_INIT")]
     ClientInitMessage {
@@ -98,5 +102,55 @@ pub fn decode_agent_message(message_str: String) -> serde_json::Result<AgentSock
             error!("Failed to decode agent message '{}': {}", message_str, err);
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_agent_message, AgentSocketMessage};
+
+    /// The decoded message, seen as JSON: errorCode, errorMessage and irrecoverable.
+    fn decoded(json: &str) -> serde_json::Value {
+        let message = decode_agent_message(json.to_string()).expect("a decodable message");
+        serde_json::to_value(&message).expect("serializable")
+    }
+
+    #[test]
+    fn an_error_of_the_server_is_decoded_with_its_irrecoverable_flag() {
+        let json = r#"{"command":"ERROR","errorCode":104,"errorMessage":"Agent authentication failed","exchangeId":0,"irrecoverable":true}"#;
+
+        let error = decoded(json);
+
+        assert_eq!(error["errorCode"], 104);
+        assert_eq!(error["errorMessage"], "Agent authentication failed");
+        assert_eq!(error["irrecoverable"], true);
+    }
+
+    #[test]
+    fn an_error_without_the_flag_is_not_irrecoverable() {
+        let json = r#"{"command":"ERROR","errorCode":101,"errorMessage":"Failed to decode message","exchangeId":0}"#;
+
+        let error = decoded(json);
+
+        assert_eq!(error["errorCode"], 101);
+        assert!(
+            error.get("irrecoverable").is_none(),
+            "false is not serialized"
+        );
+    }
+
+    #[test]
+    fn an_error_sent_by_the_agent_is_named_error_and_omits_a_false_flag() {
+        let message = AgentSocketMessage::ErrorMessage {
+            error_code: 102,
+            error_message: "Agent received invalid command name".to_string(),
+            exchange_id: Some(0),
+            irrecoverable: false,
+        };
+
+        let json = serde_json::to_value(&message).expect("serializable");
+
+        assert_eq!(json["command"], "ERROR");
+        assert!(json.get("irrecoverable").is_none());
     }
 }

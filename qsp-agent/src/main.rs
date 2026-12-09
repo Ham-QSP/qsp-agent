@@ -22,7 +22,7 @@ mod webrtc;
 
 use crate::configuration::{Configuration, TracingLogLevel};
 use crate::hardware::audio_io::AudioSessionManager;
-use crate::signaling::signaling_server_manager::SignalingServerManager;
+use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
 use clap::Parser;
 use nix::fcntl::{open, Flock, FlockArg, OFlag};
@@ -39,6 +39,11 @@ use tracing_subscriber::prelude::*;
 
 const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 const AGENT_TYPE_NAME: &str = "QSP Agent";
+
+/// Exit status when the signaling server reports an irrecoverable error (a wrong secret, for instance):
+/// connecting again cannot help. It is EX_CONFIG of sysexits.h. The systemd service lists it in
+/// RestartPreventExitStatus, so that systemd does not start the daemon again either.
+const EXIT_STATUS_IRRECOVERABLE: u8 = 78;
 
 fn main() {
     let cli = command_line::Cli::parse();
@@ -93,8 +98,17 @@ fn main() {
         }
     };
 
-    runtime.block_on(start_server(config));
-    debug!("End !");
+    // Only returns when the signaling server reports an error that retrying cannot fix. The lock file is
+    // released by the system when the process ends.
+    std::process::exit(irrecoverable_exit_status(
+        &runtime.block_on(start_server(config)),
+    ));
+}
+
+/// Logs why the agent stops and returns the exit status of the process.
+fn irrecoverable_exit_status(error: &IrrecoverableError) -> i32 {
+    error!("{error}. The agent stops and must not be started again before the cause is fixed.");
+    i32::from(EXIT_STATUS_IRRECOVERABLE)
 }
 
 fn init_tracing(
@@ -249,7 +263,7 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
     Ok(file)
 }
 
-async fn start_server(config: Configuration) {
+async fn start_server(config: Configuration) -> IrrecoverableError {
     let transceiver_manager =
         hardware::transceiver::transceiver_manager::TransceiverManager::new(config.clone())
             .unwrap();
@@ -265,7 +279,7 @@ async fn start_server(config: Configuration) {
 
     signal_server_session
         .start(config.signaling_server.url)
-        .await;
+        .await
 }
 
 #[cfg(test)]
@@ -288,5 +302,21 @@ mod tests {
             "the lock must be free once released"
         );
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod exit_status_tests {
+    use super::{irrecoverable_exit_status, IrrecoverableError};
+
+    #[test]
+    fn an_irrecoverable_error_gives_the_status_that_systemd_does_not_restart() {
+        let error = IrrecoverableError {
+            code: 104,
+            message: "Agent authentication failed".to_string(),
+        };
+
+        // package/systemd/qsp-agent.service: RestartPreventExitStatus=78
+        assert_eq!(irrecoverable_exit_status(&error), 78);
     }
 }

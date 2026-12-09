@@ -19,4 +19,4 @@ pub(crate) mod webrtc_session;
 pub(crate) mod webrtc_session_manager;
 
 #[cfg(test)]
-mod session_tests;
+pub(crate) mod session_tests;

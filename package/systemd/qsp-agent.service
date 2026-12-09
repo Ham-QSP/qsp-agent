@@ -16,6 +16,9 @@ UMask=0027
 ExecStart=/usr/bin/qspd --config /etc/qsp-agent/config.toml
 Restart=on-failure
 RestartSec=5s
+# Exit status 78: the signaling server reported an error that retrying cannot fix (a wrong agent secret, for
+# instance). Starting the daemon again would fail the same way: leave it stopped, in the "failed" state.
+RestartPreventExitStatus=78
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

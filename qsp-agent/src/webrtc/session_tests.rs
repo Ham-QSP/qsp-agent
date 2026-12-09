@@ -62,7 +62,7 @@ const QUIET: Duration = Duration::from_secs(1);
 const DUMMY_RIG_MODEL: u32 = 1;
 
 /// Hamlib has process-global state: tests using a transceiver run serially.
-async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
+pub(crate) async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
     static HAMLIB_TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
     HAMLIB_TEST_MUTEX
@@ -71,7 +71,7 @@ async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
         .await
 }
 
-fn dummy_transceiver() -> Arc<TransceiverManager> {
+pub(crate) fn dummy_transceiver() -> Arc<TransceiverManager> {
     let configuration: Configuration = toml::from_str(&format!(
         r#"
         name = "test agent"

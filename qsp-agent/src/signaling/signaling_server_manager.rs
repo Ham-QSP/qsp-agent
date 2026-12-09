@@ -13,7 +13,6 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
-use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -43,8 +42,56 @@ pub enum SignalingServerError {
     ConnectionFailed(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("Can't connect the signaling server")]
     ProtocolFormatError(#[from] serde_json::Error),
-    #[error("Can't process signaling server message")]
-    MessageProcessingFailed(#[from] anyhow::Error),
+    #[error(transparent)]
+    Irrecoverable(#[from] IrrecoverableError),
+}
+
+/// An error that the signaling server reports as not transient (a wrong secret, for instance): connecting
+/// again cannot help, so the agent stops instead of retrying.
+#[derive(thiserror::Error, Debug, PartialEq)]
+#[error("The signaling server reports an irrecoverable error {code}: {message}")]
+pub struct IrrecoverableError {
+    pub code: u32,
+    pub message: String,
+}
+
+/// An error message received from the signaling server. A transient one is logged and the connection
+/// goes on; an irrecoverable one stops the agent.
+fn handle_server_error(
+    code: u32,
+    message: &str,
+    irrecoverable: bool,
+) -> Result<(), IrrecoverableError> {
+    if irrecoverable {
+        Err(IrrecoverableError {
+            code,
+            message: message.to_string(),
+        })
+    } else {
+        warn!("The signaling server reported the error {code}: {message}");
+        Ok(())
+    }
+}
+
+/// What the agent does after a connection to the signaling server ended.
+#[derive(Debug, PartialEq)]
+enum NextStep {
+    /// Connect again after a delay; the counter of failed attempts restarts when the connection was a success.
+    Retry { reset_attempts: bool },
+    /// Do not connect again.
+    Stop(IrrecoverableError),
+}
+
+fn next_step(result: Result<(), SignalingServerError>) -> NextStep {
+    match result {
+        Ok(()) => NextStep::Retry {
+            reset_attempts: true,
+        },
+        Err(SignalingServerError::Irrecoverable(error)) => NextStep::Stop(error),
+        Err(_) => NextStep::Retry {
+            reset_attempts: false,
+        },
+    }
 }
 
 /// Opens the WebSocket to the signaling server.
@@ -141,19 +188,26 @@ impl SignalingServerManager {
             connection_retry_delays: Arc::new(connection_retry_delays),
         }
     }
-    pub async fn start(self, url: String) {
+    /// Keeps the agent connected to the signaling server, reconnecting after a delay when the connection
+    /// ends. Returns only when the server reports an irrecoverable error: the agent must then stop.
+    pub async fn start(self, url: String) -> IrrecoverableError {
         let mut failed_attempts = 0usize;
 
         loop {
-            match self.clone().connect(url.clone()).await {
-                Ok(()) => {
-                    info!("Connection to signaling server closed. Scheduling reconnect.");
-                    failed_attempts = 0;
-                }
-                Err(err) => {
-                    error!("Error processing connection: {}", err);
-                    failed_attempts += 1;
-                }
+            let result = self.clone().connect(url.clone()).await;
+            match &result {
+                Ok(()) => info!("Connection to signaling server closed. Scheduling reconnect."),
+                Err(SignalingServerError::Irrecoverable(_)) => {}
+                Err(err) => error!("Error processing connection: {}", err),
+            }
+            match next_step(result) {
+                NextStep::Stop(error) => return error,
+                NextStep::Retry {
+                    reset_attempts: true,
+                } => failed_attempts = 0,
+                NextStep::Retry {
+                    reset_attempts: false,
+                } => failed_attempts += 1,
             }
 
             let retry_delay = self.retry_delay_for_failed_attempts(failed_attempts);
@@ -233,7 +287,7 @@ impl SignalingServerManager {
         webrtc_session_manager: Arc<WebrtcSessionManager>,
         session: Arc<SignalingServerSession>,
         message: AgentSocketMessage,
-    ) -> Result<Option<AgentSocketMessage>> {
+    ) -> Result<Option<AgentSocketMessage>, IrrecoverableError> {
         match message {
             AgentSocketMessage::ServerHello { data } => {
                 info!("Got server hello. Server name is '{}'", data.server_name);
@@ -265,12 +319,23 @@ impl SignalingServerManager {
                     exchange_id,
                 }))
             }
+            AgentSocketMessage::ErrorMessage {
+                error_code,
+                error_message,
+                irrecoverable,
+                ..
+            } => {
+                // Never answered with an error of our own: the two sides would answer each other forever
+                handle_server_error(error_code, &error_message, irrecoverable)?;
+                Ok(None)
+            }
             _ => {
                 info!("Received unexpected command type");
                 Ok(Some(AgentSocketMessage::ErrorMessage {
                     error_code: 102,
                     error_message: "Agent received invalid command name".to_string(),
                     exchange_id: Some(0),
+                    irrecoverable: false,
                 }))
             }
         }
@@ -431,5 +496,337 @@ mod frame_tests {
             classify_frame(Message::Close(Some(frame))),
             Incoming::Closed("1001".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod irrecoverable_tests {
+    use super::{
+        handle_server_error, next_step, IrrecoverableError, NextStep, SignalingServerError,
+    };
+
+    fn irrecoverable() -> IrrecoverableError {
+        IrrecoverableError {
+            code: 104,
+            message: "Agent authentication failed".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_transient_error_of_the_server_does_not_stop_the_agent() {
+        assert_eq!(
+            handle_server_error(101, "Failed to decode message", false),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_irrecoverable_error_of_the_server_stops_the_agent() {
+        assert_eq!(
+            handle_server_error(104, "Agent authentication failed", true),
+            Err(irrecoverable())
+        );
+    }
+
+    #[test]
+    fn the_agent_stops_instead_of_retrying_on_an_irrecoverable_error() {
+        let result = Err(SignalingServerError::Irrecoverable(irrecoverable()));
+
+        assert_eq!(next_step(result), NextStep::Stop(irrecoverable()));
+    }
+
+    #[test]
+    fn the_agent_retries_after_a_closed_connection_and_after_a_failure() {
+        assert_eq!(
+            next_step(Ok(())),
+            NextStep::Retry {
+                reset_attempts: true
+            }
+        );
+        let failure = Err(SignalingServerError::ProtocolFormatError(
+            serde_json::from_str::<u8>("not json").unwrap_err(),
+        ));
+        assert_eq!(
+            next_step(failure),
+            NextStep::Retry {
+                reset_attempts: false
+            }
+        );
+    }
+}
+
+/// The whole connection loop (`start`, `connect`, the processing of the messages) against a local
+/// WebSocket server that plays the signaling server.
+#[cfg(test)]
+mod server_tests {
+    use super::{IrrecoverableError, SignalingServerManager};
+    use crate::configuration::Configuration;
+    use crate::webrtc::session_tests::{dummy_transceiver, hamlib_test_guard};
+    use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+    use tokio_tungstenite::WebSocketStream;
+
+    /// What the fake server does after the hello of the agent.
+    #[derive(Clone)]
+    enum Script {
+        /// An error message, then a close frame with a reason.
+        Error { irrecoverable: bool },
+        /// A close frame without any reason.
+        PlainClose,
+        /// A command that an agent does not expect.
+        UnexpectedCommand,
+    }
+
+    struct FakeServer {
+        url: String,
+        connections: Arc<AtomicUsize>,
+        /// The text messages received from the agent, by connection (the hello included).
+        received: mpsc::UnboundedReceiver<Value>,
+    }
+
+    fn server_hello() -> String {
+        json!({"command": "SERVER_HELLO", "data": {
+            "serverType": "fake", "version": "0", "protocolMajorVersion": 0,
+            "protocolMinorVersion": 1, "serverName": "fake"
+        }})
+        .to_string()
+    }
+
+    async fn start_server(script: Script) -> FakeServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!(
+            "ws://{}/server/session",
+            listener.local_addr().expect("address")
+        );
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (sender, received) = mpsc::unbounded_channel();
+        let counter = connections.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(serve(tcp, script.clone(), sender.clone()));
+            }
+        });
+
+        FakeServer {
+            url,
+            connections,
+            received,
+        }
+    }
+
+    /// The text of the next frame as JSON, or null when nothing comes in a moment.
+    async fn next_json(socket: &mut WebSocketStream<TcpStream>) -> Value {
+        let frame = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
+        frame
+            .ok()
+            .flatten()
+            .and_then(|frame| frame.ok()?.into_text().ok())
+            .map_or(Value::Null, |text| {
+                serde_json::from_str(text.as_str()).expect("json")
+            })
+    }
+
+    async fn serve(tcp: TcpStream, script: Script, sender: mpsc::UnboundedSender<Value>) {
+        let mut socket = tokio_tungstenite::accept_async(tcp)
+            .await
+            .expect("handshake");
+        socket
+            .send(Message::text(server_hello()))
+            .await
+            .expect("hello");
+        sender
+            .send(next_json(&mut socket).await)
+            .expect("the hello of the agent");
+        match script {
+            Script::Error { irrecoverable } => {
+                let mut error = json!({"command": "ERROR", "errorCode": 104,
+                    "errorMessage": "Agent authentication failed", "exchangeId": 0});
+                if irrecoverable {
+                    error["irrecoverable"] = json!(true);
+                }
+                socket
+                    .send(Message::text(error.to_string()))
+                    .await
+                    .expect("error");
+                // what the agent answers: nothing, for an error
+                sender
+                    .send(next_json(&mut socket).await)
+                    .expect("the answer");
+                let reason = CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "Agent authentication failed".into(),
+                };
+                socket.close(Some(reason)).await.expect("close");
+            }
+            Script::PlainClose => socket.close(None).await.expect("close"),
+            Script::UnexpectedCommand => {
+                // an AGENT_HELLO sent to an agent makes no sense
+                let command = json!({"command": "AGENT_HELLO", "data": {
+                    "agentType": "x", "version": "0", "protocolMajorVersion": 0,
+                    "protocolMinorVersion": 1, "agentName": "x",
+                    "description": "x", "agentId": "x", "agentSecret": "x"}});
+                socket
+                    .send(Message::text(command.to_string()))
+                    .await
+                    .expect("command");
+                sender
+                    .send(next_json(&mut socket).await)
+                    .expect("the answer");
+                socket.close(None).await.expect("close");
+            }
+        }
+    }
+
+    fn manager() -> SignalingServerManager {
+        let configuration: Configuration = toml::from_str(
+            r#"
+            name = "test agent"
+            description = "server test"
+
+            [signaling_server]
+            url = "ws://localhost:1/server/session"
+            agentId = "9a808d15-958c-4ac7-a789-5d9caed9e651"
+            agentSecret = "a-secret"
+            connectionRetryDelaySeconds = [1]
+
+            [transceiver]
+            model = 1
+            "#,
+        )
+        .expect("valid test configuration");
+        let (_sender, receiver) = flume::unbounded();
+        let webrtc = Arc::new(WebrtcSessionManager::with_audio_receiver(
+            receiver,
+            dummy_transceiver(),
+        ));
+        SignalingServerManager::new(configuration, webrtc)
+    }
+
+    #[tokio::test]
+    async fn an_irrecoverable_error_stops_the_agent_after_one_connection() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut server = start_server(Script::Error {
+            irrecoverable: true,
+        })
+        .await;
+
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(5), manager().start(server.url.clone()))
+                .await
+                .expect("the agent must stop, not retry");
+
+        assert_eq!(
+            stopped,
+            IrrecoverableError {
+                code: 104,
+                message: "Agent authentication failed".to_string()
+            }
+        );
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+        let hello = server
+            .received
+            .recv()
+            .await
+            .expect("the hello of the agent");
+        assert_eq!(hello["command"], "AGENT_HELLO");
+        assert_eq!(
+            hello["data"]["agentId"],
+            "9a808d15-958c-4ac7-a789-5d9caed9e651"
+        );
+        let answer = server
+            .received
+            .recv()
+            .await
+            .expect("what the agent answered");
+        assert_eq!(
+            answer,
+            Value::Null,
+            "an error of the server is not answered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transient_error_does_not_stop_the_agent_which_connects_again() {
+        let _hamlib = hamlib_test_guard().await;
+        let server = start_server(Script::Error {
+            irrecoverable: false,
+        })
+        .await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(3500),
+            manager().start(server.url.clone()),
+        )
+        .await;
+
+        assert!(outcome.is_err(), "the agent keeps trying");
+        assert!(
+            server.connections.load(Ordering::SeqCst) >= 2,
+            "it connected again after the error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_fails_is_retried() {
+        let _hamlib = hamlib_test_guard().await;
+        // nothing listens on this port any more
+        let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!(
+            "ws://{}/server/session",
+            closed.local_addr().expect("address")
+        );
+        drop(closed);
+
+        let outcome = tokio::time::timeout(Duration::from_millis(2500), manager().start(url)).await;
+
+        assert!(outcome.is_err(), "the agent keeps trying");
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_without_a_reason_is_retried() {
+        let _hamlib = hamlib_test_guard().await;
+        let server = start_server(Script::PlainClose).await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(3500),
+            manager().start(server.url.clone()),
+        )
+        .await;
+
+        assert!(outcome.is_err(), "the agent keeps trying");
+        assert!(server.connections.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_command_is_answered_with_an_error_the_server_can_decode() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut server = start_server(Script::UnexpectedCommand).await;
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            manager().start(server.url.clone()),
+        )
+        .await;
+
+        let _hello = server.received.recv().await.expect("the hello");
+        let answer = server
+            .received
+            .recv()
+            .await
+            .expect("the answer to the command");
+        assert_eq!(answer["command"], "ERROR", "the name the server knows");
+        assert_eq!(answer["errorCode"], 102);
+        assert!(answer.get("irrecoverable").is_none());
     }
 }

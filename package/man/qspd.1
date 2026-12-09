@@ -47,5 +47,15 @@ Logs are written to journald and can be viewed with:
 .EX
 journalctl -u qsp-agent.service
 .EE
+.SH EXIT STATUS
+.TP
+.B 78
+The signaling server reported an error that retrying cannot fix, for instance a wrong agent identifier or secret.
+The agent stops instead of connecting again, and the log gives the reason.
+The systemd service does not start it again either (RestartPreventExitStatus=78): fix the cause, in the
+configuration file, then start the service.
+.PP
+The other errors of the connection to the signaling server are retried with the delays of
+.B connectionRetryDelaySeconds.
 .SH AUTHOR
 Florian MAZEN
