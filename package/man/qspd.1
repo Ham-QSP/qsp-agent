@@ -57,7 +57,7 @@ configuration file, then start the service.
 .PP
 The other errors of the connection to the signaling server are retried with the delays of
 .B connectionRetryDelaySeconds,
-each drawn at random between half its value and its value.
+each drawn at random below its value, by half of it and by 10 seconds at most.
 A connection on which nothing came from the server for 2.5 of its ping intervals is taken as dead and
 opened again.
 .SH AUTHOR

@@ -32,7 +32,7 @@ agentSecret = "AGENT_SECRET_CONNECTION_KEY_SET_IN_THE_SINAGLING_SERVER"
 
 # Delay between connection attempts, in seconds.
 # The last value is reused for all following retries. Each delay is drawn at
-# random between half its value and its value.
+# random below its value, by half of it and by 10 seconds at most.
 #connectionRetryDelaySeconds = [1, 1, 3, 5, 15, 30, 60]
 
 

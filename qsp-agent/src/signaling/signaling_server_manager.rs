@@ -48,10 +48,16 @@ fn dead_connection_timeout(ping_interval_seconds: Option<u64>) -> Option<Duratio
         .map(|seconds| Duration::from_secs(seconds).mul_f64(MISSED_PINGS_BEFORE_DEAD))
 }
 
-/// A retry delay drawn between half the configured delay and the delay itself (`random` in [0, 1)). When the
-/// server comes back after an outage, the agents that lost it together do not all connect in the same instant.
+/// The largest part of a retry delay that is drawn at random.
+const MAX_RETRY_JITTER: Duration = Duration::from_secs(10);
+
+/// A retry delay drawn at random below the configured delay (`random` in [0, 1)): by half of it at most, and by
+/// [MAX_RETRY_JITTER] at most, so that a long delay stays close to what is configured (50 to 60 s for 60 s).
+/// When the server comes back after an outage, the agents that lost it together do not all connect in the same
+/// instant.
 fn jittered(delay: Duration, random: f64) -> Duration {
-    delay.mul_f64(0.5 + 0.5 * random.clamp(0.0, 1.0))
+    let jitter = (delay / 2).min(MAX_RETRY_JITTER);
+    delay - jitter + jitter.mul_f64(random.clamp(0.0, 1.0))
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -973,12 +979,24 @@ mod keepalive_tests {
     }
 
     #[test]
-    fn a_retry_delay_is_drawn_between_its_half_and_itself() {
-        let delay = Duration::from_secs(60);
-        assert_eq!(jittered(delay, 0.0), Duration::from_secs(30));
-        assert_eq!(jittered(delay, 0.5), Duration::from_secs(45));
+    fn a_short_retry_delay_is_drawn_between_its_half_and_itself() {
+        let delay = Duration::from_secs(15);
+        assert_eq!(jittered(delay, 0.0), Duration::from_millis(7_500));
+        assert_eq!(jittered(delay, 0.5), Duration::from_millis(11_250));
         assert!(jittered(delay, 0.999_999) <= delay);
         assert_eq!(jittered(delay, 7.0), delay, "out of range is clamped");
         assert_eq!(jittered(Duration::ZERO, 0.5), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_random_part_of_a_long_retry_delay_is_ten_seconds_at_most() {
+        let delay = Duration::from_secs(60);
+        assert_eq!(jittered(delay, 0.0), Duration::from_secs(50));
+        assert_eq!(jittered(delay, 0.5), Duration::from_secs(55));
+        assert!(jittered(delay, 0.999_999) <= delay);
+        assert_eq!(
+            jittered(Duration::from_secs(20), 0.0),
+            Duration::from_secs(10)
+        );
     }
 }
