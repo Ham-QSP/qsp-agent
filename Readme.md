@@ -134,7 +134,13 @@ If `connectionRetryDelaySeconds` is omitted, the default sequence is:
 [1, 1, 3, 5, 15, 30, 60]
 ```
 
-The last value is reused indefinitely for later retries.
+The last value is reused indefinitely for later retries. Each delay is drawn at random between half its
+value and its value, so that agents that lost the server together (after a restart of the server) do not
+all connect again in the same instant.
+
+When the signaling server announces that it pings its agents (`pingInterval` in its hello, protocol 0.2),
+the agent takes a connection on which nothing came for 2.5 ping intervals as dead (dropped by a proxy or
+the network without a close) and connects again.
 
 #### `[transceiver]`
 

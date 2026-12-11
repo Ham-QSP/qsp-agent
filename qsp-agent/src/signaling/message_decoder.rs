@@ -63,6 +63,13 @@ pub struct ServerDescription {
     pub protocol_minor_version: i32,
     #[serde(rename = "serverName")]
     pub server_name: String,
+    /// Seconds between two WebSocket pings of the server (protocol 0.2); absent when the server does not ping.
+    #[serde(
+        rename = "pingInterval",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ping_interval: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,6 +120,25 @@ mod tests {
     fn decoded(json: &str) -> serde_json::Value {
         let message = decode_agent_message(json.to_string()).expect("a decodable message");
         serde_json::to_value(&message).expect("serializable")
+    }
+
+    #[test]
+    fn the_server_hello_gives_the_ping_interval_when_there_is_one() {
+        let base = r#""serverType":"QSP Simple Signal Server","version":"0.5.0","protocolMajorVersion":0,"serverName":"QSP DEV""#;
+        let with = format!(
+            r#"{{"command":"SERVER_HELLO","data":{{{base},"protocolMinorVersion":2,"pingInterval":25}}}}"#
+        );
+        let without =
+            format!(r#"{{"command":"SERVER_HELLO","data":{{{base},"protocolMinorVersion":1}}}}"#);
+
+        let Ok(AgentSocketMessage::ServerHello { data }) = decode_agent_message(with) else {
+            panic!("a server hello");
+        };
+        assert_eq!(data.ping_interval, Some(25));
+        let Ok(AgentSocketMessage::ServerHello { data }) = decode_agent_message(without) else {
+            panic!("a server hello of protocol 0.1");
+        };
+        assert_eq!(data.ping_interval, None);
     }
 
     #[test]

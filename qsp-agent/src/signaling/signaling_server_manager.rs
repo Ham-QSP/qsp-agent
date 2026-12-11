@@ -34,7 +34,25 @@ use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
 use crate::{AGENT_TYPE_NAME, APPLICATION_VERSION};
 
 const PROTOCOL_VERSION_MAJOR: i32 = 0;
-const PROTOCOL_VERSION_MINOR: i32 = 1;
+/// 2: understands the pingInterval of the server hello.
+const PROTOCOL_VERSION_MINOR: i32 = 2;
+
+/// How many ping intervals without anything from the server make the connection dead: two pings may be lost.
+const MISSED_PINGS_BEFORE_DEAD: f64 = 2.5;
+
+/// How long the agent waits for a frame of the server before taking the connection as dead, from the ping
+/// interval that the server announces. None (no check, as before) when the server does not ping.
+fn dead_connection_timeout(ping_interval_seconds: Option<u64>) -> Option<Duration> {
+    ping_interval_seconds
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| Duration::from_secs(seconds).mul_f64(MISSED_PINGS_BEFORE_DEAD))
+}
+
+/// A retry delay drawn between half the configured delay and the delay itself (`random` in [0, 1)). When the
+/// server comes back after an outage, the agents that lost it together do not all connect in the same instant.
+fn jittered(delay: Duration, random: f64) -> Duration {
+    delay.mul_f64(0.5 + 0.5 * random.clamp(0.0, 1.0))
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum SignalingServerError {
@@ -210,10 +228,13 @@ impl SignalingServerManager {
                 } => failed_attempts += 1,
             }
 
-            let retry_delay = self.retry_delay_for_failed_attempts(failed_attempts);
+            let retry_delay = jittered(
+                self.retry_delay_for_failed_attempts(failed_attempts),
+                fastrand::f64(),
+            );
             info!(
-                "Retrying signaling server connection in {} seconds",
-                retry_delay.as_secs()
+                "Retrying signaling server connection in {:.1} seconds",
+                retry_delay.as_secs_f64()
             );
             sleep(retry_delay).await;
         }
@@ -228,7 +249,27 @@ impl SignalingServerManager {
             self.agent_description.clone(),
         ));
 
-        while let Some(message) = read.next().await {
+        // Set by the server hello when the server pings: past it without any frame, the connection is dead (a
+        // proxy or the network dropped it without closing), and the agent connects again.
+        let mut dead_after: Option<Duration> = None;
+
+        loop {
+            let next = match dead_after {
+                None => read.next().await,
+                Some(limit) => match tokio::time::timeout(limit, read.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        warn!(
+                            "Nothing from the signaling server for {} seconds: the connection is dead",
+                            limit.as_secs_f64()
+                        );
+                        return Ok(());
+                    }
+                },
+            };
+            let Some(message) = next else {
+                break;
+            };
             let message = match message {
                 Ok(message) => message,
                 Err(err) => {
@@ -253,6 +294,9 @@ impl SignalingServerManager {
                 }
             };
             let msg = decode_agent_message(message)?;
+            if let AgentSocketMessage::ServerHello { data } = &msg {
+                dead_after = dead_connection_timeout(data.ping_interval);
+            }
             let tx_message = SignalingServerManager::process_message(
                 self.webrtc_session_manager.clone(),
                 session.clone(),
@@ -583,6 +627,11 @@ mod server_tests {
         PlainClose,
         /// A command that an agent does not expect.
         UnexpectedCommand,
+        /// Announces pings every second, sends one, then nothing more and does not close: a connection
+        /// dropped silently.
+        PingThenSilence,
+        /// Announces pings every second and sends them, for a few seconds.
+        PingRegularly,
     }
 
     struct FakeServer {
@@ -592,12 +641,22 @@ mod server_tests {
         received: mpsc::UnboundedReceiver<Value>,
     }
 
-    fn server_hello() -> String {
-        json!({"command": "SERVER_HELLO", "data": {
+    fn server_hello(script: &Script) -> String {
+        let mut hello = json!({"command": "SERVER_HELLO", "data": {
             "serverType": "fake", "version": "0", "protocolMajorVersion": 0,
             "protocolMinorVersion": 1, "serverName": "fake"
-        }})
-        .to_string()
+        }});
+        if matches!(script, Script::PingThenSilence | Script::PingRegularly) {
+            hello["data"]["protocolMinorVersion"] = json!(2);
+            hello["data"]["pingInterval"] = json!(1);
+        }
+        hello.to_string()
+    }
+
+    /// Whether a pong comes back in a moment.
+    async fn pong_received(socket: &mut WebSocketStream<TcpStream>) -> bool {
+        let frame = tokio::time::timeout(Duration::from_millis(500), socket.next()).await;
+        matches!(frame, Ok(Some(Ok(Message::Pong(_)))))
     }
 
     async fn start_server(script: Script) -> FakeServer {
@@ -642,7 +701,7 @@ mod server_tests {
             .await
             .expect("handshake");
         socket
-            .send(Message::text(server_hello()))
+            .send(Message::text(server_hello(&script)))
             .await
             .expect("hello");
         sender
@@ -684,6 +743,27 @@ mod server_tests {
                     .send(next_json(&mut socket).await)
                     .expect("the answer");
                 socket.close(None).await.expect("close");
+            }
+            Script::PingThenSilence => {
+                socket
+                    .send(Message::Ping(Default::default()))
+                    .await
+                    .expect("ping");
+                let pong = pong_received(&mut socket).await;
+                sender.send(json!({"pong": pong})).expect("the pong");
+                // keeps the socket open and says nothing
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Script::PingRegularly => {
+                for _ in 0..8 {
+                    socket
+                        .send(Message::Ping(Default::default()))
+                        .await
+                        .expect("ping");
+                    let pong = pong_received(&mut socket).await;
+                    sender.send(json!({"pong": pong})).expect("the pong");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
             }
         }
     }
@@ -828,5 +908,77 @@ mod server_tests {
         assert_eq!(answer["command"], "ERROR", "the name the server knows");
         assert_eq!(answer["errorCode"], 102);
         assert!(answer.get("irrecoverable").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_agent_answers_the_pings_and_stays_connected_while_they_come() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut server = start_server(Script::PingRegularly).await;
+
+        // 4 s: longer than the 2.5 s without anything that make a connection dead
+        let _ =
+            tokio::time::timeout(Duration::from_secs(4), manager().start(server.url.clone())).await;
+
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            1,
+            "no reconnection"
+        );
+        let _hello = server.received.recv().await.expect("the hello");
+        for _ in 0..3 {
+            let pong = server.received.recv().await.expect("a pong report");
+            assert_eq!(pong["pong"], true, "every ping is answered");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_goes_silent_is_dropped_and_opened_again() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut server = start_server(Script::PingThenSilence).await;
+
+        // dead after 2.5 s of silence, then a retry delay of at most 1 s
+        let _ = tokio::time::timeout(
+            Duration::from_millis(5000),
+            manager().start(server.url.clone()),
+        )
+        .await;
+
+        assert!(
+            server.connections.load(Ordering::SeqCst) >= 2,
+            "the agent connected again"
+        );
+        let _hello = server.received.recv().await.expect("the hello");
+        let pong = server.received.recv().await.expect("a pong report");
+        assert_eq!(pong["pong"], true);
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::{dead_connection_timeout, jittered};
+    use std::time::Duration;
+
+    #[test]
+    fn the_connection_is_dead_after_two_and_a_half_ping_intervals() {
+        assert_eq!(
+            dead_connection_timeout(Some(25)),
+            Some(Duration::from_millis(62_500))
+        );
+    }
+
+    #[test]
+    fn without_pings_the_connection_is_not_checked() {
+        assert_eq!(dead_connection_timeout(None), None);
+        assert_eq!(dead_connection_timeout(Some(0)), None);
+    }
+
+    #[test]
+    fn a_retry_delay_is_drawn_between_its_half_and_itself() {
+        let delay = Duration::from_secs(60);
+        assert_eq!(jittered(delay, 0.0), Duration::from_secs(30));
+        assert_eq!(jittered(delay, 0.5), Duration::from_secs(45));
+        assert!(jittered(delay, 0.999_999) <= delay);
+        assert_eq!(jittered(delay, 7.0), delay, "out of range is clamped");
+        assert_eq!(jittered(Duration::ZERO, 0.5), Duration::ZERO);
     }
 }
