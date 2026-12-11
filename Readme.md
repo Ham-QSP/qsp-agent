@@ -135,12 +135,20 @@ If `connectionRetryDelaySeconds` is omitted, the default sequence is:
 ```
 
 The last value is reused indefinitely for later retries. Each delay is drawn at random below its value, by
-half of it at most and by 10 seconds at most (between 50 and 60 seconds for 60), so that agents that lost the server together (after a restart of the server) do not
-all connect again in the same instant.
+half of it at most and by 10 seconds at most (between 50 and 60 seconds for 60), so that agents that lost
+the server together (after a restart of the server) do not all connect again in the same instant.
 
 When the signaling server announces that it pings its agents (`pingInterval` in its hello, protocol 0.2),
 the agent takes a connection on which nothing came for 2.5 ping intervals as dead (dropped by a proxy or
 the network without a close) and connects again.
+
+Expert parameters, which should normally not be modified (a value out of its range is replaced by its
+default, with a warning in the log):
+
+- `retryJitterRatio`: part of each retry delay drawn at random, as a fraction of the delay (0 to 1). Default: `0.5`
+- `retryJitterMaxSeconds`: largest part of a retry delay drawn at random, in seconds. Default: `10`
+- `deadConnectionPingIntervals`: ping intervals of the server without anything received after which the
+  connection is dead (more than 1). Default: `2.5`
 
 #### `[transceiver]`
 

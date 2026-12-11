@@ -57,8 +57,14 @@ configuration file, then start the service.
 .PP
 The other errors of the connection to the signaling server are retried with the delays of
 .B connectionRetryDelaySeconds,
-each drawn at random below its value, by half of it and by 10 seconds at most.
+each drawn at random below its value, by half of it and by 10 seconds at most
+(expert parameters
+.B retryJitterRatio
+and
+.BR retryJitterMaxSeconds ).
 A connection on which nothing came from the server for 2.5 of its ping intervals is taken as dead and
-opened again.
+opened again (expert parameter
+.BR deadConnectionPingIntervals ).
+These expert parameters should normally not be modified.
 .SH AUTHOR
 Florian MAZEN

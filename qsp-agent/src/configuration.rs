@@ -45,6 +45,21 @@ pub struct SignalingServer {
         default = "default_connection_retry_delay_seconds"
     )]
     pub connection_retry_delay_seconds: Vec<u64>,
+    /// Part of each retry delay drawn at random, as a fraction of the delay (0 to 1).
+    #[serde(rename = "retryJitterRatio", default = "default_retry_jitter_ratio")]
+    pub retry_jitter_ratio: f64,
+    /// Largest part of a retry delay drawn at random, in seconds.
+    #[serde(
+        rename = "retryJitterMaxSeconds",
+        default = "default_retry_jitter_max_seconds"
+    )]
+    pub retry_jitter_max_seconds: u64,
+    /// Ping intervals of the server without any frame after which the connection is dead (more than 1).
+    #[serde(
+        rename = "deadConnectionPingIntervals",
+        default = "default_dead_connection_ping_intervals"
+    )]
+    pub dead_connection_ping_intervals: f64,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -68,6 +83,18 @@ fn default_state_polling_interval_ms() -> u64 {
 
 fn default_connection_retry_delay_seconds() -> Vec<u64> {
     vec![1, 1, 3, 5, 15, 30, 60]
+}
+
+pub(crate) fn default_retry_jitter_ratio() -> f64 {
+    0.5
+}
+
+pub(crate) fn default_retry_jitter_max_seconds() -> u64 {
+    10
+}
+
+pub(crate) fn default_dead_connection_ping_intervals() -> f64 {
+    2.5
 }
 
 fn default_pid_file() -> PathBuf {

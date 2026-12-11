@@ -26,7 +26,10 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream,
 };
 
-use crate::configuration::Configuration;
+use crate::configuration::{
+    default_dead_connection_ping_intervals, default_retry_jitter_max_seconds,
+    default_retry_jitter_ratio, Configuration, SignalingServer,
+};
 use crate::signaling::message_decoder::{
     decode_agent_message, AgentDescription, AgentSocketMessage, ClientInitResponsePayload,
 };
@@ -37,27 +40,77 @@ const PROTOCOL_VERSION_MAJOR: i32 = 0;
 /// 2: understands the pingInterval of the server hello.
 const PROTOCOL_VERSION_MINOR: i32 = 2;
 
-/// How many ping intervals without anything from the server make the connection dead: two pings may be lost.
-const MISSED_PINGS_BEFORE_DEAD: f64 = 2.5;
-
-/// How long the agent waits for a frame of the server before taking the connection as dead, from the ping
-/// interval that the server announces. None (no check, as before) when the server does not ping.
-fn dead_connection_timeout(ping_interval_seconds: Option<u64>) -> Option<Duration> {
-    ping_interval_seconds
-        .filter(|seconds| *seconds > 0)
-        .map(|seconds| Duration::from_secs(seconds).mul_f64(MISSED_PINGS_BEFORE_DEAD))
+/// The tuning of the connection to the signaling server: dead connection detection and the random part of the
+/// retry delays. Set by the expert parameters of the configuration, checked by [ConnectionTuning::from_config].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ConnectionTuning {
+    /// How many ping intervals without anything from the server make the connection dead (2.5: two pings may be
+    /// lost).
+    dead_after_ping_intervals: f64,
+    /// Part of a retry delay drawn at random, as a fraction of the delay.
+    retry_jitter_ratio: f64,
+    /// Largest part of a retry delay drawn at random, so that a long delay stays close to what is configured.
+    retry_jitter_max: Duration,
 }
 
-/// The largest part of a retry delay that is drawn at random.
-const MAX_RETRY_JITTER: Duration = Duration::from_secs(10);
+impl Default for ConnectionTuning {
+    fn default() -> Self {
+        Self {
+            dead_after_ping_intervals: default_dead_connection_ping_intervals(),
+            retry_jitter_ratio: default_retry_jitter_ratio(),
+            retry_jitter_max: Duration::from_secs(default_retry_jitter_max_seconds()),
+        }
+    }
+}
 
-/// A retry delay drawn at random below the configured delay (`random` in [0, 1)): by half of it at most, and by
-/// [MAX_RETRY_JITTER] at most, so that a long delay stays close to what is configured (50 to 60 s for 60 s).
-/// When the server comes back after an outage, the agents that lost it together do not all connect in the same
-/// instant.
-fn jittered(delay: Duration, random: f64) -> Duration {
-    let jitter = (delay / 2).min(MAX_RETRY_JITTER);
-    delay - jitter + jitter.mul_f64(random.clamp(0.0, 1.0))
+impl ConnectionTuning {
+    /// The tuning of the configuration; a value out of its range is replaced by its default, with a warning.
+    fn from_config(config: &SignalingServer) -> Self {
+        let defaults = Self::default();
+        let dead_after_ping_intervals = if config.dead_connection_ping_intervals.is_finite()
+            && config.dead_connection_ping_intervals > 1.0
+        {
+            config.dead_connection_ping_intervals
+        } else {
+            warn!(
+                "deadConnectionPingIntervals must be more than 1, not {}: using {}",
+                config.dead_connection_ping_intervals, defaults.dead_after_ping_intervals
+            );
+            defaults.dead_after_ping_intervals
+        };
+        let retry_jitter_ratio = if (0.0..=1.0).contains(&config.retry_jitter_ratio) {
+            config.retry_jitter_ratio
+        } else {
+            warn!(
+                "retryJitterRatio must be between 0 and 1, not {}: using {}",
+                config.retry_jitter_ratio, defaults.retry_jitter_ratio
+            );
+            defaults.retry_jitter_ratio
+        };
+        Self {
+            dead_after_ping_intervals,
+            retry_jitter_ratio,
+            retry_jitter_max: Duration::from_secs(config.retry_jitter_max_seconds),
+        }
+    }
+
+    /// How long the agent waits for a frame of the server before taking the connection as dead, from the ping
+    /// interval that the server announces. None (no check, as before) when the server does not ping.
+    fn dead_connection_timeout(&self, ping_interval_seconds: Option<u64>) -> Option<Duration> {
+        ping_interval_seconds
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| Duration::from_secs(seconds).mul_f64(self.dead_after_ping_intervals))
+    }
+
+    /// A retry delay drawn at random below the configured delay (`random` in [0, 1)): by [Self::retry_jitter_ratio]
+    /// of it at most, and by [Self::retry_jitter_max] at most (50 to 60 s for 60 s with the defaults). When the
+    /// server comes back after an outage, the agents that lost it together do not all connect in the same instant.
+    fn jittered(&self, delay: Duration, random: f64) -> Duration {
+        let jitter = delay
+            .mul_f64(self.retry_jitter_ratio)
+            .min(self.retry_jitter_max);
+        delay - jitter + jitter.mul_f64(random.clamp(0.0, 1.0))
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -178,6 +231,7 @@ pub struct SignalingServerManager {
     agent_description: Arc<AgentDescription>,
     webrtc_session_manager: Arc<WebrtcSessionManager>,
     connection_retry_delays: Arc<Vec<Duration>>,
+    tuning: ConnectionTuning,
 }
 
 impl SignalingServerManager {
@@ -197,6 +251,8 @@ impl SignalingServerManager {
                 .collect()
         };
 
+        let tuning = ConnectionTuning::from_config(&config.signaling_server);
+
         Self {
             agent_description: Arc::new(AgentDescription {
                 agent_type: Arc::new(AGENT_TYPE_NAME.to_string()),
@@ -210,6 +266,7 @@ impl SignalingServerManager {
             }),
             webrtc_session_manager,
             connection_retry_delays: Arc::new(connection_retry_delays),
+            tuning,
         }
     }
     /// Keeps the agent connected to the signaling server, reconnecting after a delay when the connection
@@ -234,7 +291,7 @@ impl SignalingServerManager {
                 } => failed_attempts += 1,
             }
 
-            let retry_delay = jittered(
+            let retry_delay = self.tuning.jittered(
                 self.retry_delay_for_failed_attempts(failed_attempts),
                 fastrand::f64(),
             );
@@ -301,7 +358,7 @@ impl SignalingServerManager {
             };
             let msg = decode_agent_message(message)?;
             if let AgentSocketMessage::ServerHello { data } = &msg {
-                dead_after = dead_connection_timeout(data.ping_interval);
+                dead_after = self.tuning.dead_connection_timeout(data.ping_interval);
             }
             let tx_message = SignalingServerManager::process_message(
                 self.webrtc_session_manager.clone(),
@@ -961,42 +1018,130 @@ mod server_tests {
 
 #[cfg(test)]
 mod keepalive_tests {
-    use super::{dead_connection_timeout, jittered};
+    use super::ConnectionTuning;
+    use crate::configuration::Configuration;
     use std::time::Duration;
+
+    fn tuning_of(parameters: &str) -> ConnectionTuning {
+        let configuration: Configuration = toml::from_str(&format!(
+            r#"
+            name = "test agent"
+            description = "tuning test"
+
+            [signaling_server]
+            url = "ws://localhost:1/server/session"
+            agentId = "an-id"
+            agentSecret = "a-secret"
+            {parameters}
+
+            [transceiver]
+            model = 1
+            "#
+        ))
+        .expect("valid test configuration");
+        ConnectionTuning::from_config(&configuration.signaling_server)
+    }
+
+    #[test]
+    fn without_the_expert_parameters_the_tuning_is_the_default_one() {
+        assert_eq!(tuning_of(""), ConnectionTuning::default());
+        assert_eq!(
+            ConnectionTuning::default(),
+            ConnectionTuning {
+                dead_after_ping_intervals: 2.5,
+                retry_jitter_ratio: 0.5,
+                retry_jitter_max: Duration::from_secs(10),
+            }
+        );
+    }
+
+    #[test]
+    fn the_expert_parameters_are_read_from_the_configuration() {
+        let tuning = tuning_of(
+            "deadConnectionPingIntervals = 4.0\nretryJitterRatio = 0.2\nretryJitterMaxSeconds = 3",
+        );
+
+        assert_eq!(
+            tuning,
+            ConnectionTuning {
+                dead_after_ping_intervals: 4.0,
+                retry_jitter_ratio: 0.2,
+                retry_jitter_max: Duration::from_secs(3),
+            }
+        );
+    }
+
+    #[test]
+    fn an_expert_parameter_out_of_its_range_is_replaced_by_its_default() {
+        let tuning = tuning_of("deadConnectionPingIntervals = 1.0\nretryJitterRatio = 1.5");
+
+        assert_eq!(tuning, ConnectionTuning::default());
+        assert_eq!(tuning_of("retryJitterRatio = -0.1").retry_jitter_ratio, 0.5);
+    }
 
     #[test]
     fn the_connection_is_dead_after_two_and_a_half_ping_intervals() {
         assert_eq!(
-            dead_connection_timeout(Some(25)),
+            ConnectionTuning::default().dead_connection_timeout(Some(25)),
             Some(Duration::from_millis(62_500))
+        );
+        let tuning = tuning_of("deadConnectionPingIntervals = 4.0");
+        assert_eq!(
+            tuning.dead_connection_timeout(Some(25)),
+            Some(Duration::from_secs(100))
         );
     }
 
     #[test]
     fn without_pings_the_connection_is_not_checked() {
-        assert_eq!(dead_connection_timeout(None), None);
-        assert_eq!(dead_connection_timeout(Some(0)), None);
+        let tuning = ConnectionTuning::default();
+        assert_eq!(tuning.dead_connection_timeout(None), None);
+        assert_eq!(tuning.dead_connection_timeout(Some(0)), None);
     }
 
     #[test]
     fn a_short_retry_delay_is_drawn_between_its_half_and_itself() {
+        let tuning = ConnectionTuning::default();
         let delay = Duration::from_secs(15);
-        assert_eq!(jittered(delay, 0.0), Duration::from_millis(7_500));
-        assert_eq!(jittered(delay, 0.5), Duration::from_millis(11_250));
-        assert!(jittered(delay, 0.999_999) <= delay);
-        assert_eq!(jittered(delay, 7.0), delay, "out of range is clamped");
-        assert_eq!(jittered(Duration::ZERO, 0.5), Duration::ZERO);
+        assert_eq!(tuning.jittered(delay, 0.0), Duration::from_millis(7_500));
+        assert_eq!(tuning.jittered(delay, 0.5), Duration::from_millis(11_250));
+        assert!(tuning.jittered(delay, 0.999_999) <= delay);
+        assert_eq!(
+            tuning.jittered(delay, 7.0),
+            delay,
+            "out of range is clamped"
+        );
+        assert_eq!(tuning.jittered(Duration::ZERO, 0.5), Duration::ZERO);
     }
 
     #[test]
     fn the_random_part_of_a_long_retry_delay_is_ten_seconds_at_most() {
+        let tuning = ConnectionTuning::default();
         let delay = Duration::from_secs(60);
-        assert_eq!(jittered(delay, 0.0), Duration::from_secs(50));
-        assert_eq!(jittered(delay, 0.5), Duration::from_secs(55));
-        assert!(jittered(delay, 0.999_999) <= delay);
+        assert_eq!(tuning.jittered(delay, 0.0), Duration::from_secs(50));
+        assert_eq!(tuning.jittered(delay, 0.5), Duration::from_secs(55));
+        assert!(tuning.jittered(delay, 0.999_999) <= delay);
         assert_eq!(
-            jittered(Duration::from_secs(20), 0.0),
+            tuning.jittered(Duration::from_secs(20), 0.0),
             Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn the_random_part_follows_the_expert_parameters() {
+        let tuning = tuning_of("retryJitterRatio = 0.2\nretryJitterMaxSeconds = 3");
+        assert_eq!(
+            tuning.jittered(Duration::from_secs(10), 0.0),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            tuning.jittered(Duration::from_secs(60), 0.0),
+            Duration::from_secs(57)
+        );
+        let none = tuning_of("retryJitterRatio = 0.0");
+        assert_eq!(
+            none.jittered(Duration::from_secs(60), 0.3),
+            Duration::from_secs(60)
         );
     }
 }
