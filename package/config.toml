@@ -31,8 +31,24 @@ agentId = "AGENT_ID_REGISTRED_IN_THE_SINAGLING_SERVER"
 agentSecret = "AGENT_SECRET_CONNECTION_KEY_SET_IN_THE_SINAGLING_SERVER"
 
 # Delay between connection attempts, in seconds.
-# The last value is reused for all following retries.
+# The last value is reused for all following retries. Each delay is drawn at
+# random below its value, by half of it and by 10 seconds at most (see the
+# expert parameters below).
 #connectionRetryDelaySeconds = [1, 1, 3, 5, 15, 30, 60]
+
+# --- Expert parameters ---------------------------------------------------------
+# WARNING: these parameters should normally NOT be modified. The default values
+# are suited to the QSP servers; a wrong value can make the agent reconnect in a
+# loop, or show as online long after its connection is lost.
+#
+# Part of each retry delay drawn at random, as a fraction of the delay (0 to 1).
+# It spreads the reconnections of the agents after a restart of the server.
+#retryJitterRatio = 0.5
+# Largest part of a retry delay drawn at random, in seconds.
+#retryJitterMaxSeconds = 10
+# The connection is taken as dead, and opened again, when nothing came from the
+# server for this many of its ping intervals (more than 1).
+#deadConnectionPingIntervals = 2.5
 
 
 ###############################################################################

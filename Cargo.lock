@@ -2037,6 +2037,7 @@ dependencies = [
  "chrono",
  "clap",
  "cpal",
+ "fastrand",
  "flume",
  "futures",
  "futures-channel",
