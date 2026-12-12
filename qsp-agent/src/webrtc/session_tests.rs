@@ -33,8 +33,9 @@ use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentCo
 use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPayload;
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage as TransceiverPayload;
 use qsp_proto_files::qsp::message::v1::{
-    AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFrequencyMessage,
-    TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
+    AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFilterMessage,
+    TrxFrequencyMessage, TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
+    TrxModeMessage, TrxVfoMode,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -203,6 +204,51 @@ async fn wait_for_function(client: &TestClient, wanted: TrxFunction, enabled: bo
             .await
             .unwrap_or_else(|| panic!("{wanted:?} function {enabled} within TIMEOUT"));
         if as_function(&message, wanted) == Some(enabled) {
+            return;
+        }
+    }
+}
+
+fn filter(width_hz: u32) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::FilterMessage(TrxFilterMessage {
+                vfo_id: 0,
+                width_hz,
+            })),
+        })),
+    }
+}
+
+fn mode(mode: TrxVfoMode) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::ModeMessage(TrxModeMessage {
+                vfo_id: 0,
+                mode: mode as i32,
+            })),
+        })),
+    }
+}
+
+fn as_filter(message: &AgentControlMessage) -> Option<u32> {
+    match &message.message {
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::FilterMessage(filter)),
+        })) => Some(filter.width_hz),
+        _ => None,
+    }
+}
+
+/// Reads messages until a filter width update with this width arrives.
+async fn wait_for_filter(client: &TestClient, width_hz: u32) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .unwrap_or_else(|| panic!("filter width {width_hz} within TIMEOUT"));
+        if as_filter(&message) == Some(width_hz) {
             return;
         }
     }
@@ -484,6 +530,60 @@ async fn a_preamp_the_rig_does_not_list_is_refused() {
     client.send(hello()).await;
     client.send(level(TrxLevel::Preamp, 0.0)).await;
     wait_for_level(&client, TrxLevel::Preamp, 0.0).await;
+}
+
+#[tokio::test]
+async fn the_capabilities_list_the_filter_widths_of_each_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    let usb = capabilities
+        .filters
+        .iter()
+        .find(|filters| filters.mode == TrxVfoMode::Usb as i32)
+        .expect("filters for USB");
+    assert_eq!(usb.normal_width_hz, 2400);
+    assert_eq!(usb.widths_hz, vec![1800, 2400, 3000]);
+}
+
+#[tokio::test]
+async fn a_filter_command_comes_back_as_a_filter_update() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(mode(TrxVfoMode::Usb)).await;
+    // The mode takes its normal width first
+    wait_for_filter(&client, 2400).await;
+
+    client.send(filter(1800)).await;
+    wait_for_filter(&client, 1800).await;
+    assert_eq!(transceiver.current_filter_width(), Some(1800));
+
+    // A width the rig does not list for the mode is refused: the filter stays
+    client.send(filter(1234)).await;
+    client.send(filter(3000)).await;
+    wait_for_filter(&client, 3000).await;
+}
+
+#[tokio::test]
+async fn a_new_mode_takes_the_normal_filter_width_of_the_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(mode(TrxVfoMode::Usb)).await;
+    client.send(filter(1800)).await;
+    wait_for_filter(&client, 1800).await;
+
+    client.send(mode(TrxVfoMode::Cw)).await;
+    wait_for_filter(&client, 500).await;
 }
 
 #[tokio::test]

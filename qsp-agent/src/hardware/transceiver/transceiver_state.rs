@@ -24,6 +24,8 @@ pub type TransceiverMode = RigMode;
 pub struct TransceiverState {
     pub main_vfo_freq: u64,
     pub main_vfo_mode: Option<TransceiverMode>,
+    /// The width of the receive filter (the passband), in Hz.
+    pub main_vfo_filter_width_hz: Option<u32>,
     /// The last value read from the rig of each level it offers.
     pub levels: BTreeMap<RigLevel, f32>,
     /// The last state read from the rig of each function it offers.
@@ -56,6 +58,9 @@ pub enum TransceiverParameter {
     },
     Mode {
         mode: TransceiverMode,
+    },
+    FilterWidth {
+        width_hz: u32,
     },
     Level {
         level: RigLevel,

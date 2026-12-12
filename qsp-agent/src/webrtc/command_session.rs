@@ -22,7 +22,7 @@ use crate::webrtc::transceiver_mapping::{
     trx_vfo_mode_to_transceiver_mode,
 };
 use bytes::BytesMut;
-use hamlib::hamlib::{RigCaps, RigFrequencyRange, RigFunctionCaps, RigLevelCaps};
+use hamlib::hamlib::{RigCaps, RigFrequencyRange, RigFunctionCaps, RigLevelCaps, RigModeFilters};
 use hamlib::rig::{RigFunction, RigLevel, RigVfoOperation};
 use prost::Message;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentControlPayload;
@@ -33,9 +33,10 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage::
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage::ModeMessage;
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, Band, RigFrequencyRangeMessage as ProtoRigFrequencyRange, TrxAntenna,
-    TrxCapabilitiesMessage, TrxFrequencyMessage, TrxFunction, TrxFunctionCapability,
-    TrxFunctionMessage, TrxLevel, TrxLevelCapability, TrxLevelMessage, TrxModeMessage, TrxVfoFlag,
-    TrxVfoMode, TrxVfoOperation, TrxVfoOperationMessage,
+    TrxCapabilitiesMessage, TrxFilterMessage, TrxFrequencyMessage, TrxFunction,
+    TrxFunctionCapability, TrxFunctionMessage, TrxLevel, TrxLevelCapability, TrxLevelMessage,
+    TrxModeFilters, TrxModeMessage, TrxVfoFlag, TrxVfoMode, TrxVfoOperation,
+    TrxVfoOperationMessage,
 };
 use std::sync::Arc;
 use tracing::{debug, error, warn};
@@ -213,8 +214,20 @@ impl CommandSession {
                     );
                 }
             }
-            TransceiverPayload::FilterMessage(_) => {
-                warn!("Transceiver filter commands are not supported yet");
+            TransceiverPayload::FilterMessage(filter) => {
+                debug!(
+                    "Filter command received for VFO {}: {} Hz",
+                    filter.vfo_id, filter.width_hz
+                );
+                if let Err(error) = self
+                    .transceiver_manager
+                    .set_filter_width(filter.vfo_id, filter.width_hz)
+                {
+                    error!(
+                        "Failed to set VFO {} filter width to {} Hz: {}",
+                        filter.vfo_id, filter.width_hz, error.message
+                    );
+                }
             }
             TransceiverPayload::TrxVfoMessage(vfo_operation) => {
                 let Some(operation) = rig_vfo_operation_from_trx_vfo_operation(vfo_operation)
@@ -302,6 +315,9 @@ impl CommandSession {
                     evt_level_updated(level, value, message.subsystem, Arc::clone(&data_channel))
                         .await
                 }
+                TransceiverParameter::FilterWidth { width_hz } => {
+                    evt_filter_updated(width_hz, message.subsystem, Arc::clone(&data_channel)).await
+                }
                 TransceiverParameter::Function { function, enabled } => {
                     evt_function_updated(
                         function,
@@ -348,7 +364,20 @@ fn trx_capabilities_from_rig_caps(caps: RigCaps) -> TrxCapabilitiesMessage {
             .map(proto_function_capability_from_rig_function_caps)
             .collect(),
         preamp_db: caps.preamp_db,
+        filters: caps
+            .filters
+            .into_iter()
+            .map(proto_mode_filters_from_rig_mode_filters)
+            .collect(),
         ..Default::default()
+    }
+}
+
+fn proto_mode_filters_from_rig_mode_filters(filters: RigModeFilters) -> TrxModeFilters {
+    TrxModeFilters {
+        mode: transceiver_mode_to_trx_vfo_mode(filters.mode) as i32,
+        normal_width_hz: filters.normal_width_hz,
+        widths_hz: filters.widths_hz,
     }
 }
 
@@ -622,6 +651,42 @@ async fn evt_function_updated(
                 Err(Error::ErrDataChannelClosed) => false,
                 Err(error) => {
                     error!("Failed to send VFO {id} function update to DataChannel: {error}");
+                    true
+                }
+            }
+        }
+    }
+}
+
+async fn evt_filter_updated(
+    width_hz: u32,
+    transceiver_subsystem: TransceiverSubsystem,
+    data_channel: Arc<dyn DataChannel>,
+) -> bool {
+    match transceiver_subsystem {
+        TransceiverSubsystem::Vfo { id } => {
+            let message = AgentControlMessage {
+                message: Some(Transceiver(
+                    qsp_proto_files::qsp::message::v1::TransceiverMessage {
+                        transceiver_message: Some(TransceiverPayload::FilterMessage(
+                            TrxFilterMessage {
+                                vfo_id: id as u32,
+                                width_hz,
+                            },
+                        )),
+                    },
+                )),
+            };
+
+            let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+            match data_channel.send(bytes).await {
+                Ok(_) => {
+                    debug!("Sent VFO {id} filter width update to DataChannel: {width_hz} Hz");
+                    true
+                }
+                Err(Error::ErrDataChannelClosed) => false,
+                Err(error) => {
+                    error!("Failed to send VFO {id} filter width update to DataChannel: {error}");
                     true
                 }
             }
