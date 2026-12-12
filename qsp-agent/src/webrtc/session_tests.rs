@@ -33,8 +33,8 @@ use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentCo
 use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPayload;
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage as TransceiverPayload;
 use qsp_proto_files::qsp::message::v1::{
-    AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFrequencyMessage,
-    TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
+    AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFilterMessage,
+    TrxFrequencyMessage, TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -205,6 +205,17 @@ async fn wait_for_function(client: &TestClient, wanted: TrxFunction, enabled: bo
         if as_function(&message, wanted) == Some(enabled) {
             return;
         }
+    }
+}
+
+fn filter(width_hz: u32) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::FilterMessage(TrxFilterMessage {
+                vfo_id: 0,
+                width_hz,
+            })),
+        })),
     }
 }
 
@@ -484,6 +495,44 @@ async fn a_preamp_the_rig_does_not_list_is_refused() {
     client.send(hello()).await;
     client.send(level(TrxLevel::Preamp, 0.0)).await;
     wait_for_level(&client, TrxLevel::Preamp, 0.0).await;
+}
+
+#[tokio::test]
+async fn a_level_the_rig_refuses_is_dropped_and_the_next_commands_still_work() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(level(TrxLevel::Squelch, f32::NAN)).await;
+    // A filter command is not handled yet by this version of the agent
+    client
+        .send(function(TrxFunction::NoiseReduction, true))
+        .await;
+    client.send(filter(2400)).await;
+    client.send(level(TrxLevel::Squelch, 0.75)).await;
+
+    wait_for_level(&client, TrxLevel::Squelch, 0.75).await;
+    // The same value again is not sent again
+    client.send(level(TrxLevel::Squelch, 0.75)).await;
+    client.send(level(TrxLevel::Squelch, 0.5)).await;
+    wait_for_level(&client, TrxLevel::Squelch, 0.5).await;
+}
+
+#[tokio::test]
+async fn setting_a_level_reports_the_errors_of_the_rig_and_of_the_value() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+
+    let not_a_number = transceiver
+        .set_level(0, hamlib::rig::RigLevel::Squelch, f32::NAN)
+        .expect_err("NaN is not a level");
+    assert!(not_a_number.message.contains("invalid value"));
+
+    // The rig has no such VFO: its error comes back
+    assert!(transceiver
+        .set_level(0x1234_5678, hamlib::rig::RigLevel::Squelch, 0.5)
+        .is_err());
 }
 
 #[tokio::test]
