@@ -34,7 +34,7 @@ use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPaylo
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage as TransceiverPayload;
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFrequencyMessage,
-    TrxLevel, TrxLevelMessage,
+    TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -168,6 +168,41 @@ async fn wait_for_level(client: &TestClient, wanted: TrxLevel, value: f32) {
             .await
             .unwrap_or_else(|| panic!("{wanted:?} level {value} within TIMEOUT"));
         if as_level(&message, wanted) == Some(value) {
+            return;
+        }
+    }
+}
+
+fn function(function: TrxFunction, enabled: bool) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::FunctionMessage(TrxFunctionMessage {
+                vfo_id: 0,
+                function: function as i32,
+                enabled,
+            })),
+        })),
+    }
+}
+
+fn as_function(message: &AgentControlMessage, wanted: TrxFunction) -> Option<bool> {
+    match &message.message {
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::FunctionMessage(function)),
+        })) if function.function == wanted as i32 => Some(function.enabled),
+        _ => None,
+    }
+}
+
+/// Reads messages until a function update of `wanted` with this state arrives.
+async fn wait_for_function(client: &TestClient, wanted: TrxFunction, enabled: bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .unwrap_or_else(|| panic!("{wanted:?} function {enabled} within TIMEOUT"));
+        if as_function(&message, wanted) == Some(enabled) {
             return;
         }
     }
@@ -359,6 +394,96 @@ async fn a_level_the_agent_does_not_handle_changes_nothing() {
 
     // The unknown level is dropped, the commands that follow still work
     wait_for_level(&client, TrxLevel::Squelch, 0.25).await;
+}
+
+#[tokio::test]
+async fn the_capabilities_list_the_noise_functions_levels_and_preamp_of_the_rig() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    for wanted in [
+        TrxLevel::NoiseReduction,
+        TrxLevel::NoiseBlanker,
+        TrxLevel::Preamp,
+    ] {
+        assert!(
+            capabilities
+                .levels
+                .iter()
+                .any(|level| level.level == wanted as i32),
+            "{wanted:?} level"
+        );
+    }
+    for wanted in [TrxFunction::NoiseReduction, TrxFunction::NoiseBlanker] {
+        assert!(
+            capabilities
+                .functions
+                .iter()
+                .any(|function| function.function == wanted as i32 && function.settable),
+            "{wanted:?} function"
+        );
+    }
+    assert_eq!(capabilities.preamp_db, vec![10]);
+}
+
+#[tokio::test]
+async fn a_function_command_comes_back_as_a_function_update() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client
+        .send(function(TrxFunction::NoiseReduction, true))
+        .await;
+    wait_for_function(&client, TrxFunction::NoiseReduction, true).await;
+    assert_eq!(
+        transceiver.current_function(hamlib::rig::RigFunction::NoiseReduction),
+        Some(true)
+    );
+
+    client
+        .send(function(TrxFunction::NoiseReduction, false))
+        .await;
+    wait_for_function(&client, TrxFunction::NoiseReduction, false).await;
+}
+
+#[tokio::test]
+async fn the_noise_levels_and_the_preamp_can_be_set() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(level(TrxLevel::NoiseReduction, 0.75)).await;
+    client.send(level(TrxLevel::NoiseBlanker, 0.5)).await;
+    client.send(level(TrxLevel::Preamp, 10.0)).await;
+
+    wait_for_level(&client, TrxLevel::NoiseReduction, 0.75).await;
+    wait_for_level(&client, TrxLevel::NoiseBlanker, 0.5).await;
+    wait_for_level(&client, TrxLevel::Preamp, 10.0).await;
+}
+
+#[tokio::test]
+async fn a_preamp_the_rig_does_not_list_is_refused() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    // The dummy rig only lists 10 dB: 5 dB would be rounded by the rig, so it is not sent
+    let error = transceiver
+        .set_level(0, hamlib::rig::RigLevel::Preamp, 5.0)
+        .expect_err("5 dB is not offered");
+    assert!(error.message.contains("preamplifier"), "{}", error.message);
+
+    // 0 (off) is always allowed
+    client.send(hello()).await;
+    client.send(level(TrxLevel::Preamp, 0.0)).await;
+    wait_for_level(&client, TrxLevel::Preamp, 0.0).await;
 }
 
 #[tokio::test]
