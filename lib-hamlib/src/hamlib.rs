@@ -7,7 +7,7 @@ use crate::hamlib_raw::{
     rig_debug_level_e_RIG_DEBUG_VERBOSE, rig_debug_level_e_RIG_DEBUG_WARN, rig_errcode_e_RIG_OK,
     rig_load_all_backends, rmode_t, vfo_op_t, RIG_CONF_END, RIG_MODE_NONE,
 };
-use crate::rig::{Rig, RigVfoOperation};
+use crate::rig::{Rig, RigLevel, RigVfoOperation};
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_int, c_long};
@@ -24,6 +24,20 @@ pub struct RigCaps {
     pub vfo_ops: Vec<RigVfoOperation>,
     pub rx_frequency_ranges: Vec<RigFrequencyRange>,
     pub tx_frequency_ranges: Vec<RigFrequencyRange>,
+    /// The levels the rig can read and/or set.
+    pub levels: Vec<RigLevelCaps>,
+}
+
+/// What the rig offers for one level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RigLevelCaps {
+    pub level: RigLevel,
+    pub readable: bool,
+    pub settable: bool,
+    pub min: f32,
+    pub max: f32,
+    /// 0 when the rig does not give a step.
+    pub step: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -302,8 +316,50 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
             (4, &(*caps).tx_range_list4),
             (5, &(*caps).tx_range_list5),
         ]),
+        levels: levels_mapper(caps),
     };
     rig
+}
+
+fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
+    RigLevel::all()
+        .iter()
+        .filter_map(|level| {
+            let bit = level.setting();
+            let (has_get, has_set, gran) = unsafe {
+                (
+                    (*caps).has_get_level,
+                    (*caps).has_set_level,
+                    (*caps).level_gran[level.index()],
+                )
+            };
+            let readable = has_get & bit != 0;
+            let settable = has_set & bit != 0;
+            if !readable && !settable {
+                return None;
+            }
+            let (min, max, step) = unsafe { (gran.min.f, gran.max.f, gran.step.f) };
+            let (min, max) = level_range(min, max);
+            Some(RigLevelCaps {
+                level: *level,
+                readable,
+                settable,
+                min,
+                max,
+                step,
+            })
+        })
+        .collect()
+}
+
+/// Hamlib leaves the range of a level undefined (all zero), and gives a float level only a step: its
+/// maximum is then 1.0.
+fn level_range(min: f32, max: f32) -> (f32, f32) {
+    if min == 0.0 && max == 0.0 {
+        (0.0, 1.0)
+    } else {
+        (min, max)
+    }
 }
 
 fn vfo_ops_mapper(vfo_ops: vfo_op_t) -> Vec<RigVfoOperation> {

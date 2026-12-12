@@ -13,7 +13,23 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverMode};
-use qsp_proto_files::qsp::message::v1::{Band, TrxVfoMode};
+use hamlib::rig::RigLevel;
+use qsp_proto_files::qsp::message::v1::{Band, TrxLevel, TrxVfoMode};
+
+pub(super) fn trx_level_to_rig_level(level: TrxLevel) -> Option<RigLevel> {
+    match level {
+        TrxLevel::Unspecified => None,
+        TrxLevel::Squelch => Some(RigLevel::Squelch),
+        // Not offered by the agent yet
+        TrxLevel::NoiseReduction | TrxLevel::NoiseBlanker | TrxLevel::Preamp => None,
+    }
+}
+
+pub(super) fn rig_level_to_trx_level(level: RigLevel) -> TrxLevel {
+    match level {
+        RigLevel::Squelch => TrxLevel::Squelch,
+    }
+}
 
 pub(super) fn trx_vfo_mode_to_transceiver_mode(mode: TrxVfoMode) -> Option<TransceiverMode> {
     match mode {

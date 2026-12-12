@@ -64,4 +64,46 @@ mod tests {
 
         assert_eq!(freq, 100.0);
     }
+
+    #[test]
+    fn dummy_rig_squelch_level() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+
+        let caps = rig.caps().unwrap();
+        let squelch = caps
+            .levels
+            .iter()
+            .find(|level| level.level == crate::rig::RigLevel::Squelch)
+            .expect("the dummy rig has a squelch");
+        assert!(squelch.readable && squelch.settable);
+        assert_eq!((squelch.min, squelch.max), (0.0, 1.0));
+
+        rig.set_level(0, crate::rig::RigLevel::Squelch, 0.25)
+            .unwrap();
+        assert_eq!(
+            rig.get_level(0, crate::rig::RigLevel::Squelch).unwrap(),
+            0.25
+        );
+    }
+
+    #[test]
+    fn levels_use_the_current_vfo_and_report_the_errors_of_hamlib() {
+        use crate::rig::RigLevel;
+
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+
+        // A VFO given explicitly is passed as it is (RIG_VFO_CURR here), and 0 is taken as the current one
+        let current_vfo = 1 << 29;
+        rig.set_level(current_vfo, RigLevel::Squelch, 0.5).unwrap();
+        assert_eq!(rig.get_level(0, RigLevel::Squelch).unwrap(), 0.5);
+
+        // A VFO the rig does not have is an error
+        let unknown_vfo = 0x1234_5678;
+        assert!(rig.get_level(unknown_vfo, RigLevel::Squelch).is_err());
+        assert!(rig.set_level(unknown_vfo, RigLevel::Squelch, 0.5).is_err());
+    }
 }

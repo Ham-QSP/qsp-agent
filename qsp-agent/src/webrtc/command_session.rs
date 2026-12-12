@@ -17,11 +17,12 @@ use crate::hardware::transceiver::transceiver_state::{
     TransceiverMode, TransceiverParameter, TransceiverSubsystem,
 };
 use crate::webrtc::transceiver_mapping::{
-    band_to_transceiver_band, transceiver_mode_to_trx_vfo_mode, trx_vfo_mode_to_transceiver_mode,
+    band_to_transceiver_band, rig_level_to_trx_level, transceiver_mode_to_trx_vfo_mode,
+    trx_level_to_rig_level, trx_vfo_mode_to_transceiver_mode,
 };
 use bytes::BytesMut;
-use hamlib::hamlib::{RigCaps, RigFrequencyRange};
-use hamlib::rig::RigVfoOperation;
+use hamlib::hamlib::{RigCaps, RigFrequencyRange, RigLevelCaps};
+use hamlib::rig::{RigLevel, RigVfoOperation};
 use prost::Message;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentControlPayload;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message::Transceiver;
@@ -31,8 +32,8 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage::
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage::ModeMessage;
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, Band, RigFrequencyRangeMessage as ProtoRigFrequencyRange, TrxAntenna,
-    TrxCapabilitiesMessage, TrxFrequencyMessage, TrxModeMessage, TrxVfoFlag, TrxVfoMode,
-    TrxVfoOperation, TrxVfoOperationMessage,
+    TrxCapabilitiesMessage, TrxFrequencyMessage, TrxLevel, TrxLevelCapability, TrxLevelMessage,
+    TrxModeMessage, TrxVfoFlag, TrxVfoMode, TrxVfoOperation, TrxVfoOperationMessage,
 };
 use std::sync::Arc;
 use tracing::{debug, error, warn};
@@ -160,6 +161,32 @@ impl CommandSession {
             TransceiverPayload::TrxCapabilitiesMessage(_) => {
                 warn!("Transceiver capabilities message received from DataChannel");
             }
+            TransceiverPayload::LevelMessage(level) => {
+                let Some(rig_level) = TrxLevel::try_from(level.level)
+                    .ok()
+                    .and_then(trx_level_to_rig_level)
+                else {
+                    error!("Unsupported level command received: {}", level.level);
+                    return;
+                };
+
+                debug!(
+                    "Level command received for VFO {}: {:?} = {}",
+                    level.vfo_id, rig_level, level.value
+                );
+                if let Err(error) =
+                    self.transceiver_manager
+                        .set_level(level.vfo_id, rig_level, level.value)
+                {
+                    error!(
+                        "Failed to set VFO {} level {:?}: {}",
+                        level.vfo_id, rig_level, error.message
+                    );
+                }
+            }
+            TransceiverPayload::FunctionMessage(_) | TransceiverPayload::FilterMessage(_) => {
+                warn!("Transceiver function and filter commands are not supported yet");
+            }
             TransceiverPayload::TrxVfoMessage(vfo_operation) => {
                 let Some(operation) = rig_vfo_operation_from_trx_vfo_operation(vfo_operation)
                 else {
@@ -200,6 +227,9 @@ impl CommandSession {
                     Some(TransceiverPayload::BandMessage(_)) => "band",
                     Some(TransceiverPayload::TrxCapabilitiesMessage(_)) => "capabilities",
                     Some(TransceiverPayload::TrxVfoMessage(_)) => "trx_vfo",
+                    Some(TransceiverPayload::LevelMessage(_)) => "level",
+                    Some(TransceiverPayload::FunctionMessage(_)) => "function",
+                    Some(TransceiverPayload::FilterMessage(_)) => "filter",
                 }
             }
             None => "none",
@@ -239,6 +269,10 @@ impl CommandSession {
                 TransceiverParameter::Mode { mode } => {
                     evt_mode_updated(mode, message.subsystem, Arc::clone(&data_channel)).await
                 }
+                TransceiverParameter::Level { level, value } => {
+                    evt_level_updated(level, value, message.subsystem, Arc::clone(&data_channel))
+                        .await
+                }
             };
             // The session is gone: stop, which releases the data channel (and its peer
             // connection) and unregisters the state receiver.
@@ -265,6 +299,23 @@ fn trx_capabilities_from_rig_caps(caps: RigCaps) -> TrxCapabilitiesMessage {
             .into_iter()
             .map(proto_rig_frequency_range_from_rig_frequency_range)
             .collect(),
+        levels: caps
+            .levels
+            .into_iter()
+            .map(proto_level_capability_from_rig_level_caps)
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn proto_level_capability_from_rig_level_caps(caps: RigLevelCaps) -> TrxLevelCapability {
+    TrxLevelCapability {
+        level: rig_level_to_trx_level(caps.level) as i32,
+        readable: caps.readable,
+        settable: caps.settable,
+        min: caps.min,
+        max: caps.max,
+        step: caps.step,
     }
 }
 
@@ -439,6 +490,44 @@ async fn evt_mode_updated(
                 Err(Error::ErrDataChannelClosed) => false,
                 Err(error) => {
                     error!("Failed to send VFO {id} mode update to DataChannel: {error}");
+                    true
+                }
+            }
+        }
+    }
+}
+
+async fn evt_level_updated(
+    level: RigLevel,
+    value: f32,
+    transceiver_subsystem: TransceiverSubsystem,
+    data_channel: Arc<dyn DataChannel>,
+) -> bool {
+    match transceiver_subsystem {
+        TransceiverSubsystem::Vfo { id } => {
+            let message = AgentControlMessage {
+                message: Some(Transceiver(
+                    qsp_proto_files::qsp::message::v1::TransceiverMessage {
+                        transceiver_message: Some(TransceiverPayload::LevelMessage(
+                            TrxLevelMessage {
+                                vfo_id: id as u32,
+                                level: rig_level_to_trx_level(level) as i32,
+                                value,
+                            },
+                        )),
+                    },
+                )),
+            };
+
+            let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+            match data_channel.send(bytes).await {
+                Ok(_) => {
+                    debug!("Sent VFO {id} level update to DataChannel: {level:?} = {value}");
+                    true
+                }
+                Err(Error::ErrDataChannelClosed) => false,
+                Err(error) => {
+                    error!("Failed to send VFO {id} level update to DataChannel: {error}");
                     true
                 }
             }
