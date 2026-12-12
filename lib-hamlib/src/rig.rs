@@ -134,13 +134,6 @@ impl RigLevel {
     pub(crate) fn setting(self) -> setting_t {
         1u64 << self.index()
     }
-
-    /// Hamlib gives this level as an integer instead of a float.
-    pub(crate) fn is_integer(self) -> bool {
-        match self {
-            Self::Squelch => false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -266,11 +259,7 @@ impl Rig {
                 hamlib_raw::rig_get_level(self.rig, level_vfo(vfo), level.setting(), &mut value)
                     as u32;
             if ret == rig_errcode_e_RIG_OK {
-                Ok(if level.is_integer() {
-                    value.i as f32
-                } else {
-                    value.f
-                })
+                Ok(value.f)
             } else {
                 Err(HamLibError::from_hamlib_error_code(ret))
             }
@@ -284,13 +273,7 @@ impl Rig {
         level_value: f32,
     ) -> Result<(), HamLibError<'_>> {
         unsafe {
-            let value = if level.is_integer() {
-                value_t {
-                    i: level_value.round() as i32,
-                }
-            } else {
-                value_t { f: level_value }
-            };
+            let value = value_t { f: level_value };
             let ret =
                 hamlib_raw::rig_set_level(self.rig, level_vfo(vfo), level.setting(), value) as u32;
             if ret == rig_errcode_e_RIG_OK {

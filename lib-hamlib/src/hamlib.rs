@@ -338,14 +338,8 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
             if !readable && !settable {
                 return None;
             }
-            let (min, max, step) = unsafe {
-                if level.is_integer() {
-                    (gran.min.i as f32, gran.max.i as f32, gran.step.i as f32)
-                } else {
-                    (gran.min.f, gran.max.f, gran.step.f)
-                }
-            };
-            let (min, max) = level_range(*level, min, max);
+            let (min, max, step) = unsafe { (gran.min.f, gran.max.f, gran.step.f) };
+            let (min, max) = level_range(min, max);
             Some(RigLevelCaps {
                 level: *level,
                 readable,
@@ -360,8 +354,8 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
 
 /// Hamlib leaves the range of a level undefined (all zero), and gives a float level only a step: its
 /// maximum is then 1.0.
-fn level_range(level: RigLevel, min: f32, max: f32) -> (f32, f32) {
-    if min == 0.0 && max == 0.0 && !level.is_integer() {
+fn level_range(min: f32, max: f32) -> (f32, f32) {
+    if min == 0.0 && max == 0.0 {
         (0.0, 1.0)
     } else {
         (min, max)
