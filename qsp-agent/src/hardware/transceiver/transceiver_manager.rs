@@ -218,6 +218,7 @@ impl TransceiverManager {
     }
 
     /// The last known value of a level, `None` when the rig does not give it.
+    #[cfg(test)]
     pub fn current_level(&self, level: RigLevel) -> Option<f32> {
         self.state.lock().unwrap().levels.get(&level).copied()
     }
