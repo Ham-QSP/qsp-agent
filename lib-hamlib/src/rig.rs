@@ -16,11 +16,11 @@ use crate::errors::HamLibError;
 use crate::hamlib::{rigcaps_mapper, RigCaps};
 use crate::hamlib_raw;
 use crate::hamlib_raw::{
-    freq_t, pbwidth_t, rig_errcode_e_RIG_OK, rmode_t, value_t, vfo_op_t, vfo_op_t_RIG_OP_BAND_DOWN,
-    vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN, vfo_op_t_RIG_OP_FROM_VFO,
-    vfo_op_t_RIG_OP_LEFT, vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT, vfo_op_t_RIG_OP_TOGGLE,
-    vfo_op_t_RIG_OP_TO_VFO, vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP, vfo_op_t_RIG_OP_XCHG, vfo_t,
-    RIG, RIG_MODE_NONE,
+    freq_t, pbwidth_t, rig_errcode_e_RIG_OK, rmode_t, setting_t, value_t, vfo_op_t,
+    vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN,
+    vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT, vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT,
+    vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO, vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP,
+    vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
 };
 use std::ffi::{c_void, CStr, CString};
 use std::marker::PhantomData;
@@ -53,6 +53,8 @@ const RIG_BANDSELECT_13CM: u32 = 16777216;
 const RIG_BANDSELECT_9CM: u32 = 33554432;
 const RIG_BANDSELECT_5CM: u32 = 67108864;
 const RIG_BANDSELECT_3CM: u32 = 134217728;
+/// RIG_VFO_CURR: the VFO in use. The levels of hamlib refuse "no VFO" (0), which the frequency and the mode accept.
+const RIG_VFO_CURR: u32 = 1 << 29;
 const RIG_PARM_BANDSELECT: u64 = 1024;
 pub struct CCallback<'closure> {
     pub function: unsafe extern "C" fn(
@@ -109,6 +111,36 @@ impl<'closure> CCallback<'closure> {
 }
 pub struct Rig {
     pub(crate) rig: *mut RIG,
+}
+
+/// A level of the rig that can be read and set.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum RigLevel {
+    Squelch,
+}
+
+impl RigLevel {
+    pub fn all() -> &'static [Self] {
+        &[Self::Squelch]
+    }
+
+    /// The hamlib bit number of the level (RIG_LEVEL_SQL is bit 5): also its place in `level_gran`.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Squelch => 5,
+        }
+    }
+
+    pub(crate) fn setting(self) -> setting_t {
+        1u64 << self.index()
+    }
+
+    /// Hamlib gives this level as an integer instead of a float.
+    pub(crate) fn is_integer(self) -> bool {
+        match self {
+            Self::Squelch => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -227,6 +259,48 @@ impl Rig {
         }
     }
 
+    pub fn get_level(&self, vfo: u32, level: RigLevel) -> Result<f32, HamLibError<'_>> {
+        unsafe {
+            let mut value = value_t { i: 0 };
+            let ret =
+                hamlib_raw::rig_get_level(self.rig, level_vfo(vfo), level.setting(), &mut value)
+                    as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(if level.is_integer() {
+                    value.i as f32
+                } else {
+                    value.f
+                })
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
+    pub fn set_level(
+        &self,
+        vfo: u32,
+        level: RigLevel,
+        level_value: f32,
+    ) -> Result<(), HamLibError<'_>> {
+        unsafe {
+            let value = if level.is_integer() {
+                value_t {
+                    i: level_value.round() as i32,
+                }
+            } else {
+                value_t { f: level_value }
+            };
+            let ret =
+                hamlib_raw::rig_set_level(self.rig, level_vfo(vfo), level.setting(), value) as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(())
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
     pub fn set_band_select(&self, band: u32) -> Result<(), HamLibError<'_>> {
         unsafe {
             let value = value_t { i: band as i32 };
@@ -285,6 +359,14 @@ impl Rig {
             }
             Err(HamLibError::from_hamlib_error_code(ret))
         }
+    }
+}
+
+fn level_vfo(vfo: u32) -> u32 {
+    if vfo == 0 {
+        RIG_VFO_CURR
+    } else {
+        vfo
     }
 }
 

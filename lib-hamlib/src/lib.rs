@@ -64,4 +64,27 @@ mod tests {
 
         assert_eq!(freq, 100.0);
     }
+
+    #[test]
+    fn dummy_rig_squelch_level() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+
+        let caps = rig.caps().unwrap();
+        let squelch = caps
+            .levels
+            .iter()
+            .find(|level| level.level == crate::rig::RigLevel::Squelch)
+            .expect("the dummy rig has a squelch");
+        assert!(squelch.readable && squelch.settable);
+        assert_eq!((squelch.min, squelch.max), (0.0, 1.0));
+
+        rig.set_level(0, crate::rig::RigLevel::Squelch, 0.25)
+            .unwrap();
+        assert_eq!(
+            rig.get_level(0, crate::rig::RigLevel::Squelch).unwrap(),
+            0.25
+        );
+    }
 }

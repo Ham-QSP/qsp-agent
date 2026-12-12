@@ -20,12 +20,18 @@ use crate::hardware::transceiver::transceiver_state::{
     TransceiverStateMessage, TransceiverSubsystem,
 };
 use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel};
-use hamlib::rig::{Rig, RigVfoOperation};
+use hamlib::rig::{Rig, RigLevel, RigVfoOperation};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tracing::{debug, error, info, trace, warn};
+
+/// The levels are read once every this many state updates: each one is a request to the rig, and they move
+/// less than the frequency.
+const LEVEL_POLL_EVERY: u32 = 5;
 
 pub struct TransceiverManager {
     hamlib: Hamlib,
@@ -33,6 +39,7 @@ pub struct TransceiverManager {
     state: Mutex<TransceiverState>,
     caps: Mutex<RigCaps>,
     state_polling_interval: Duration,
+    state_updates: AtomicU32,
     state_update_senders: Mutex<Vec<UnboundedSender<TransceiverStateMessage>>>,
 }
 
@@ -79,11 +86,13 @@ impl TransceiverManager {
             state: Mutex::new(TransceiverState {
                 main_vfo_freq: 0,
                 main_vfo_mode: None,
+                levels: BTreeMap::new(),
             }),
             caps: Mutex::new(caps),
             state_polling_interval: Duration::from_millis(
                 configuration.transceiver.state_polling_interval_ms,
             ),
+            state_updates: AtomicU32::new(0),
             state_update_senders: Mutex::new(vec![]),
         });
 
@@ -106,6 +115,11 @@ impl TransceiverManager {
             message: format!("unsupported hamlib mode: {mode}"),
         })?;
         let freq = freq as u64;
+        let levels = if self.state_updates.fetch_add(1, Ordering::Relaxed) % LEVEL_POLL_EVERY == 0 {
+            self.read_levels(&rig)
+        } else {
+            Vec::new()
+        };
         drop(rig);
 
         let mut state = self.state.lock().unwrap();
@@ -117,8 +131,37 @@ impl TransceiverManager {
             state.main_vfo_mode = Some(mode);
             updated = true;
         }
+        for (level, value) in levels {
+            if state.levels.insert(level, value) != Some(value) {
+                updated = true;
+            }
+        }
 
         Ok(updated)
+    }
+
+    /// The levels the rig can read, as it gives them now. A level it fails to give is left out: the others, and
+    /// the frequency and the mode, do not depend on it.
+    fn read_levels(&self, rig: &Rig) -> Vec<(RigLevel, f32)> {
+        let readable: Vec<RigLevel> = self
+            .caps
+            .lock()
+            .unwrap()
+            .levels
+            .iter()
+            .filter(|caps| caps.readable)
+            .map(|caps| caps.level)
+            .collect();
+        readable
+            .into_iter()
+            .filter_map(|level| match rig.get_level(0, level) {
+                Ok(value) => Some((level, value)),
+                Err(error) => {
+                    debug!("Unable to read the level {:?}: {}", level, error.message);
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn set_frequency(&self, vfo_id: u32, frequency: u64) {
@@ -133,6 +176,50 @@ impl TransceiverManager {
             .map_err(|e| IOError {
                 message: e.message.to_string(),
             })
+    }
+
+    /// Sets a level of the rig, within the range it offers, and tells the clients the value now in force.
+    pub fn set_level(&self, vfo_id: u32, level: RigLevel, value: f32) -> Result<(), IOError> {
+        let caps = self
+            .caps
+            .lock()
+            .unwrap()
+            .levels
+            .iter()
+            .find(|caps| caps.level == level && caps.settable)
+            .copied()
+            .ok_or(IOError {
+                message: format!("the transceiver cannot set the level {level:?}"),
+            })?;
+        let value = if value.is_finite() {
+            value.clamp(caps.min, caps.max)
+        } else {
+            return Err(IOError {
+                message: format!("invalid value for the level {level:?}: {value}"),
+            });
+        };
+
+        self.rig
+            .lock()
+            .unwrap()
+            .set_level(vfo_id, level, value)
+            .map_err(|e| IOError {
+                message: e.message.to_string(),
+            })?;
+
+        let changed = self.state.lock().unwrap().levels.insert(level, value) != Some(value);
+        if changed {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::Level { level, value },
+            });
+        }
+        Ok(())
+    }
+
+    /// The last known value of a level, `None` when the rig does not give it.
+    pub fn current_level(&self, level: RigLevel) -> Option<f32> {
+        self.state.lock().unwrap().levels.get(&level).copied()
     }
 
     pub fn set_band(&self, band: TransceiverBand) -> Result<(), IOError> {
@@ -182,6 +269,12 @@ impl TransceiverManager {
             self.send_state_update(TransceiverStateMessage {
                 subsystem: TransceiverSubsystem::Vfo { id: 0 },
                 parameter: TransceiverParameter::Mode { mode },
+            });
+        }
+        for (level, value) in state.levels {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::Level { level, value },
             });
         }
     }

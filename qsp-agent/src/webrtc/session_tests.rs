@@ -34,6 +34,7 @@ use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPaylo
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage as TransceiverPayload;
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFrequencyMessage,
+    TrxLevel, TrxLevelMessage,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -134,6 +135,41 @@ fn frequency(frequency: u64) -> AgentControlMessage {
                 frequency,
             })),
         })),
+    }
+}
+
+fn level(level: TrxLevel, value: f32) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::LevelMessage(TrxLevelMessage {
+                vfo_id: 0,
+                level: level as i32,
+                value,
+            })),
+        })),
+    }
+}
+
+fn as_level(message: &AgentControlMessage, wanted: TrxLevel) -> Option<f32> {
+    match &message.message {
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::LevelMessage(level)),
+        })) if level.level == wanted as i32 => Some(level.value),
+        _ => None,
+    }
+}
+
+/// Reads messages until a level update of `wanted` with this value arrives.
+async fn wait_for_level(client: &TestClient, wanted: TrxLevel, value: f32) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .unwrap_or_else(|| panic!("{wanted:?} level {value} within TIMEOUT"));
+        if as_level(&message, wanted) == Some(value) {
+            return;
+        }
     }
 }
 
@@ -262,6 +298,67 @@ async fn a_frequency_command_after_hello_comes_back_as_a_frequency_update() {
             break;
         }
     }
+}
+
+#[tokio::test]
+async fn the_capabilities_list_the_squelch_of_the_rig() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    let squelch = capabilities
+        .levels
+        .iter()
+        .find(|level| level.level == TrxLevel::Squelch as i32)
+        .expect("the dummy rig has a squelch");
+    assert!(squelch.readable && squelch.settable);
+    assert_eq!((squelch.min, squelch.max), (0.0, 1.0));
+}
+
+#[tokio::test]
+async fn a_squelch_command_comes_back_as_a_level_update() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(level(TrxLevel::Squelch, 0.5)).await;
+
+    wait_for_level(&client, TrxLevel::Squelch, 0.5).await;
+    // The rig holds it: the next reading of the polling gives the same value
+    assert_eq!(
+        transceiver.current_level(hamlib::rig::RigLevel::Squelch),
+        Some(0.5)
+    );
+}
+
+#[tokio::test]
+async fn a_squelch_out_of_range_is_brought_back_into_it() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(level(TrxLevel::Squelch, 7.0)).await;
+
+    wait_for_level(&client, TrxLevel::Squelch, 1.0).await;
+}
+
+#[tokio::test]
+async fn a_level_the_agent_does_not_handle_changes_nothing() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(level(TrxLevel::Unspecified, 0.5)).await;
+    client.send(level(TrxLevel::Squelch, 0.25)).await;
+
+    // The unknown level is dropped, the commands that follow still work
+    wait_for_level(&client, TrxLevel::Squelch, 0.25).await;
 }
 
 #[tokio::test]

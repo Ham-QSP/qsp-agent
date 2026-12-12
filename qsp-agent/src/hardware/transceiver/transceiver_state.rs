@@ -14,6 +14,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
 use hamlib::hamlib::RigMode;
+use hamlib::rig::RigLevel;
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub type TransceiverMode = RigMode;
@@ -22,9 +24,11 @@ pub type TransceiverMode = RigMode;
 pub struct TransceiverState {
     pub main_vfo_freq: u64,
     pub main_vfo_mode: Option<TransceiverMode>,
+    /// The last value read from the rig of each level it offers.
+    pub levels: BTreeMap<RigLevel, f32>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TransceiverStateMessage {
     pub subsystem: TransceiverSubsystem,
     pub parameter: TransceiverParameter,
@@ -43,10 +47,11 @@ impl fmt::Display for TransceiverSubsystem {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TransceiverParameter {
     Frequency { freq: u64 },
     Mode { mode: TransceiverMode },
+    Level { level: RigLevel, value: f32 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
