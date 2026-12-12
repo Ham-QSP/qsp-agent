@@ -146,4 +146,23 @@ mod tests {
         let (mode, width) = rig.get_mode_and_width(0).unwrap();
         assert_eq!((mode.as_str(), width), ("USB", narrow));
     }
+
+    #[test]
+    fn levels_use_the_current_vfo_and_report_the_errors_of_hamlib() {
+        use crate::rig::RigLevel;
+
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+
+        // A VFO given explicitly is passed as it is (RIG_VFO_CURR here), and 0 is taken as the current one
+        let current_vfo = 1 << 29;
+        rig.set_level(current_vfo, RigLevel::Squelch, 0.5).unwrap();
+        assert_eq!(rig.get_level(0, RigLevel::Squelch).unwrap(), 0.5);
+
+        // A VFO the rig does not have is an error
+        let unknown_vfo = 0x1234_5678;
+        assert!(rig.get_level(unknown_vfo, RigLevel::Squelch).is_err());
+        assert!(rig.set_level(unknown_vfo, RigLevel::Squelch, 0.5).is_err());
+    }
 }
