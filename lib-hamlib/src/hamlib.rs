@@ -637,19 +637,49 @@ impl Hamlib {
         rig_model: u32,
         config: HashMap<String, String>,
     ) -> Result<Rig, HamLibError<'_>> {
+        unsafe { rig_open_with(hamlib_raw::rig_init(rig_model), config) }
+    }
+
+    /// Connects to the rig with the async data of hamlib on (it reads the changes the rig sends by itself), unless
+    /// the configuration turns it off or this version of hamlib does not have it. Also tells whether it is on.
+    pub fn rig_connect_with_async_data(
+        &mut self,
+        rig_model: u32,
+        mut config: HashMap<String, String>,
+    ) -> Result<(Rig, bool), HamLibError<'_>> {
         unsafe {
             let rig = hamlib_raw::rig_init(rig_model);
-            for (key, value) in config {
-                let token = rig_token_lookup(rig, &key)?;
-                rig_set_conf(rig, token, &value)?;
+            if rig_token_lookup(rig, ASYNC_DATA).is_ok() {
+                config
+                    .entry(ASYNC_DATA.to_string())
+                    .or_insert_with(|| "1".to_string());
             }
-
-            let open_result = hamlib_raw::rig_open(rig) as u32;
-            if open_result == rig_errcode_e_RIG_OK {
-                return Ok(Rig::new(rig));
-            }
-            Err(HamLibError::from_hamlib_error_code(open_result))
+            let async_data = config
+                .get(ASYNC_DATA)
+                .is_some_and(|value| value.trim() != "0");
+            Ok((rig_open_with(rig, config)?, async_data))
         }
+    }
+}
+
+/// The configuration that makes hamlib read the changes the rig sends by itself.
+const ASYNC_DATA: &str = "async";
+
+unsafe fn rig_open_with<'a>(
+    rig: *mut hamlib_raw::RIG,
+    config: HashMap<String, String>,
+) -> Result<Rig, HamLibError<'a>> {
+    unsafe {
+        for (key, value) in config {
+            let token = rig_token_lookup(rig, &key)?;
+            rig_set_conf(rig, token, &value)?;
+        }
+
+        let open_result = hamlib_raw::rig_open(rig) as u32;
+        if open_result == rig_errcode_e_RIG_OK {
+            return Ok(Rig::new(rig));
+        }
+        Err(HamLibError::from_hamlib_error_code(open_result))
     }
 }
 

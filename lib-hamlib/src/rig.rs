@@ -79,7 +79,7 @@ pub enum RigEvent {
 /// must not call hamlib.
 pub type RigEventHandler = Box<dyn Fn(RigEvent) + Send + Sync>;
 
-unsafe extern "C" fn freq_event(
+pub(crate) unsafe extern "C" fn freq_event(
     _rig: *mut RIG,
     vfo: vfo_t,
     freq: freq_t,
@@ -91,7 +91,7 @@ unsafe extern "C" fn freq_event(
     0
 }
 
-unsafe extern "C" fn mode_event(
+pub(crate) unsafe extern "C" fn mode_event(
     _rig: *mut RIG,
     vfo: vfo_t,
     mode: rmode_t,

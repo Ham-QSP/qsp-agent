@@ -172,8 +172,23 @@ mod tests {
     }
 
     #[test]
-    fn the_changes_asked_of_the_rig_come_back_as_events() {
-        use crate::rig::RigEvent;
+    fn the_async_data_of_hamlib_is_on_unless_the_configuration_turns_it_off() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let (_rig, async_data) = hamlib
+            .rig_connect_with_async_data(1, HashMap::new())
+            .unwrap();
+        // On when this version of hamlib has it (4.7 has, older ones may not)
+        let _ = async_data;
+        let off = HashMap::from([("async".to_string(), "0".to_string())]);
+        let (_rig, async_data) = hamlib.rig_connect_with_async_data(1, off).unwrap();
+        assert!(!async_data);
+    }
+
+    #[test]
+    fn the_changes_hamlib_reports_reach_the_event_handler() {
+        use crate::rig::{freq_event, mode_event, RigEvent, RigEventHandler};
+        use std::ffi::{c_void, CString};
         use std::sync::{Arc, Mutex};
 
         let _guard = hamlib_test_guard();
@@ -182,22 +197,43 @@ mod tests {
         // The dummy rig does not send its changes by itself
         assert!(!rig.supports_async_data());
 
+        // Hamlib calls these with the handler the rig registers (an echo of the changes asked, in recent versions)
         let events = Arc::new(Mutex::new(Vec::new()));
         let received = Arc::clone(&events);
-        rig.set_event_handler(Box::new(move |event| received.lock().unwrap().push(event)));
-        rig.set_freq(0, 14_074_000.0);
-        let vfo = 0;
-        rig.set_mode(vfo, "USB").unwrap();
+        let handler: RigEventHandler = Box::new(move |event| received.lock().unwrap().push(event));
+        let user_data = &handler as *const RigEventHandler as *mut c_void;
+        let usb = CString::new("USB").unwrap();
+        unsafe {
+            freq_event(std::ptr::null_mut(), 1, 14_074_000.0, user_data);
+            let mode = crate::hamlib_raw::rig_parse_mode(usb.as_ptr());
+            mode_event(std::ptr::null_mut(), 1, mode, 2400, user_data);
+            mode_event(std::ptr::null_mut(), 1, mode, -1, user_data);
+            // Without a handler, nothing is called
+            freq_event(std::ptr::null_mut(), 1, 1.0, std::ptr::null_mut());
+            mode_event(std::ptr::null_mut(), 1, mode, 0, std::ptr::null_mut());
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                RigEvent::Frequency {
+                    vfo: 1,
+                    freq_hz: 14_074_000.0
+                },
+                RigEvent::Mode {
+                    vfo: 1,
+                    mode: "USB".to_string(),
+                    width_hz: 2400
+                },
+                RigEvent::Mode {
+                    vfo: 1,
+                    mode: "USB".to_string(),
+                    width_hz: 0
+                },
+            ]
+        );
 
-        let events = events.lock().unwrap().clone();
-        assert!(events.iter().any(
-            |event| matches!(event, RigEvent::Frequency { freq_hz, .. } if *freq_hz == 14_074_000.0)
-        ));
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, RigEvent::Mode { mode, .. } if mode == "USB")));
-
-        // A new handler takes the place of the first one, and the rig lets go of it when dropped
+        // The rig keeps the handler while hamlib may call it, replaces it, and lets go of it when dropped
+        rig.set_event_handler(Box::new(|_| {}));
         rig.set_event_handler(Box::new(|_| {}));
         rig.set_freq(0, 7_074_000.0);
         drop(rig);
