@@ -646,7 +646,7 @@ impl Hamlib {
 
             let open_result = hamlib_raw::rig_open(rig) as u32;
             if open_result == rig_errcode_e_RIG_OK {
-                return Ok(Rig { rig });
+                return Ok(Rig::new(rig));
             }
             Err(HamLibError::from_hamlib_error_code(open_result))
         }

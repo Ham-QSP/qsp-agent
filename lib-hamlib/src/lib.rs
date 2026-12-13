@@ -170,4 +170,36 @@ mod tests {
         assert!(rig.get_level(unknown_vfo, RigLevel::Squelch).is_err());
         assert!(rig.set_level(unknown_vfo, RigLevel::Squelch, 0.5).is_err());
     }
+
+    #[test]
+    fn the_changes_asked_of_the_rig_come_back_as_events() {
+        use crate::rig::RigEvent;
+        use std::sync::{Arc, Mutex};
+
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let mut rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        // The dummy rig does not send its changes by itself
+        assert!(!rig.supports_async_data());
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = Arc::clone(&events);
+        rig.set_event_handler(Box::new(move |event| received.lock().unwrap().push(event)));
+        rig.set_freq(0, 14_074_000.0);
+        let vfo = 0;
+        rig.set_mode(vfo, "USB").unwrap();
+
+        let events = events.lock().unwrap().clone();
+        assert!(events.iter().any(
+            |event| matches!(event, RigEvent::Frequency { freq_hz, .. } if *freq_hz == 14_074_000.0)
+        ));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, RigEvent::Mode { mode, .. } if mode == "USB")));
+
+        // A new handler takes the place of the first one, and the rig lets go of it when dropped
+        rig.set_event_handler(Box::new(|_| {}));
+        rig.set_freq(0, 7_074_000.0);
+        drop(rig);
+    }
 }
