@@ -594,7 +594,6 @@ async fn a_level_the_rig_refuses_is_dropped_and_the_next_commands_still_work() {
 
     client.send(hello()).await;
     client.send(level(TrxLevel::Squelch, f32::NAN)).await;
-    // A filter command is not handled yet by this version of the agent
     client
         .send(function(TrxFunction::NoiseReduction, true))
         .await;
@@ -622,6 +621,40 @@ async fn setting_a_level_reports_the_errors_of_the_rig_and_of_the_value() {
     assert!(transceiver
         .set_level(0x1234_5678, hamlib::rig::RigLevel::Squelch, 0.5)
         .is_err());
+}
+
+#[tokio::test]
+async fn setting_a_filter_width_reports_the_errors_of_the_rig_and_of_the_width() {
+    let _guard = hamlib_test_guard().await;
+    let transceiver = dummy_transceiver();
+
+    transceiver
+        .set_mode(0, hamlib::hamlib::RigMode::Usb)
+        .unwrap();
+
+    // The rig has no such VFO: its error comes back
+    assert!(transceiver.set_filter_width(0x1234_5678, 2400).is_err());
+    // A width the rig does not list for the mode
+    assert!(transceiver.set_filter_width(0, 1234).is_err());
+
+    // The same width again is accepted, and does not change the state
+    transceiver.set_filter_width(0, 1800).unwrap();
+    transceiver.set_filter_width(0, 1800).unwrap();
+    assert_eq!(transceiver.current_filter_width(), Some(1800));
+}
+
+#[tokio::test]
+async fn the_filter_width_is_part_of_the_state_sent_after_hello() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    transceiver
+        .set_mode(0, hamlib::hamlib::RigMode::Usb)
+        .unwrap();
+    transceiver.set_filter_width(0, 1800).unwrap();
+    client.send(hello()).await;
+    wait_for_filter(&client, 1800).await;
 }
 
 #[tokio::test]

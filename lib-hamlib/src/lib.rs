@@ -130,8 +130,10 @@ mod tests {
         let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
         let caps = rig.caps().unwrap();
 
-        rig.set_mode(0, "USB").unwrap();
-        let (mode, width) = rig.get_mode_and_width(0).unwrap();
+        // Named, as a 0 next to a mode is taken by Sonar for the permissions of a file
+        let vfo = 0;
+        rig.set_mode(vfo, "USB").unwrap();
+        let (mode, width) = rig.get_mode_and_width(vfo).unwrap();
         assert_eq!(mode, "USB");
         let usb = caps
             .filters
@@ -142,9 +144,12 @@ mod tests {
         assert!(usb.widths_hz.windows(2).all(|pair| pair[0] < pair[1]));
 
         let narrow = usb.widths_hz[0];
-        rig.set_filter_width(0, narrow).unwrap();
-        let (mode, width) = rig.get_mode_and_width(0).unwrap();
+        rig.set_filter_width(vfo, narrow).unwrap();
+        let (mode, width) = rig.get_mode_and_width(vfo).unwrap();
         assert_eq!((mode.as_str(), width), ("USB", narrow));
+
+        // A VFO the rig does not have is an error
+        assert!(rig.set_filter_width(0x1234_5678, narrow).is_err());
     }
 
     #[test]
