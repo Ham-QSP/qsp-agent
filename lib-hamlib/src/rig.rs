@@ -23,8 +23,7 @@ use crate::hamlib_raw::{
     vfo_op_t_RIG_OP_UP, vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
 };
 use std::ffi::{c_void, CStr, CString};
-use std::marker::PhantomData;
-use std::os::raw::{c_int, c_uint};
+use std::os::raw::c_int;
 
 const RIG_BANDSELECT_2200M: u32 = 2;
 const RIG_BANDSELECT_600M: u32 = 4;
@@ -56,61 +55,58 @@ const RIG_BANDSELECT_3CM: u32 = 134217728;
 /// RIG_VFO_CURR: the VFO in use. The levels of hamlib refuse "no VFO" (0), which the frequency and the mode accept.
 const RIG_VFO_CURR: u32 = 1 << 29;
 const RIG_PARM_BANDSELECT: u64 = 1024;
-pub struct CCallback<'closure> {
-    pub function: unsafe extern "C" fn(
-        arg1: *mut RIG,
-        arg2: vfo_t,
-        arg3: freq_t,
-        arg4: *mut ::std::os::raw::c_void,
-    ) -> c_int,
-    pub user_data: *mut c_void,
-
-    _lifetime: PhantomData<&'closure mut c_void>,
-}
-
-impl<'closure> CCallback<'closure> {
-    pub fn new<F>(closure: &'closure mut F) -> Self
-    where
-        F: FnMut(f64, c_uint) -> c_int,
-    {
-        let function: unsafe extern "C" fn(
-            arg1: *mut RIG,
-            arg2: vfo_t,
-            arg3: freq_t,
-            user_data: *mut ::std::os::raw::c_void,
-        ) -> c_int = Self::call_closure::<F>;
-
-        debug_assert_eq!(
-            std::mem::size_of::<&'closure mut F>(),
-            std::mem::size_of::<*const c_void>()
-        );
-        debug_assert_eq!(
-            std::mem::size_of_val(&function),
-            std::mem::size_of::<*const c_void>()
-        );
-
-        Self {
-            function,
-            user_data: closure as *mut F as *mut c_void,
-            _lifetime: PhantomData,
-        }
-    }
-
-    unsafe extern "C" fn call_closure<F>(
-        _rig: *mut RIG,
-        vfo: vfo_t,
-        freq: freq_t,
-        user_data: *mut ::std::os::raw::c_void,
-    ) -> c_int
-    where
-        F: FnMut(f64, c_uint) -> c_int,
-    {
-        let cb: &mut F = user_data.cast::<F>().as_mut().unwrap();
-        (*cb)(freq, vfo)
-    }
-}
 pub struct Rig {
     pub(crate) rig: *mut RIG,
+    /// Boxed twice so that hamlib holds a thin pointer to it, which stays put while the rig lives.
+    event_handler: Option<Box<RigEventHandler>>,
+}
+
+/// A change the rig reports by itself, or that hamlib reports after a change asked of it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RigEvent {
+    Frequency {
+        vfo: u32,
+        freq_hz: f64,
+    },
+    Mode {
+        vfo: u32,
+        mode: String,
+        width_hz: u32,
+    },
+}
+
+/// Called by hamlib, from the thread that reads the rig or from the thread of the call that made the change: it
+/// must not call hamlib.
+pub type RigEventHandler = Box<dyn Fn(RigEvent) + Send + Sync>;
+
+pub(crate) unsafe extern "C" fn freq_event(
+    _rig: *mut RIG,
+    vfo: vfo_t,
+    freq: freq_t,
+    handler: *mut c_void,
+) -> c_int {
+    if let Some(handler) = unsafe { handler.cast::<RigEventHandler>().as_ref() } {
+        handler(RigEvent::Frequency { vfo, freq_hz: freq });
+    }
+    0
+}
+
+pub(crate) unsafe extern "C" fn mode_event(
+    _rig: *mut RIG,
+    vfo: vfo_t,
+    mode: rmode_t,
+    width: pbwidth_t,
+    handler: *mut c_void,
+) -> c_int {
+    if let Some(handler) = unsafe { handler.cast::<RigEventHandler>().as_ref() } {
+        let mode = unsafe { CStr::from_ptr(hamlib_raw::rig_strrmode(mode)) };
+        handler(RigEvent::Mode {
+            vfo,
+            mode: mode.to_string_lossy().into_owned(),
+            width_hz: width.max(0) as u32,
+        });
+    }
+    0
 }
 
 /// A level of the rig that can be read and set.
@@ -229,11 +225,29 @@ impl RigVfoOperation {
     }
 }
 
+impl Rig {
+    pub(crate) fn new(rig: *mut RIG) -> Self {
+        Rig {
+            rig,
+            event_handler: None,
+        }
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if self.event_handler.is_some() {
+            unsafe {
+                hamlib_raw::rig_set_freq_callback(self.rig, None, std::ptr::null_mut());
+                hamlib_raw::rig_set_mode_callback(self.rig, None, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 // SAFETY: Rig owns an opaque hamlib handle. Callers that share it across
 // threads must provide synchronization around hamlib calls.
 unsafe impl Send for Rig {}
-
-pub type RigFreqCallback = fn();
 
 impl Rig {
     pub fn caps(&self) -> Option<RigCaps> {
@@ -247,16 +261,25 @@ impl Rig {
         }
     }
 
-    pub fn set_freq_callback<F>(&self, closure: &mut F)
-    where
-        F: FnMut(f64, c_uint) -> c_int,
-    {
-        //let closure = &mut |x: f64, y: c_uint| { println!("CALLBACK: {:?}", x); 1};
-        let c = CCallback::new(closure);
-
+    /// The rig can send its changes by itself (the transceive of Icom, the AI of Kenwood...), which hamlib reads
+    /// when the configuration `async` is on.
+    pub fn supports_async_data(&self) -> bool {
         unsafe {
-            hamlib_raw::rig_set_freq_callback(self.rig, Some(c.function), c.user_data);
+            let caps = (*self.rig).caps;
+            !caps.is_null() && (*caps).async_data_supported != 0
         }
+    }
+
+    /// Calls the handler on each change of the frequency or of the mode that hamlib reports.
+    pub fn set_event_handler(&mut self, handler: RigEventHandler) {
+        let handler = Box::new(handler);
+        let user_data = &*handler as *const RigEventHandler as *mut c_void;
+        unsafe {
+            hamlib_raw::rig_set_freq_callback(self.rig, Some(freq_event), user_data);
+            hamlib_raw::rig_set_mode_callback(self.rig, Some(mode_event), user_data);
+        }
+        // Replaced after hamlib holds the new one, so that it never holds a freed one
+        self.event_handler = Some(handler);
     }
 
     pub fn set_freq(&self, vfo: u32, freq: freq_t) {

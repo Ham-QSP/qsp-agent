@@ -20,10 +20,12 @@ use crate::hardware::transceiver::transceiver_state::{
     TransceiverStateMessage, TransceiverSubsystem,
 };
 use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel};
-use hamlib::rig::{Rig, RigFunction, RigLevel, RigVfoOperation};
+use hamlib::rig::{Rig, RigEvent, RigFunction, RigLevel, RigVfoOperation};
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -33,6 +35,64 @@ use tracing::{debug, error, info, trace, warn};
 /// less than the frequency.
 const LEVEL_POLL_EVERY: u32 = 5;
 
+/// Once the rig sends its changes by itself, the frequency and the mode are still read once every this many polls,
+/// in case one of its messages got lost.
+const RESYNC_EVERY: u32 = 10;
+
+/// How the agent follows the frequency and the mode of the rig.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpdateSource {
+    /// Read at each poll.
+    Polling(&'static str),
+    /// Sent by the rig, and read at each poll until a first one comes.
+    RigEvents,
+}
+
+/// The rig sends its changes when it can, the configuration does not force the polling, and hamlib reads them.
+pub(crate) fn update_source(
+    force_polling: bool,
+    rig_supports_async_data: bool,
+    hamlib_async_data: bool,
+) -> UpdateSource {
+    if force_polling {
+        UpdateSource::Polling("forced by the configuration")
+    } else if !hamlib_async_data {
+        UpdateSource::Polling("the async data of hamlib is off")
+    } else if !rig_supports_async_data {
+        UpdateSource::Polling("the transceiver does not send its changes")
+    } else {
+        UpdateSource::RigEvents
+    }
+}
+
+thread_local! {
+    /// This thread is in a call to hamlib: an event that comes in it reports a change the agent asked, not one the
+    /// rig sent by itself.
+    static CALLING_HAMLIB: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The rig, locked for a call to hamlib.
+struct RigCall<'a>(MutexGuard<'a, Rig>);
+
+impl Deref for RigCall<'_> {
+    type Target = Rig;
+    fn deref(&self) -> &Rig {
+        &self.0
+    }
+}
+
+impl DerefMut for RigCall<'_> {
+    fn deref_mut(&mut self) -> &mut Rig {
+        &mut self.0
+    }
+}
+
+impl Drop for RigCall<'_> {
+    fn drop(&mut self) {
+        CALLING_HAMLIB.with(|calling| calling.set(false));
+    }
+}
+
 pub struct TransceiverManager {
     hamlib: Hamlib,
     rig: Mutex<Rig>,
@@ -40,6 +100,8 @@ pub struct TransceiverManager {
     caps: Mutex<RigCaps>,
     state_polling_interval: Duration,
     state_updates: AtomicU32,
+    /// The rig sent a change by itself: its events are in use.
+    rig_events_seen: AtomicBool,
     state_update_senders: Mutex<Vec<UnboundedSender<TransceiverStateMessage>>>,
 }
 
@@ -68,14 +130,18 @@ impl TransceiverManager {
             Hamlib::rig_set_debug(debug_level);
         }
 
-        let rig = hamlib
-            .rig_connect(
-                configuration.transceiver.rig_model,
-                configuration.transceiver.port.clone(),
-            )
-            .map_err(|e| IOError {
-                message: e.message.to_string(),
-            })?;
+        let force_polling = configuration.transceiver.force_polling;
+        let model = configuration.transceiver.rig_model;
+        let port = configuration.transceiver.port.clone();
+        let connection = if force_polling {
+            hamlib.rig_connect(model, port).map(|rig| (rig, false))
+        } else {
+            hamlib.rig_connect_with_async_data(model, port)
+        };
+        let (rig, hamlib_async_data) = connection.map_err(|e| IOError {
+            message: e.message.to_string(),
+        })?;
+        let source = update_source(force_polling, rig.supports_async_data(), hamlib_async_data);
         let caps = rig.caps().ok_or(IOError {
             message: "hamlib rig caps unavailable".to_string(),
         })?;
@@ -95,8 +161,11 @@ impl TransceiverManager {
                 configuration.transceiver.state_polling_interval_ms,
             ),
             state_updates: AtomicU32::new(0),
+            rig_events_seen: AtomicBool::new(false),
             state_update_senders: Mutex::new(vec![]),
         });
+
+        manager.follow(source);
 
         let polling_manager = Arc::clone(&manager);
         thread::spawn(move || polling_manager.state_polling_thread_loop());
@@ -106,39 +175,45 @@ impl TransceiverManager {
 
     pub fn full_state_update(&self) -> Result<bool, IOError> {
         let mut updated = false;
-        let rig = self.rig.lock().unwrap();
-        let freq = rig.get_freq(0).map_err(|e| IOError {
-            message: e.message.to_string(),
-        })?;
-        let (mode, filter_width) = rig.get_mode_and_width(0).map_err(|e| IOError {
-            message: e.message.to_string(),
-        })?;
-        let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
-            message: format!("unsupported hamlib mode: {mode}"),
-        })?;
-        let freq = freq as u64;
-        let (levels, functions) =
-            if self.state_updates.fetch_add(1, Ordering::Relaxed) % LEVEL_POLL_EVERY == 0 {
-                (self.read_levels(&rig), self.read_functions(&rig))
-            } else {
-                (Vec::new(), Vec::new())
-            };
+        let poll = self.state_updates.fetch_add(1, Ordering::Relaxed);
+        let rig = self.rig();
+        let frequency_and_mode = if self.reads_frequency_and_mode(poll) {
+            let freq = rig.get_freq(0).map_err(|e| IOError {
+                message: e.message.to_string(),
+            })?;
+            let (mode, filter_width) = rig.get_mode_and_width(0).map_err(|e| IOError {
+                message: e.message.to_string(),
+            })?;
+            let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
+                message: format!("unsupported hamlib mode: {mode}"),
+            })?;
+            Some((freq as u64, mode, filter_width))
+        } else {
+            None
+        };
+        let (levels, functions) = if poll % LEVEL_POLL_EVERY == 0 {
+            (self.read_levels(&rig), self.read_functions(&rig))
+        } else {
+            (Vec::new(), Vec::new())
+        };
         drop(rig);
 
         let mut state = self.state.lock().unwrap();
-        if state.main_vfo_freq != freq {
-            state.main_vfo_freq = freq;
-            updated = true;
-        }
-        if state.main_vfo_mode.as_ref() != Some(&mode) {
-            state.main_vfo_mode = Some(mode);
-            updated = true;
-        }
-        // A rig that gives no width answers 0
-        let filter_width = (filter_width > 0).then_some(filter_width);
-        if filter_width.is_some() && state.main_vfo_filter_width_hz != filter_width {
-            state.main_vfo_filter_width_hz = filter_width;
-            updated = true;
+        if let Some((freq, mode, filter_width)) = frequency_and_mode {
+            if state.main_vfo_freq != freq {
+                state.main_vfo_freq = freq;
+                updated = true;
+            }
+            if state.main_vfo_mode.as_ref() != Some(&mode) {
+                state.main_vfo_mode = Some(mode);
+                updated = true;
+            }
+            // A rig that gives no width answers 0
+            let filter_width = (filter_width > 0).then_some(filter_width);
+            if filter_width.is_some() && state.main_vfo_filter_width_hz != filter_width {
+                state.main_vfo_filter_width_hz = filter_width;
+                updated = true;
+            }
         }
         for (level, value) in levels {
             if state.levels.insert(level, value) != Some(value) {
@@ -152,6 +227,89 @@ impl TransceiverManager {
         }
 
         Ok(updated)
+    }
+
+    /// Locks the rig for calls to hamlib. The events hamlib reports during them are the echo of the changes asked.
+    fn rig(&self) -> RigCall<'_> {
+        let rig = self.rig.lock().unwrap();
+        CALLING_HAMLIB.with(|calling| calling.set(true));
+        RigCall(rig)
+    }
+
+    /// The frequency and the mode are read at each poll until the rig sends a change by itself, then once every
+    /// `RESYNC_EVERY` polls.
+    fn reads_frequency_and_mode(&self, poll: u32) -> bool {
+        !self.rig_events_seen.load(Ordering::Relaxed) || poll % RESYNC_EVERY == 0
+    }
+
+    /// Follows the frequency and the mode from the polls only, or from the changes the rig sends too.
+    fn follow(self: &Arc<Self>, source: UpdateSource) {
+        let interval_ms = self.state_polling_interval.as_millis();
+        match source {
+            UpdateSource::Polling(reason) => {
+                info!("Transceiver: frequency and mode polled every {interval_ms} ms ({reason})")
+            }
+            UpdateSource::RigEvents => {
+                info!("Transceiver: frequency and mode polled until the rig sends a change");
+                self.follow_rig_events();
+            }
+        }
+    }
+
+    /// Takes the changes hamlib reports, which come from the rig or are the echo of a change the agent asked.
+    pub(crate) fn follow_rig_events(self: &Arc<Self>) {
+        let manager = Arc::downgrade(self);
+        self.rig().set_event_handler(Box::new(move |event| {
+            Self::on_hamlib_event(&manager, event)
+        }));
+    }
+
+    /// An event that comes while this thread calls hamlib is the echo of a change asked.
+    fn on_hamlib_event(manager: &Weak<Self>, event: RigEvent) {
+        let from_rig = !CALLING_HAMLIB.with(Cell::get);
+        if let Some(manager) = manager.upgrade() {
+            manager.on_rig_event(event, from_rig);
+        }
+    }
+
+    /// Updates the state with a change hamlib reports, and tells the clients when it is new.
+    pub(crate) fn on_rig_event(&self, event: RigEvent, from_rig: bool) {
+        if from_rig && !self.rig_events_seen.swap(true, Ordering::Relaxed) {
+            info!("Transceiver: the rig sends its changes, now polled every {RESYNC_EVERY} polls");
+        }
+        let mut updates = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            match event {
+                RigEvent::Frequency { freq_hz, .. } => {
+                    let freq = freq_hz as u64;
+                    if state.main_vfo_freq != freq {
+                        state.main_vfo_freq = freq;
+                        updates.push(TransceiverParameter::Frequency { freq });
+                    }
+                }
+                RigEvent::Mode { mode, width_hz, .. } => {
+                    let Some(mode) = TransceiverMode::from_hamlib_name(&mode) else {
+                        debug!("Transceiver event of an unsupported mode: {mode}");
+                        return;
+                    };
+                    if state.main_vfo_mode != Some(mode) {
+                        state.main_vfo_mode = Some(mode);
+                        updates.push(TransceiverParameter::Mode { mode });
+                    }
+                    if width_hz > 0 && state.main_vfo_filter_width_hz != Some(width_hz) {
+                        state.main_vfo_filter_width_hz = Some(width_hz);
+                        updates.push(TransceiverParameter::FilterWidth { width_hz });
+                    }
+                }
+            }
+        }
+        for parameter in updates {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter,
+            });
+        }
     }
 
     /// The functions the rig can read, as it gives them now; one it fails to give is left out.
@@ -205,7 +363,7 @@ impl TransceiverManager {
     }
 
     pub fn set_frequency(&self, vfo_id: u32, frequency: u64) {
-        self.rig.lock().unwrap().set_freq(vfo_id, frequency as f64);
+        self.rig().set_freq(vfo_id, frequency as f64);
     }
 
     pub fn set_mode(&self, vfo_id: u32, mode: TransceiverMode) -> Result<(), IOError> {
@@ -273,7 +431,7 @@ impl TransceiverManager {
     /// Sets the width of the receive filter in the mode of the rig, to one of the widths the rig lists for it.
     /// The mode is asked of the rig, not taken from the state, which is a poll behind a mode just set.
     pub fn set_filter_width(&self, vfo_id: u32, width_hz: u32) -> Result<(), IOError> {
-        let rig = self.rig.lock().unwrap();
+        let rig = self.rig();
         let (mode, _) = rig.get_mode_and_width(vfo_id).map_err(|e| IOError {
             message: e.message.to_string(),
         })?;
@@ -499,5 +657,142 @@ impl From<ConfigHamlibDebugLevel> for RigDebugLevel {
             ConfigHamlibDebugLevel::Trace => RigDebugLevel::Trace,
             ConfigHamlibDebugLevel::Cache => RigDebugLevel::Cache,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webrtc::session_tests::{dummy_transceiver_configured, hamlib_test_guard};
+    use hamlib::hamlib::RigMode;
+    use std::time::Duration;
+
+    /// A dummy rig polled once, at its start, so that no poll changes the state during the test.
+    async fn transceiver_polled_once() -> Arc<TransceiverManager> {
+        let transceiver = dummy_transceiver_configured(3_600_000, "");
+        while transceiver.state.lock().unwrap().main_vfo_mode.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        transceiver
+    }
+
+    /// The updates sent so far.
+    fn sent(
+        receiver: &mut UnboundedReceiver<TransceiverStateMessage>,
+    ) -> Vec<TransceiverParameter> {
+        let mut parameters = Vec::new();
+        while let Ok(update) = receiver.try_recv() {
+            parameters.push(update.parameter);
+        }
+        parameters
+    }
+
+    #[test]
+    fn the_rig_events_are_used_when_the_rig_sends_them_and_nothing_forces_the_polling() {
+        assert_eq!(update_source(false, true, true), UpdateSource::RigEvents);
+        assert_eq!(
+            update_source(true, true, true),
+            UpdateSource::Polling("forced by the configuration")
+        );
+        assert_eq!(
+            update_source(false, true, false),
+            UpdateSource::Polling("the async data of hamlib is off")
+        );
+        assert_eq!(
+            update_source(false, false, true),
+            UpdateSource::Polling("the transceiver does not send its changes")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transceiver_can_be_polled_only() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = dummy_transceiver_configured(100, "forcePolling = true");
+        assert!(transceiver.reads_frequency_and_mode(1));
+    }
+
+    #[test]
+    fn force_polling_is_off_unless_the_configuration_sets_it() {
+        let transceiver = |extra: &str| -> crate::configuration::Transceiver {
+            toml::from_str(&format!("model = 1\n{extra}")).unwrap()
+        };
+        assert!(!transceiver("").force_polling);
+        assert!(transceiver("forcePolling = true").force_polling);
+    }
+
+    #[tokio::test]
+    async fn a_change_the_rig_sends_updates_the_state_and_slows_down_the_polling() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        let mut updates = transceiver.add_state_update_receiver();
+        assert!(transceiver.reads_frequency_and_mode(1));
+
+        let event = RigEvent::Frequency {
+            vfo: 0,
+            freq_hz: 21_074_000.0,
+        };
+        transceiver.on_rig_event(event.clone(), true);
+        assert!(sent(&mut updates).contains(&TransceiverParameter::Frequency { freq: 21_074_000 }));
+        // The frequency and the mode are now read only from time to time
+        assert!(!transceiver.reads_frequency_and_mode(1));
+        assert!(transceiver.reads_frequency_and_mode(RESYNC_EVERY));
+        // The next poll (the second one) leaves the frequency the rig sent, which the dummy rig does not have
+        transceiver.full_state_update().unwrap();
+        assert_eq!(transceiver.state.lock().unwrap().main_vfo_freq, 21_074_000);
+
+        // The same frequency again is not sent again
+        transceiver.on_rig_event(event, true);
+        assert!(!sent(&mut updates).contains(&TransceiverParameter::Frequency { freq: 21_074_000 }));
+    }
+
+    #[tokio::test]
+    async fn a_mode_event_updates_the_mode_and_the_filter_width() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        let mut updates = transceiver.add_state_update_receiver();
+        let mode = |mode: &str, width_hz| RigEvent::Mode {
+            vfo: 0,
+            mode: mode.to_string(),
+            width_hz,
+        };
+
+        transceiver.on_rig_event(mode("RTTY", 350), true);
+        let parameters = sent(&mut updates);
+        assert!(parameters.contains(&TransceiverParameter::Mode {
+            mode: RigMode::Rtty
+        }));
+        assert!(parameters.contains(&TransceiverParameter::FilterWidth { width_hz: 350 }));
+        assert_eq!(transceiver.current_filter_width(), Some(350));
+
+        // A mode the agent does not know, or a rig that gives no width, leaves the state as it is
+        transceiver.on_rig_event(mode("NOT A MODE", 999), true);
+        transceiver.on_rig_event(mode("RTTY", 0), true);
+        assert!(sent(&mut updates).is_empty());
+        assert_eq!(transceiver.current_filter_width(), Some(350));
+    }
+
+    #[tokio::test]
+    async fn the_echo_of_a_change_asked_updates_the_state_without_taking_it_for_a_rig_event() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        transceiver.follow(UpdateSource::RigEvents);
+        let mut updates = transceiver.add_state_update_receiver();
+        let manager = Arc::downgrade(&transceiver);
+        let frequency = |freq_hz| RigEvent::Frequency { vfo: 0, freq_hz };
+
+        // During a call to hamlib, as the echo of a change asked: sent at once, not taken for a rig event
+        {
+            let _call = transceiver.rig();
+            TransceiverManager::on_hamlib_event(&manager, frequency(10_136_000.0));
+        }
+        assert!(sent(&mut updates).contains(&TransceiverParameter::Frequency { freq: 10_136_000 }));
+        assert!(transceiver.reads_frequency_and_mode(1));
+
+        // From the thread of hamlib that reads the rig
+        TransceiverManager::on_hamlib_event(&manager, frequency(10_140_000.0));
+        assert!(!transceiver.reads_frequency_and_mode(1));
+
+        // Once the manager is gone, the events go nowhere
+        TransceiverManager::on_hamlib_event(&Weak::new(), frequency(1.0));
     }
 }
