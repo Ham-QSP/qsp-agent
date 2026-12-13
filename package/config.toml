@@ -65,6 +65,15 @@ model = 1
 # Transceiver polling interval in milliseconds
 statePollingInterval = 1000
 
+# When the transceiver and its Hamlib driver can send the changes made on the
+# rig (the "CI-V Transceive" of Icom, the "AI" of Kenwood...), the agent follows
+# the frequency and the mode from them, and reads them only once every 10 polls.
+# It keeps polling them at each interval until a first change comes from the rig,
+# so a rig whose transceive is off in its menus works as before.
+# Set to true to poll the frequency and the mode at each interval anyway, e.g.
+# when the changes the rig sends are unreliable.
+#forcePolling = false
+
 ###############################################################################
 # Transceiver connection parameters. This parameters depends of your
 # transceiver model and connection type
