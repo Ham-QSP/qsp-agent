@@ -30,6 +30,18 @@ pub struct RigCaps {
     pub functions: Vec<RigFunctionCaps>,
     /// The gains of the preamplifier the rig offers, in dB (without 0, which is off).
     pub preamp_db: Vec<u32>,
+    /// The receive filter widths of each mode that has a choice.
+    pub filters: Vec<RigModeFilters>,
+}
+
+/// The passband widths of the rig in one mode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RigModeFilters {
+    pub mode: RigMode,
+    /// The width the rig takes by default in this mode.
+    pub normal_width_hz: u32,
+    /// All the widths of the rig in this mode, narrowest first.
+    pub widths_hz: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -330,6 +342,7 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
         levels: levels_mapper(caps),
         functions: functions_mapper(caps),
         preamp_db: preamp_mapper(caps),
+        filters: filters_mapper(caps),
     };
     rig
 }
@@ -346,6 +359,37 @@ fn functions_mapper(caps: *const rig_caps) -> Vec<RigFunctionCaps> {
                 function: *function,
                 readable,
                 settable,
+            })
+        })
+        .collect()
+}
+
+/// The filter list of the rig ends with an entry without mode. The first width listed for a mode is its normal
+/// one, as hamlib takes it (rig_passband_normal).
+fn filters_mapper(caps: *const rig_caps) -> Vec<RigModeFilters> {
+    let filters = unsafe { &(*caps).filters };
+    let entries: Vec<(rmode_t, u32)> = filters
+        .iter()
+        .take_while(|filter| filter.modes != 0)
+        .filter(|filter| filter.width > 0)
+        .map(|filter| (filter.modes, filter.width as u32))
+        .collect();
+
+    parsed_modes()
+        .iter()
+        .filter_map(|(mode, bit)| {
+            let mut widths: Vec<u32> = entries
+                .iter()
+                .filter(|(modes, _)| modes & *bit == *bit)
+                .map(|(_, width)| *width)
+                .collect();
+            let normal_width_hz = *widths.first()?;
+            widths.sort_unstable();
+            widths.dedup();
+            Some(RigModeFilters {
+                mode: *mode,
+                normal_width_hz,
+                widths_hz: widths,
             })
         })
         .collect()

@@ -86,6 +86,7 @@ impl TransceiverManager {
             state: Mutex::new(TransceiverState {
                 main_vfo_freq: 0,
                 main_vfo_mode: None,
+                main_vfo_filter_width_hz: None,
                 levels: BTreeMap::new(),
                 functions: BTreeMap::new(),
             }),
@@ -109,7 +110,7 @@ impl TransceiverManager {
         let freq = rig.get_freq(0).map_err(|e| IOError {
             message: e.message.to_string(),
         })?;
-        let mode = rig.get_mode(0).map_err(|e| IOError {
+        let (mode, filter_width) = rig.get_mode_and_width(0).map_err(|e| IOError {
             message: e.message.to_string(),
         })?;
         let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
@@ -131,6 +132,12 @@ impl TransceiverManager {
         }
         if state.main_vfo_mode.as_ref() != Some(&mode) {
             state.main_vfo_mode = Some(mode);
+            updated = true;
+        }
+        // A rig that gives no width answers 0
+        let filter_width = (filter_width > 0).then_some(filter_width);
+        if filter_width.is_some() && state.main_vfo_filter_width_hz != filter_width {
+            state.main_vfo_filter_width_hz = filter_width;
             updated = true;
         }
         for (level, value) in levels {
@@ -263,6 +270,58 @@ impl TransceiverManager {
         Ok(())
     }
 
+    /// Sets the width of the receive filter in the mode of the rig, to one of the widths the rig lists for it.
+    /// The mode is asked of the rig, not taken from the state, which is a poll behind a mode just set.
+    pub fn set_filter_width(&self, vfo_id: u32, width_hz: u32) -> Result<(), IOError> {
+        let rig = self.rig.lock().unwrap();
+        let (mode, _) = rig.get_mode_and_width(vfo_id).map_err(|e| IOError {
+            message: e.message.to_string(),
+        })?;
+        let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
+            message: format!("unsupported hamlib mode: {mode}"),
+        })?;
+        let offered = self
+            .caps
+            .lock()
+            .unwrap()
+            .filters
+            .iter()
+            .any(|filters| filters.mode == mode && filters.widths_hz.contains(&width_hz));
+        if !offered {
+            return Err(IOError {
+                message: format!(
+                    "the transceiver has no filter of {width_hz} Hz in the mode {mode:?}"
+                ),
+            });
+        }
+
+        rig.set_filter_width(vfo_id, width_hz)
+            .map_err(|e| IOError {
+                message: e.message.to_string(),
+            })?;
+        drop(rig);
+
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            let changed = state.main_vfo_filter_width_hz != Some(width_hz);
+            state.main_vfo_filter_width_hz = Some(width_hz);
+            changed
+        };
+        if changed {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::FilterWidth { width_hz },
+            });
+        }
+        Ok(())
+    }
+
+    /// The last known width of the receive filter, in Hz.
+    #[cfg(test)]
+    pub fn current_filter_width(&self) -> Option<u32> {
+        self.state.lock().unwrap().main_vfo_filter_width_hz
+    }
+
     /// Switches a function of the rig on or off, and tells the clients the state now in force.
     pub fn set_function(
         &self,
@@ -366,6 +425,12 @@ impl TransceiverManager {
             self.send_state_update(TransceiverStateMessage {
                 subsystem: TransceiverSubsystem::Vfo { id: 0 },
                 parameter: TransceiverParameter::Mode { mode },
+            });
+        }
+        if let Some(width_hz) = state.main_vfo_filter_width_hz {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::FilterWidth { width_hz },
             });
         }
         for (level, value) in state.levels {

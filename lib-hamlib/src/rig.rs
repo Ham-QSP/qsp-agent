@@ -16,11 +16,11 @@ use crate::errors::HamLibError;
 use crate::hamlib::{rigcaps_mapper, RigCaps};
 use crate::hamlib_raw;
 use crate::hamlib_raw::{
-    freq_t, pbwidth_t, rig_errcode_e_RIG_OK, rmode_t, setting_t, value_t, vfo_op_t,
-    vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN,
-    vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT, vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT,
-    vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO, vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP,
-    vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
+    freq_t, pbwidth_t, rig_errcode_e_RIG_EINVAL, rig_errcode_e_RIG_OK, rmode_t, setting_t, value_t,
+    vfo_op_t, vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY,
+    vfo_op_t_RIG_OP_DOWN, vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT, vfo_op_t_RIG_OP_MCL,
+    vfo_op_t_RIG_OP_RIGHT, vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO, vfo_op_t_RIG_OP_TUNE,
+    vfo_op_t_RIG_OP_UP, vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
 };
 use std::ffi::{c_void, CStr, CString};
 use std::marker::PhantomData;
@@ -290,6 +290,17 @@ impl Rig {
         }
     }
 
+    /// Sets the width of the passband, in the mode the rig is in.
+    pub fn set_filter_width(&self, vfo: u32, width_hz: u32) -> Result<(), HamLibError<'_>> {
+        let (mode, _) = self.raw_mode_and_width(vfo)?;
+        let ret = unsafe { hamlib_raw::rig_set_mode(self.rig, vfo, mode, width_hz as pbwidth_t) };
+        if ret as u32 == rig_errcode_e_RIG_OK {
+            Ok(())
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret as u32))
+        }
+    }
+
     pub fn get_level(&self, vfo: u32, level: RigLevel) -> Result<f32, HamLibError<'_>> {
         unsafe {
             let mut value = value_t { i: 0 };
@@ -411,19 +422,28 @@ impl Rig {
         }
     }
 
-    pub fn get_mode(&self, vfo: u32) -> Result<String, HamLibError<'_>> {
-        unsafe {
-            let mut mode: rmode_t = RIG_MODE_NONE as rmode_t;
-            let mut width: pbwidth_t = 0;
+    /// The mode and the width of its passband, in Hz.
+    pub fn get_mode_and_width(&self, vfo: u32) -> Result<(String, u32), HamLibError<'_>> {
+        let (mode, width) = self.raw_mode_and_width(vfo)?;
+        let mode = unsafe { CStr::from_ptr(hamlib_raw::rig_strrmode(mode)) };
+        Ok((mode.to_string_lossy().into_owned(), width))
+    }
 
-            let ret = hamlib_raw::rig_get_mode(self.rig, vfo, &mut mode, &mut width) as u32;
-            if ret == rig_errcode_e_RIG_OK {
-                let mode = CStr::from_ptr(hamlib_raw::rig_strrmode(mode))
-                    .to_string_lossy()
-                    .into_owned();
-                return Ok(mode);
-            }
-            Err(HamLibError::from_hamlib_error_code(ret))
+    /// The mode as Hamlib has it, and the width of its passband. A rig that answers without a mode (a VFO it does
+    /// not have, for the dummy rig) is an error.
+    fn raw_mode_and_width(&self, vfo: u32) -> Result<(rmode_t, u32), HamLibError<'_>> {
+        let mut mode: rmode_t = RIG_MODE_NONE as rmode_t;
+        let mut width: pbwidth_t = 0;
+        let ret = unsafe { hamlib_raw::rig_get_mode(self.rig, vfo, &mut mode, &mut width) } as u32;
+        if ret == rig_errcode_e_RIG_OK && mode != RIG_MODE_NONE as rmode_t {
+            Ok((mode, width.max(0) as u32))
+        } else {
+            let code = if ret == rig_errcode_e_RIG_OK {
+                rig_errcode_e_RIG_EINVAL
+            } else {
+                ret
+            };
+            Err(HamLibError::from_hamlib_error_code(code))
         }
     }
 }

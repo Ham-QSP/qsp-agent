@@ -124,6 +124,35 @@ mod tests {
     }
 
     #[test]
+    fn dummy_rig_filter_width() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let caps = rig.caps().unwrap();
+
+        // Named, as a 0 next to a mode is taken by Sonar for the permissions of a file
+        let vfo = 0;
+        rig.set_mode(vfo, "USB").unwrap();
+        let (mode, width) = rig.get_mode_and_width(vfo).unwrap();
+        assert_eq!(mode, "USB");
+        let usb = caps
+            .filters
+            .iter()
+            .find(|filters| filters.mode == crate::hamlib::RigMode::Usb)
+            .expect("the dummy rig has filters for USB");
+        assert_eq!(width, usb.normal_width_hz);
+        assert!(usb.widths_hz.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let narrow = usb.widths_hz[0];
+        rig.set_filter_width(vfo, narrow).unwrap();
+        let (mode, width) = rig.get_mode_and_width(vfo).unwrap();
+        assert_eq!((mode.as_str(), width), ("USB", narrow));
+
+        // A VFO the rig does not have is an error
+        assert!(rig.set_filter_width(0x1234_5678, narrow).is_err());
+    }
+
+    #[test]
     fn levels_use_the_current_vfo_and_report_the_errors_of_hamlib() {
         use crate::rig::RigLevel;
 
