@@ -215,18 +215,11 @@ impl CommandSession {
                 }
             }
             TransceiverPayload::FilterMessage(filter) => {
-                debug!(
-                    "Filter command received for VFO {}: {} Hz",
-                    filter.vfo_id, filter.width_hz
-                );
-                if let Err(error) = self
-                    .transceiver_manager
-                    .set_filter_width(filter.vfo_id, filter.width_hz)
-                {
-                    error!(
-                        "Failed to set VFO {} filter width to {} Hz: {}",
-                        filter.vfo_id, filter.width_hz, error.message
-                    );
+                let (vfo_id, width_hz) = (filter.vfo_id, filter.width_hz);
+                debug!("Filter command received for VFO {vfo_id}: {width_hz} Hz");
+                if let Err(error) = self.transceiver_manager.set_filter_width(vfo_id, width_hz) {
+                    let reason = error.message;
+                    error!("Failed to set VFO {vfo_id} filter width to {width_hz} Hz: {reason}");
                 }
             }
             TransceiverPayload::TrxVfoMessage(vfo_operation) => {
@@ -580,6 +573,26 @@ async fn evt_mode_updated(
     }
 }
 
+/// Sends an update to the client. False once the data channel is closed, so that the updates stop.
+async fn send_update(
+    data_channel: Arc<dyn DataChannel>,
+    message: &AgentControlMessage,
+    what: &str,
+) -> bool {
+    let bytes = BytesMut::from(message.encode_to_vec().as_slice());
+    match data_channel.send(bytes).await {
+        Ok(_) => {
+            debug!("Sent {what} update to DataChannel");
+            true
+        }
+        Err(Error::ErrDataChannelClosed) => false,
+        Err(error) => {
+            error!("Failed to send {what} update to DataChannel: {error}");
+            true
+        }
+    }
+}
+
 async fn evt_level_updated(
     level: RigLevel,
     value: f32,
@@ -602,18 +615,7 @@ async fn evt_level_updated(
                 )),
             };
 
-            let bytes = BytesMut::from(message.encode_to_vec().as_slice());
-            match data_channel.send(bytes).await {
-                Ok(_) => {
-                    debug!("Sent VFO {id} level update to DataChannel: {level:?} = {value}");
-                    true
-                }
-                Err(Error::ErrDataChannelClosed) => false,
-                Err(error) => {
-                    error!("Failed to send VFO {id} level update to DataChannel: {error}");
-                    true
-                }
-            }
+            send_update(data_channel, &message, "level").await
         }
     }
 }
@@ -640,20 +642,7 @@ async fn evt_function_updated(
                 )),
             };
 
-            let bytes = BytesMut::from(message.encode_to_vec().as_slice());
-            match data_channel.send(bytes).await {
-                Ok(_) => {
-                    debug!(
-                        "Sent VFO {id} function update to DataChannel: {function:?} = {enabled}"
-                    );
-                    true
-                }
-                Err(Error::ErrDataChannelClosed) => false,
-                Err(error) => {
-                    error!("Failed to send VFO {id} function update to DataChannel: {error}");
-                    true
-                }
-            }
+            send_update(data_channel, &message, "function").await
         }
     }
 }
@@ -678,18 +667,7 @@ async fn evt_filter_updated(
                 )),
             };
 
-            let bytes = BytesMut::from(message.encode_to_vec().as_slice());
-            match data_channel.send(bytes).await {
-                Ok(_) => {
-                    debug!("Sent VFO {id} filter width update to DataChannel: {width_hz} Hz");
-                    true
-                }
-                Err(Error::ErrDataChannelClosed) => false,
-                Err(error) => {
-                    error!("Failed to send VFO {id} filter width update to DataChannel: {error}");
-                    true
-                }
-            }
+            send_update(data_channel, &message, "filter width").await
         }
     }
 }

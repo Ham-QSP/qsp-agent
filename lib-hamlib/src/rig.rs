@@ -429,10 +429,6 @@ impl Rig {
         }
     }
 
-    pub fn get_mode(&self, vfo: u32) -> Result<String, HamLibError<'_>> {
-        self.get_mode_and_width(vfo).map(|(mode, _)| mode)
-    }
-
     /// The mode and the width of its passband, in Hz.
     pub fn get_mode_and_width(&self, vfo: u32) -> Result<(String, u32), HamLibError<'_>> {
         unsafe {
