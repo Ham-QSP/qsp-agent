@@ -39,6 +39,10 @@ const LEVEL_POLL_EVERY: u32 = 5;
 /// in case one of its messages got lost.
 const RESYNC_EVERY: u32 = 10;
 
+/// Hamlib reports at most one frequency change every 250 ms and drops the others, the last one of a quick turn of
+/// the dial too: after a change, the frequency and the mode are read until a read starts this long after it.
+const HAMLIB_DROPS_EVENTS_FOR_MS: u64 = 300;
+
 /// How the agent follows the frequency and the mode of the rig.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UpdateSource {
@@ -104,8 +108,12 @@ pub struct TransceiverManager {
     rig_events_seen: AtomicBool,
     /// The events applied to the state so far, so that a poll does not undo the changes sent while it reads the rig.
     rig_events_applied: AtomicU64,
-    /// The events applied when a poll last read the frequency and the mode.
-    rig_events_read: AtomicU64,
+    /// When the manager started: the times below are in milliseconds from it.
+    started: Instant,
+    /// When the last event came.
+    rig_event_at_ms: AtomicU64,
+    /// When the last poll whose frequency and mode were kept started reading them.
+    read_at_ms: AtomicU64,
     state_update_senders: Mutex<Vec<UnboundedSender<TransceiverStateMessage>>>,
 }
 
@@ -167,7 +175,9 @@ impl TransceiverManager {
             state_updates: AtomicU32::new(0),
             rig_events_seen: AtomicBool::new(false),
             rig_events_applied: AtomicU64::new(0),
-            rig_events_read: AtomicU64::new(0),
+            started: Instant::now(),
+            rig_event_at_ms: AtomicU64::new(0),
+            read_at_ms: AtomicU64::new(0),
             state_update_senders: Mutex::new(vec![]),
         });
 
@@ -182,6 +192,7 @@ impl TransceiverManager {
     pub fn full_state_update(&self) -> Result<bool, IOError> {
         let mut updated = false;
         let poll = self.state_updates.fetch_add(1, Ordering::Relaxed);
+        let read_at_ms = self.now_ms();
         let events_before = self.rig_events_applied.load(Ordering::SeqCst);
         let rig = self.rig();
         let frequency_and_mode = if self.reads_frequency_and_mode(poll) {
@@ -207,7 +218,8 @@ impl TransceiverManager {
 
         let mut state = self.state.lock().unwrap();
         if let Some(polled) = frequency_and_mode {
-            updated |= self.apply_polled_frequency_and_mode(&mut state, polled, events_before);
+            updated |=
+                self.apply_polled_frequency_and_mode(&mut state, polled, events_before, read_at_ms);
         }
         for (level, value) in levels {
             if state.levels.insert(level, value) != Some(value) {
@@ -224,18 +236,19 @@ impl TransceiverManager {
     }
 
     /// Keeps the frequency and the mode a poll read, unless the rig sent a change after `events_before`: the values
-    /// read are then older than the state, and the next poll reads them again.
+    /// read are then older than the state, and the next poll reads them again. `read_at_ms` is when the read started.
     fn apply_polled_frequency_and_mode(
         &self,
         state: &mut TransceiverState,
         (freq, mode, filter_width): (u64, TransceiverMode, u32),
         events_before: u64,
+        read_at_ms: u64,
     ) -> bool {
         if self.rig_events_applied.load(Ordering::SeqCst) != events_before {
             debug!("Transceiver poll of {freq} Hz left out: the rig sent a change meanwhile");
             return false;
         }
-        self.rig_events_read.store(events_before, Ordering::SeqCst);
+        self.read_at_ms.store(read_at_ms, Ordering::SeqCst);
         let mut updated = false;
         if state.main_vfo_freq != freq {
             state.main_vfo_freq = freq;
@@ -262,13 +275,17 @@ impl TransceiverManager {
     }
 
     /// The frequency and the mode are read at each poll until the rig sends a change by itself, then once every
-    /// `RESYNC_EVERY` polls, and at the poll after an event: hamlib reports at most 4 frequency changes a second
-    /// and drops the others, the last one of a quick turn of the dial too.
+    /// `RESYNC_EVERY` polls, and after an event until a read starts once hamlib could have dropped a change.
     fn reads_frequency_and_mode(&self, poll: u32) -> bool {
         !self.rig_events_seen.load(Ordering::Relaxed)
             || poll % RESYNC_EVERY == 0
-            || self.rig_events_applied.load(Ordering::SeqCst)
-                != self.rig_events_read.load(Ordering::SeqCst)
+            || self.read_at_ms.load(Ordering::SeqCst)
+                < self.rig_event_at_ms.load(Ordering::SeqCst) + HAMLIB_DROPS_EVENTS_FOR_MS
+    }
+
+    /// The milliseconds since the start of the manager.
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
     }
 
     /// Follows the frequency and the mode from the polls only, or from the changes the rig sends too.
@@ -311,6 +328,7 @@ impl TransceiverManager {
         {
             let mut state = self.state.lock().unwrap();
             self.rig_events_applied.fetch_add(1, Ordering::SeqCst);
+            self.rig_event_at_ms.store(self.now_ms(), Ordering::SeqCst);
             match event {
                 RigEvent::Frequency { freq_hz, .. } => {
                     let freq = freq_hz as u64;
@@ -768,10 +786,14 @@ mod tests {
         transceiver.on_rig_event(event, true);
         assert!(!sent(&mut updates).contains(&TransceiverParameter::Frequency { freq: 21_074_000 }));
 
-        // The poll after an event reads the rig, for a change hamlib dropped: the dummy rig is back on its frequency
+        // The polls after an event read the rig, for a change hamlib dropped: the dummy rig is back on its frequency
         assert!(transceiver.reads_frequency_and_mode(1));
         transceiver.full_state_update().unwrap();
         assert_ne!(transceiver.state.lock().unwrap().main_vfo_freq, 21_074_000);
+        // A read that started while hamlib could still drop a change does not end the reads
+        assert!(transceiver.reads_frequency_and_mode(1));
+        tokio::time::sleep(Duration::from_millis(HAMLIB_DROPS_EVENTS_FOR_MS)).await;
+        transceiver.full_state_update().unwrap();
         // Then the frequency and the mode are read only from time to time
         assert!(!transceiver.reads_frequency_and_mode(1));
         assert!(transceiver.reads_frequency_and_mode(RESYNC_EVERY));
@@ -793,12 +815,12 @@ mod tests {
             true,
         );
         let mut state = transceiver.state.lock().unwrap();
-        assert!(!transceiver.apply_polled_frequency_and_mode(&mut state, polled, events_before));
+        assert!(!transceiver.apply_polled_frequency_and_mode(&mut state, polled, events_before, 0));
         assert_eq!(state.main_vfo_freq, 14_080_000);
 
         // With no change sent meanwhile, the poll is kept
         let events_before = transceiver.rig_events_applied.load(Ordering::SeqCst);
-        assert!(transceiver.apply_polled_frequency_and_mode(&mut state, polled, events_before));
+        assert!(transceiver.apply_polled_frequency_and_mode(&mut state, polled, events_before, 0));
         assert_eq!(state.main_vfo_freq, 14_074_000);
     }
 
