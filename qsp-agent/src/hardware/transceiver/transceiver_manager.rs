@@ -43,12 +43,6 @@ pub struct TransceiverManager {
     state_update_senders: Mutex<Vec<UnboundedSender<TransceiverStateMessage>>>,
 }
 
-fn io_error(message: &str) -> IOError {
-    IOError {
-        message: message.to_string(),
-    }
-}
-
 impl TransceiverManager {
     pub fn new(configuration: Configuration) -> Result<Arc<TransceiverManager>, IOError> {
         debug!("Hamlib init");
@@ -280,9 +274,9 @@ impl TransceiverManager {
     /// The mode is asked of the rig, not taken from the state, which is a poll behind a mode just set.
     pub fn set_filter_width(&self, vfo_id: u32, width_hz: u32) -> Result<(), IOError> {
         let rig = self.rig.lock().unwrap();
-        let (mode, _) = rig
-            .get_mode_and_width(vfo_id)
-            .map_err(|e| io_error(e.message))?;
+        let (mode, _) = rig.get_mode_and_width(vfo_id).map_err(|e| IOError {
+            message: e.message.to_string(),
+        })?;
         let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
             message: format!("unsupported hamlib mode: {mode}"),
         })?;
@@ -302,7 +296,9 @@ impl TransceiverManager {
         }
 
         rig.set_filter_width(vfo_id, width_hz)
-            .map_err(|e| io_error(e.message))?;
+            .map_err(|e| IOError {
+                message: e.message.to_string(),
+            })?;
         drop(rig);
 
         let changed = {
