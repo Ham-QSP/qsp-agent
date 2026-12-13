@@ -74,6 +74,14 @@ pub(crate) async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
 }
 
 pub(crate) fn dummy_transceiver() -> Arc<TransceiverManager> {
+    dummy_transceiver_configured(100, "")
+}
+
+/// The dummy rig, its state read every this many milliseconds, with more of the transceiver configuration.
+pub(crate) fn dummy_transceiver_configured(
+    polling_interval_ms: u64,
+    transceiver_configuration: &str,
+) -> Arc<TransceiverManager> {
     let configuration: Configuration = toml::from_str(&format!(
         r#"
         name = "test agent"
@@ -86,7 +94,8 @@ pub(crate) fn dummy_transceiver() -> Arc<TransceiverManager> {
 
         [transceiver]
         model = {DUMMY_RIG_MODEL}
-        statePollingInterval = 100
+        statePollingInterval = {polling_interval_ms}
+        {transceiver_configuration}
         "#
     ))
     .expect("valid test configuration");

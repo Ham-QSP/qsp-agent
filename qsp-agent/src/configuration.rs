@@ -73,6 +73,9 @@ pub struct Transceiver {
         default = "default_state_polling_interval_ms"
     )]
     pub state_polling_interval_ms: u64,
+    /// Reads the frequency and the mode at each poll, even from a rig that sends its changes by itself.
+    #[serde(rename = "forcePolling", default)]
+    pub force_polling: bool,
     #[serde(default)]
     pub port: HashMap<String, String>,
 }
