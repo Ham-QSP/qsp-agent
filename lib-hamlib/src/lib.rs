@@ -89,6 +89,41 @@ mod tests {
     }
 
     #[test]
+    fn dummy_rig_noise_and_preamp() {
+        use crate::rig::{RigFunction, RigLevel};
+
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let caps = rig.caps().unwrap();
+
+        let preamp = caps
+            .levels
+            .iter()
+            .find(|level| level.level == RigLevel::Preamp)
+            .expect("the dummy rig has a preamplifier");
+        assert_eq!((preamp.min, preamp.max), (0.0, 10.0));
+        assert_eq!(caps.preamp_db, vec![10]);
+        assert!(caps
+            .functions
+            .iter()
+            .any(|f| f.function == RigFunction::NoiseReduction && f.readable && f.settable));
+
+        // An integer level goes through the int of the value, a float one through the float
+        rig.set_level(0, RigLevel::Preamp, 10.0).unwrap();
+        assert_eq!(rig.get_level(0, RigLevel::Preamp).unwrap(), 10.0);
+        rig.set_level(0, RigLevel::NoiseReduction, 0.5).unwrap();
+        assert_eq!(rig.get_level(0, RigLevel::NoiseReduction).unwrap(), 0.5);
+
+        rig.set_function(0, RigFunction::NoiseBlanker, true)
+            .unwrap();
+        assert!(rig.get_function(0, RigFunction::NoiseBlanker).unwrap());
+        rig.set_function(0, RigFunction::NoiseBlanker, false)
+            .unwrap();
+        assert!(!rig.get_function(0, RigFunction::NoiseBlanker).unwrap());
+    }
+
+    #[test]
     fn levels_use_the_current_vfo_and_report_the_errors_of_hamlib() {
         use crate::rig::RigLevel;
 

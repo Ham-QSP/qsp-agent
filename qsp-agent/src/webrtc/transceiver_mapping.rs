@@ -13,21 +13,40 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverMode};
-use hamlib::rig::RigLevel;
-use qsp_proto_files::qsp::message::v1::{Band, TrxLevel, TrxVfoMode};
+use hamlib::rig::{RigFunction, RigLevel};
+use qsp_proto_files::qsp::message::v1::{Band, TrxFunction, TrxLevel, TrxVfoMode};
 
 pub(super) fn trx_level_to_rig_level(level: TrxLevel) -> Option<RigLevel> {
     match level {
         TrxLevel::Unspecified => None,
         TrxLevel::Squelch => Some(RigLevel::Squelch),
-        // Not offered by the agent yet
-        TrxLevel::NoiseReduction | TrxLevel::NoiseBlanker | TrxLevel::Preamp => None,
+        TrxLevel::NoiseReduction => Some(RigLevel::NoiseReduction),
+        TrxLevel::NoiseBlanker => Some(RigLevel::NoiseBlanker),
+        TrxLevel::Preamp => Some(RigLevel::Preamp),
+    }
+}
+
+pub(super) fn trx_function_to_rig_function(function: TrxFunction) -> Option<RigFunction> {
+    match function {
+        TrxFunction::Unspecified => None,
+        TrxFunction::NoiseReduction => Some(RigFunction::NoiseReduction),
+        TrxFunction::NoiseBlanker => Some(RigFunction::NoiseBlanker),
+    }
+}
+
+pub(super) fn rig_function_to_trx_function(function: RigFunction) -> TrxFunction {
+    match function {
+        RigFunction::NoiseReduction => TrxFunction::NoiseReduction,
+        RigFunction::NoiseBlanker => TrxFunction::NoiseBlanker,
     }
 }
 
 pub(super) fn rig_level_to_trx_level(level: RigLevel) -> TrxLevel {
     match level {
         RigLevel::Squelch => TrxLevel::Squelch,
+        RigLevel::NoiseReduction => TrxLevel::NoiseReduction,
+        RigLevel::NoiseBlanker => TrxLevel::NoiseBlanker,
+        RigLevel::Preamp => TrxLevel::Preamp,
     }
 }
 

@@ -7,7 +7,7 @@ use crate::hamlib_raw::{
     rig_debug_level_e_RIG_DEBUG_VERBOSE, rig_debug_level_e_RIG_DEBUG_WARN, rig_errcode_e_RIG_OK,
     rig_load_all_backends, rmode_t, vfo_op_t, RIG_CONF_END, RIG_MODE_NONE,
 };
-use crate::rig::{Rig, RigLevel, RigVfoOperation};
+use crate::rig::{Rig, RigFunction, RigLevel, RigVfoOperation};
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_int, c_long};
@@ -26,6 +26,17 @@ pub struct RigCaps {
     pub tx_frequency_ranges: Vec<RigFrequencyRange>,
     /// The levels the rig can read and/or set.
     pub levels: Vec<RigLevelCaps>,
+    /// The functions the rig can read and/or set.
+    pub functions: Vec<RigFunctionCaps>,
+    /// The gains of the preamplifier the rig offers, in dB (without 0, which is off).
+    pub preamp_db: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RigFunctionCaps {
+    pub function: RigFunction,
+    pub readable: bool,
+    pub settable: bool,
 }
 
 /// What the rig offers for one level.
@@ -317,8 +328,36 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
             (5, &(*caps).tx_range_list5),
         ]),
         levels: levels_mapper(caps),
+        functions: functions_mapper(caps),
+        preamp_db: preamp_mapper(caps),
     };
     rig
+}
+
+fn functions_mapper(caps: *const rig_caps) -> Vec<RigFunctionCaps> {
+    let (has_get, has_set) = unsafe { ((*caps).has_get_func, (*caps).has_set_func) };
+    RigFunction::all()
+        .iter()
+        .filter_map(|function| {
+            let bit = function.setting();
+            let readable = has_get & bit != 0;
+            let settable = has_set & bit != 0;
+            (readable || settable).then_some(RigFunctionCaps {
+                function: *function,
+                readable,
+                settable,
+            })
+        })
+        .collect()
+}
+
+/// The list of the preamplifier gains ends with a 0.
+fn preamp_mapper(caps: *const rig_caps) -> Vec<u32> {
+    unsafe { (*caps).preamp }
+        .iter()
+        .take_while(|db| **db > 0)
+        .map(|db| *db as u32)
+        .collect()
 }
 
 fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
@@ -338,8 +377,20 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
             if !readable && !settable {
                 return None;
             }
-            let (min, max, step) = unsafe { (gran.min.f, gran.max.f, gran.step.f) };
-            let (min, max) = level_range(min, max);
+            let (min, max, step) = unsafe {
+                if level.is_integer() {
+                    (gran.min.i as f32, gran.max.i as f32, gran.step.i as f32)
+                } else {
+                    (gran.min.f, gran.max.f, gran.step.f)
+                }
+            };
+            let (min, max) = level_range(*level, min, max);
+            // The preamplifier gives its gains as a list: its range runs to the largest
+            let max = if *level == RigLevel::Preamp && max == 0.0 {
+                unsafe { (*caps).preamp }.iter().copied().max().unwrap_or(0) as f32
+            } else {
+                max
+            };
             Some(RigLevelCaps {
                 level: *level,
                 readable,
@@ -354,8 +405,8 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
 
 /// Hamlib leaves the range of a level undefined (all zero), and gives a float level only a step: its
 /// maximum is then 1.0.
-fn level_range(min: f32, max: f32) -> (f32, f32) {
-    if min == 0.0 && max == 0.0 {
+fn level_range(level: RigLevel, min: f32, max: f32) -> (f32, f32) {
+    if min == 0.0 && max == 0.0 && !level.is_integer() {
         (0.0, 1.0)
     } else {
         (min, max)

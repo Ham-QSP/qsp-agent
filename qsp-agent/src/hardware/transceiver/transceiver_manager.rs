@@ -20,7 +20,7 @@ use crate::hardware::transceiver::transceiver_state::{
     TransceiverStateMessage, TransceiverSubsystem,
 };
 use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel};
-use hamlib::rig::{Rig, RigLevel, RigVfoOperation};
+use hamlib::rig::{Rig, RigFunction, RigLevel, RigVfoOperation};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,6 +87,7 @@ impl TransceiverManager {
                 main_vfo_freq: 0,
                 main_vfo_mode: None,
                 levels: BTreeMap::new(),
+                functions: BTreeMap::new(),
             }),
             caps: Mutex::new(caps),
             state_polling_interval: Duration::from_millis(
@@ -115,11 +116,12 @@ impl TransceiverManager {
             message: format!("unsupported hamlib mode: {mode}"),
         })?;
         let freq = freq as u64;
-        let levels = if self.state_updates.fetch_add(1, Ordering::Relaxed) % LEVEL_POLL_EVERY == 0 {
-            self.read_levels(&rig)
-        } else {
-            Vec::new()
-        };
+        let (levels, functions) =
+            if self.state_updates.fetch_add(1, Ordering::Relaxed) % LEVEL_POLL_EVERY == 0 {
+                (self.read_levels(&rig), self.read_functions(&rig))
+            } else {
+                (Vec::new(), Vec::new())
+            };
         drop(rig);
 
         let mut state = self.state.lock().unwrap();
@@ -136,8 +138,39 @@ impl TransceiverManager {
                 updated = true;
             }
         }
+        for (function, enabled) in functions {
+            if state.functions.insert(function, enabled) != Some(enabled) {
+                updated = true;
+            }
+        }
 
         Ok(updated)
+    }
+
+    /// The functions the rig can read, as it gives them now; one it fails to give is left out.
+    fn read_functions(&self, rig: &Rig) -> Vec<(RigFunction, bool)> {
+        let readable: Vec<RigFunction> = self
+            .caps
+            .lock()
+            .unwrap()
+            .functions
+            .iter()
+            .filter(|caps| caps.readable)
+            .map(|caps| caps.function)
+            .collect();
+        readable
+            .into_iter()
+            .filter_map(|function| match rig.get_function(0, function) {
+                Ok(enabled) => Some((function, enabled)),
+                Err(error) => {
+                    debug!(
+                        "Unable to read the function {:?}: {}",
+                        function, error.message
+                    );
+                    None
+                }
+            })
+            .collect()
     }
 
     /// The levels the rig can read, as it gives them now. A level it fails to give is left out: the others, and
@@ -191,13 +224,26 @@ impl TransceiverManager {
             .ok_or(IOError {
                 message: format!("the transceiver cannot set the level {level:?}"),
             })?;
-        let value = if value.is_finite() {
-            value.clamp(caps.min, caps.max)
-        } else {
+        if !value.is_finite() {
             return Err(IOError {
                 message: format!("invalid value for the level {level:?}: {value}"),
             });
-        };
+        }
+        let value = value.clamp(caps.min, caps.max);
+        // The preamplifier has the gains the rig lists, or none (0)
+        if level == RigLevel::Preamp
+            && value.round() != 0.0
+            && !self
+                .caps
+                .lock()
+                .unwrap()
+                .preamp_db
+                .contains(&(value.round() as u32))
+        {
+            return Err(IOError {
+                message: format!("the transceiver has no preamplifier of {value} dB"),
+            });
+        }
 
         self.rig
             .lock()
@@ -215,6 +261,56 @@ impl TransceiverManager {
             });
         }
         Ok(())
+    }
+
+    /// Switches a function of the rig on or off, and tells the clients the state now in force.
+    pub fn set_function(
+        &self,
+        vfo_id: u32,
+        function: RigFunction,
+        enabled: bool,
+    ) -> Result<(), IOError> {
+        let settable = self
+            .caps
+            .lock()
+            .unwrap()
+            .functions
+            .iter()
+            .any(|caps| caps.function == function && caps.settable);
+        if !settable {
+            return Err(IOError {
+                message: format!("the transceiver cannot set the function {function:?}"),
+            });
+        }
+
+        self.rig
+            .lock()
+            .unwrap()
+            .set_function(vfo_id, function, enabled)
+            .map_err(|e| IOError {
+                message: e.message.to_string(),
+            })?;
+
+        let changed = self
+            .state
+            .lock()
+            .unwrap()
+            .functions
+            .insert(function, enabled)
+            != Some(enabled);
+        if changed {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::Function { function, enabled },
+            });
+        }
+        Ok(())
+    }
+
+    /// The last known state of a function, `None` when the rig does not give it.
+    #[cfg(test)]
+    pub fn current_function(&self, function: RigFunction) -> Option<bool> {
+        self.state.lock().unwrap().functions.get(&function).copied()
     }
 
     /// The last known value of a level, `None` when the rig does not give it.
@@ -276,6 +372,12 @@ impl TransceiverManager {
             self.send_state_update(TransceiverStateMessage {
                 subsystem: TransceiverSubsystem::Vfo { id: 0 },
                 parameter: TransceiverParameter::Level { level, value },
+            });
+        }
+        for (function, enabled) in state.functions {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::Function { function, enabled },
             });
         }
     }

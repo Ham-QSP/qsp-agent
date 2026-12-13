@@ -117,22 +117,60 @@ pub struct Rig {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RigLevel {
     Squelch,
+    NoiseReduction,
+    NoiseBlanker,
+    /// The gain of the preamplifier, in dB (0: off).
+    Preamp,
+}
+
+/// A function of the rig that is on or off.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum RigFunction {
+    NoiseBlanker,
+    NoiseReduction,
+}
+
+impl RigFunction {
+    pub fn all() -> &'static [Self] {
+        &[Self::NoiseBlanker, Self::NoiseReduction]
+    }
+
+    /// The hamlib bit of the function (RIG_FUNC_NB is bit 1, RIG_FUNC_NR bit 9).
+    pub(crate) fn setting(self) -> setting_t {
+        match self {
+            Self::NoiseBlanker => 1u64 << 1,
+            Self::NoiseReduction => 1u64 << 9,
+        }
+    }
 }
 
 impl RigLevel {
     pub fn all() -> &'static [Self] {
-        &[Self::Squelch]
+        &[
+            Self::Squelch,
+            Self::NoiseReduction,
+            Self::NoiseBlanker,
+            Self::Preamp,
+        ]
     }
 
     /// The hamlib bit number of the level (RIG_LEVEL_SQL is bit 5): also its place in `level_gran`.
     pub(crate) fn index(self) -> usize {
         match self {
+            Self::Preamp => 0,
             Self::Squelch => 5,
+            Self::NoiseReduction => 8,
+            Self::NoiseBlanker => 38,
         }
     }
 
     pub(crate) fn setting(self) -> setting_t {
         1u64 << self.index()
+    }
+
+    /// Hamlib gives this level as an integer instead of a float.
+    pub(crate) fn is_integer(self) -> bool {
+        matches!(self, Self::Preamp)
     }
 }
 
@@ -259,7 +297,11 @@ impl Rig {
                 hamlib_raw::rig_get_level(self.rig, level_vfo(vfo), level.setting(), &mut value)
                     as u32;
             if ret == rig_errcode_e_RIG_OK {
-                Ok(value.f)
+                Ok(if level.is_integer() {
+                    value.i as f32
+                } else {
+                    value.f
+                })
             } else {
                 Err(HamLibError::from_hamlib_error_code(ret))
             }
@@ -273,9 +315,50 @@ impl Rig {
         level_value: f32,
     ) -> Result<(), HamLibError<'_>> {
         unsafe {
-            let value = value_t { f: level_value };
+            let value = if level.is_integer() {
+                value_t {
+                    i: level_value.round() as i32,
+                }
+            } else {
+                value_t { f: level_value }
+            };
             let ret =
                 hamlib_raw::rig_set_level(self.rig, level_vfo(vfo), level.setting(), value) as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(())
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
+    pub fn get_function(&self, vfo: u32, function: RigFunction) -> Result<bool, HamLibError<'_>> {
+        unsafe {
+            let mut status: c_int = 0;
+            let ret =
+                hamlib_raw::rig_get_func(self.rig, level_vfo(vfo), function.setting(), &mut status)
+                    as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(status != 0)
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
+    pub fn set_function(
+        &self,
+        vfo: u32,
+        function: RigFunction,
+        enabled: bool,
+    ) -> Result<(), HamLibError<'_>> {
+        unsafe {
+            let ret = hamlib_raw::rig_set_func(
+                self.rig,
+                level_vfo(vfo),
+                function.setting(),
+                c_int::from(enabled),
+            ) as u32;
             if ret == rig_errcode_e_RIG_OK {
                 Ok(())
             } else {
