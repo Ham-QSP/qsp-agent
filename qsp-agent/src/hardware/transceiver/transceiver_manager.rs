@@ -189,35 +189,50 @@ impl TransceiverManager {
 
         manager.follow(source);
 
+        // The first client gets the real frequency and mode, not the zero of a state nobody has read yet
+        match manager.full_state_update() {
+            Ok(_) => {}
+            Err(error) => warn!("Failed to read the transceiver state: {}", error.message),
+        }
+
+        // The threads follow the manager, they do not keep the rig open
         if sync_time {
             // The clock is set at the start of a minute, which can be a minute away
-            let clock_manager = Arc::clone(&manager);
+            let clock_manager = Arc::downgrade(&manager);
             thread::spawn(move || {
-                clock_manager
-                    .sync_rig_clock(|| Local::now().fixed_offset(), thread::sleep)
-                    .log()
+                Self::sync_rig_clock(
+                    &clock_manager,
+                    || Local::now().fixed_offset(),
+                    thread::sleep,
+                )
+                .log()
             });
         }
 
-        let polling_manager = Arc::clone(&manager);
-        thread::spawn(move || polling_manager.state_polling_thread_loop());
+        let polling_manager = Arc::downgrade(&manager);
+        let interval = manager.state_polling_interval;
+        thread::spawn(move || Self::state_polling_thread_loop(polling_manager, interval));
 
         Ok(manager)
     }
 
     /// Sets the clock of the rig to the time of the host when it is off by more than `CLOCK_TOLERANCE`.
     ///
-    /// `now` is the time of the host and `wait` waits for the given time, with the rig free: a rig that keeps no
-    /// seconds is set at the start of the next minute of the host.
+    /// `now` is the time of the host and `wait` waits for the given time: a rig that keeps no seconds is set at the
+    /// start of the next minute of the host. The manager is not held during the wait, so the rig can be closed
+    /// meanwhile: the clock is then left as it is.
     pub(crate) fn sync_rig_clock(
-        &self,
+        manager: &Weak<Self>,
         now: impl Fn() -> DateTime<FixedOffset>,
         wait: impl FnOnce(Duration),
     ) -> ClockSync {
-        if !clock_sync_supported(&self.caps.lock().unwrap().clock) {
+        let Some(this) = manager.upgrade() else {
+            return ClockSync::Failed("the rig is closed".to_string());
+        };
+        if !clock_sync_supported(&this.caps.lock().unwrap().clock) {
             return ClockSync::NotSupported;
         }
-        let rig_clock = self.rig().get_clock().map_err(|e| e.message.to_string());
+        let rig_clock = this.rig().get_clock().map_err(|e| e.message.to_string());
         let rig_clock = match rig_clock {
             Ok(rig_clock) => rig_clock,
             Err(message) => return ClockSync::Failed(message),
@@ -226,12 +241,16 @@ impl TransceiverManager {
             ClockCheck::OnTime => return ClockSync::OnTime,
             ClockCheck::Off { by } => by,
         };
+        drop(this);
         wait(wait_for_next_minute(now()));
-        match self
+        let Some(this) = manager.upgrade() else {
+            return ClockSync::Failed("the rig was closed before its clock was set".to_string());
+        };
+        let written = this
             .rig()
             .set_clock(&rig_clock_from_host(now()))
-            .map_err(|e| e.message.to_string())
-        {
+            .map_err(|e| e.message.to_string());
+        match written {
             Ok(()) => ClockSync::Synced { was_off_by },
             Err(message) => ClockSync::Failed(message),
         }
@@ -709,27 +728,32 @@ impl TransceiverManager {
             .retain(|sender| sender.send(update.clone()).is_ok());
     }
 
-    fn state_polling_thread_loop(&self) {
-        let mut next_poll = Instant::now();
+    /// Polls the rig until the manager is gone.
+    fn state_polling_thread_loop(manager: Weak<Self>, interval: Duration) {
+        let mut next_poll = Instant::now() + interval;
 
         loop {
-            next_poll += self.state_polling_interval;
-            match self.full_state_update() {
-                Ok(updated) => {
-                    if updated {
-                        self.send_current_state()
-                    }
-                }
-                Err(error) => {
-                    error!("Failed to update transceiver state: {}", error.message);
-                }
-            }
-
             let now = Instant::now();
             if next_poll > now {
                 thread::sleep(next_poll - now);
             } else {
                 next_poll = now;
+            }
+            next_poll += interval;
+
+            let Some(manager) = manager.upgrade() else {
+                debug!("Transceiver manager gone, polling stopped");
+                return;
+            };
+            match manager.full_state_update() {
+                Ok(updated) => {
+                    if updated {
+                        manager.send_current_state()
+                    }
+                }
+                Err(error) => {
+                    error!("Failed to update transceiver state: {}", error.message);
+                }
             }
         }
     }
@@ -784,6 +808,31 @@ mod tests {
         parameters
     }
 
+    #[tokio::test]
+    async fn the_state_is_read_before_the_manager_is_returned() {
+        let _guard = hamlib_test_guard().await;
+        // Polled every hour: only the read of `new` can have filled the state
+        let transceiver = dummy_transceiver_configured(3_600_000, "");
+        let state = transceiver.state.lock().unwrap().clone();
+        assert!(state.main_vfo_mode.is_some());
+        assert!(state.main_vfo_freq > 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_manager_stops_its_polling_and_closes_the_rig() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = dummy_transceiver_configured(50, "");
+        let weak = Arc::downgrade(&transceiver);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        drop(transceiver);
+
+        // The polling thread held no strong reference: nothing keeps the manager
+        assert!(weak.upgrade().is_none());
+        // The rig is closed: it can be connected again
+        let _again = dummy_transceiver_configured(3_600_000, "");
+    }
+
     #[test]
     fn the_rig_events_are_used_when_the_rig_sends_them_and_nothing_forces_the_polling() {
         assert_eq!(update_source(false, true, true), UpdateSource::RigEvents);
@@ -836,7 +885,8 @@ mod tests {
         let transceiver = transceiver_polled_once().await;
         set_rig_clock(&transceiver, "2026-12-14T12:00:00+01:00");
 
-        let result = transceiver.sync_rig_clock(
+        let result = TransceiverManager::sync_rig_clock(
+            &Arc::downgrade(&transceiver),
             || host("2026-12-14T12:00:03+01:00"),
             |_| panic!("no wait for a rig on time"),
         );
@@ -852,7 +902,8 @@ mod tests {
         set_rig_clock(&transceiver, "2026-12-14T11:50:00+01:00");
         let mut waited = None;
 
-        let result = transceiver.sync_rig_clock(
+        let result = TransceiverManager::sync_rig_clock(
+            &Arc::downgrade(&transceiver),
             || host("2026-12-14T12:00:40+01:00"),
             |duration| waited = Some(duration),
         );
@@ -883,12 +934,45 @@ mod tests {
             }
         };
 
-        let result = transceiver.sync_rig_clock(now, |duration| {
-            assert_eq!(duration, Duration::from_secs(30))
-        });
+        let result =
+            TransceiverManager::sync_rig_clock(&Arc::downgrade(&transceiver), now, |duration| {
+                assert_eq!(duration, Duration::from_secs(30))
+            });
 
         assert!(matches!(result, ClockSync::Synced { .. }));
         assert_eq!(rig_clock(&transceiver), (2027, 1, 1, 0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_rig_closed_during_the_wait_is_not_held_open_to_set_its_clock() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        set_rig_clock(&transceiver, "2026-12-14T11:50:00+01:00");
+        let manager = Arc::downgrade(&transceiver);
+
+        // The last holder lets go of the manager while the clock waits for the next minute
+        let result = TransceiverManager::sync_rig_clock(
+            &manager,
+            || host("2026-12-14T12:00:40+01:00"),
+            move |_| drop(transceiver),
+        );
+
+        assert!(matches!(result, ClockSync::Failed(_)));
+        assert!(manager.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_rig_already_closed_has_no_clock_to_sync() {
+        let manager = {
+            let _guard = hamlib_test_guard().await;
+            Arc::downgrade(&transceiver_polled_once().await)
+        };
+        let result = TransceiverManager::sync_rig_clock(
+            &manager,
+            || host("2026-12-14T12:00:40+01:00"),
+            |_| panic!("no wait"),
+        );
+        assert!(matches!(result, ClockSync::Failed(_)));
     }
 
     #[test]

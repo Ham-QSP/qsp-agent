@@ -17,13 +17,20 @@ mod audio;
 mod command_line;
 mod configuration;
 mod hardware;
+mod on_demand;
 mod signaling;
 mod webrtc;
 
+use crate::audio::AudioSource;
 use crate::configuration::{Configuration, TracingLogLevel};
-use crate::hardware::audio_io::AudioSessionManager;
+use crate::hardware::audio_device::AudioSession;
+use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
+use crate::on_demand::OnDemand;
 use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
-use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
+use crate::webrtc::webrtc_session_manager::{
+    AudioResource, TransceiverResource, WebrtcSessionManager,
+};
+use anyhow::anyhow;
 use clap::Parser;
 use nix::fcntl::{open, Flock, FlockArg, OFlag};
 use nix::sys::stat::Mode;
@@ -33,7 +40,8 @@ use std::io;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, error};
 use tracing_subscriber::prelude::*;
 
@@ -263,18 +271,27 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
     Ok(file)
 }
 
-async fn start_server(config: Configuration) -> IrrecoverableError {
-    let transceiver_manager =
-        hardware::transceiver::transceiver_manager::TransceiverManager::new(config.clone())
-            .unwrap();
+/// The audio capture and the rig, which open for the first client and close a while after the last one has gone.
+fn on_demand_resources(config: &Configuration) -> (AudioResource, TransceiverResource) {
+    let idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
+    let rig_configuration = config.clone();
+    let transceiver = OnDemand::new(
+        "Transceiver",
+        move || TransceiverManager::new(rig_configuration.clone()).map_err(|e| anyhow!(e.message)),
+        idle_delay,
+    );
+    let audio_configuration = config.transceiver.audio.clone();
+    let audio = OnDemand::new(
+        "Audio capture",
+        move || Ok(Box::new(AudioSession::new(&audio_configuration)?) as Box<dyn AudioSource>),
+        idle_delay,
+    );
+    (audio, transceiver)
+}
 
-    let audio_session_manager = Arc::new(Mutex::new(AudioSessionManager::new(
-        config.transceiver.audio.clone(),
-    )));
-    let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
-        audio_session_manager,
-        transceiver_manager,
-    ));
+async fn start_server(config: Configuration) -> IrrecoverableError {
+    let (audio, transceiver) = on_demand_resources(&config);
+    let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(audio, transceiver));
 
     let signal_server_session =
         SignalingServerManager::new(config.clone(), webrtc_session_manager.clone());
@@ -320,5 +337,53 @@ mod exit_status_tests {
 
         // package/systemd/qsp-agent.service: RestartPreventExitStatus=78
         assert_eq!(irrecoverable_exit_status(&error), 78);
+    }
+}
+
+#[cfg(test)]
+mod resources_tests {
+    use super::on_demand_resources;
+    use crate::configuration::Configuration;
+    use crate::webrtc::session_tests::hamlib_test_guard;
+
+    fn configuration(transceiver: &str) -> Configuration {
+        toml::from_str(&format!(
+            r#"
+            name = "test agent"
+            description = "test"
+
+            [signaling_server]
+            url = "ws://localhost:1/server/session"
+            agentId = "test"
+            agentSecret = "test"
+
+            [transceiver]
+            {transceiver}
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn nothing_is_open_until_a_client_needs_it_and_the_rig_opens_from_the_configuration() {
+        let _guard = hamlib_test_guard().await;
+        let (audio, transceiver) =
+            on_demand_resources(&configuration("model = 1\nidleDelaySeconds = 0"));
+        assert!(!audio.is_open() && !transceiver.is_open());
+
+        let lease = transceiver.acquire().expect("the dummy rig opens");
+        assert!(transceiver.is_open());
+
+        drop(lease);
+        assert!(
+            !transceiver.is_open(),
+            "an idle delay of 0 closes it at once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rig_that_does_not_open_is_an_error_not_a_panic() {
+        let (_, transceiver) = on_demand_resources(&configuration("model = 99999"));
+        assert!(transceiver.acquire().is_err());
     }
 }

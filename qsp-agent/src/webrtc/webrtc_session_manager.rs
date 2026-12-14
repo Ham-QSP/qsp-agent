@@ -18,55 +18,73 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use tracing::{debug, info};
 
-use crate::audio::AudioBroadcast;
-use crate::hardware::audio_io::AudioSessionManager;
+use crate::audio::AudioSource;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
+use crate::on_demand::OnDemand;
 use crate::webrtc::webrtc_session::WebrtcSession;
 
 const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
 
+/// The audio capture, open while a session needs it.
+pub type AudioResource = Arc<OnDemand<Box<dyn AudioSource>>>;
+/// The rig, open while a session needs it.
+pub type TransceiverResource = Arc<OnDemand<Arc<TransceiverManager>>>;
+
 pub struct WebrtcSessionManager {
     sessions: Arc<Mutex<Vec<WebrtcSession>>>,
-    audio: AudioBroadcast,
-    _session_manager: Arc<Mutex<AudioSessionManager>>,
-    transceiver_manager: Arc<TransceiverManager>,
+    audio: AudioResource,
+    transceiver: TransceiverResource,
 }
 
 impl WebrtcSessionManager {
-    pub fn new(
-        session_manager: Arc<Mutex<AudioSessionManager>>,
-        transceiver_manager: Arc<TransceiverManager>,
-    ) -> Self {
+    pub fn new(audio: AudioResource, transceiver: TransceiverResource) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(Vec::new())),
-            _session_manager: session_manager.clone(),
-            audio: session_manager.lock().unwrap().audio(),
-            transceiver_manager,
+            audio,
+            transceiver,
         }
     }
 
-    /// A manager sending the given encoded audio (no audio device).
+    /// A manager sending the given encoded audio and using the given rig, both always open (no audio device).
     #[cfg(test)]
     pub(crate) fn with_audio(
-        audio: AudioBroadcast,
+        audio: crate::audio::AudioBroadcast,
         transceiver_manager: Arc<TransceiverManager>,
     ) -> Self {
-        Self {
-            sessions: Arc::new(Mutex::new(Vec::new())),
-            _session_manager: Arc::new(Mutex::new(AudioSessionManager::new(Default::default()))),
-            audio,
-            transceiver_manager,
-        }
+        use std::time::Duration;
+        Self::new(
+            OnDemand::new(
+                "Test audio",
+                move || Ok(Box::new(audio.clone()) as Box<dyn AudioSource>),
+                Duration::ZERO,
+            ),
+            OnDemand::new(
+                "Test transceiver",
+                move || Ok(transceiver_manager.clone()),
+                Duration::ZERO,
+            ),
+        )
     }
 
     pub async fn add_session(&self, client_sdp: String) -> Result<(Box<String>, Arc<String>)> {
-        let session = WebrtcSession::create_session(
+        // The rig and the audio capture open for the first client and stay open while a session holds them.
+        // Opening blocks, and the rig first: a rig that does not answer opens no capture.
+        let (audio, transceiver) = (self.audio.clone(), self.transceiver.clone());
+        let (transceiver_lease, audio_lease) = tokio::task::spawn_blocking(move || {
+            let transceiver_lease = transceiver.acquire()?;
+            let audio_lease = audio.acquire()?;
+            anyhow::Ok((transceiver_lease, audio_lease))
+        })
+        .await??;
+
+        let mut session = WebrtcSession::create_session(
             client_sdp,
-            self.audio.subscribe(),
-            self.transceiver_manager.clone(),
+            audio_lease.subscribe(),
+            transceiver_lease.resource().as_ref().clone(),
             vec![STUN_SERVERS.to_owned()],
         )
         .await?;
+        session.keep((transceiver_lease, audio_lease));
         let mut sessions = self.sessions.lock().unwrap();
         let uuid = session.agent_rtc_uuid.clone();
         let agent_sdp = Box::new(session.agent_sdp.as_ref().clone());

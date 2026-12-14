@@ -1155,3 +1155,172 @@ impl Drop for TestClient {
         });
     }
 }
+
+/// The audio and the rig of a manager that opens them for its sessions, and what happened to them.
+struct Resources {
+    audio: Arc<crate::on_demand::OnDemand<Box<dyn crate::audio::AudioSource>>>,
+    transceiver: Arc<crate::on_demand::OnDemand<Arc<TransceiverManager>>>,
+    audio_starts: Arc<std::sync::atomic::AtomicUsize>,
+    transceiver_starts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const IDLE_DELAY: Duration = Duration::from_millis(150);
+
+/// Resources that open (or fail to open) and close `IDLE_DELAY` after their last session.
+fn resources(audio_opens: bool, transceiver_opens: bool) -> Resources {
+    use crate::audio::{AudioBroadcast, AudioSource};
+    use crate::on_demand::OnDemand;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let audio_starts = Arc::new(AtomicUsize::new(0));
+    let transceiver_starts = Arc::new(AtomicUsize::new(0));
+    let (audio_counter, transceiver_counter) = (audio_starts.clone(), transceiver_starts.clone());
+    let audio = OnDemand::new(
+        "Test audio",
+        move || {
+            audio_counter.fetch_add(1, Ordering::SeqCst);
+            if audio_opens {
+                Ok(Box::new(AudioBroadcast::default()) as Box<dyn AudioSource>)
+            } else {
+                Err(anyhow::anyhow!("no audio input device"))
+            }
+        },
+        IDLE_DELAY,
+    );
+    let transceiver = OnDemand::new(
+        "Test transceiver",
+        move || {
+            transceiver_counter.fetch_add(1, Ordering::SeqCst);
+            if transceiver_opens {
+                Ok(dummy_transceiver())
+            } else {
+                Err(anyhow::anyhow!("the rig does not answer"))
+            }
+        },
+        IDLE_DELAY,
+    );
+    Resources {
+        audio,
+        transceiver,
+        audio_starts,
+        transceiver_starts,
+    }
+}
+
+async fn until(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !condition() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    condition()
+}
+
+/// A client that connects to the manager.
+async fn connect_client(manager: &Arc<WebrtcSessionManager>) -> (TestClient, String) {
+    let manager = manager.clone();
+    let (client, uuid) = TestClient::connect(|offer| async move {
+        let (agent_sdp, uuid) = manager.add_session(offer).await?;
+        Ok((uuid.to_string(), *agent_sdp))
+    })
+    .await;
+    (client, uuid)
+}
+
+#[tokio::test]
+async fn the_resources_open_with_the_first_session_and_close_after_the_last_one() {
+    use std::sync::atomic::Ordering;
+    let _guard = hamlib_test_guard().await;
+    let Resources {
+        audio,
+        transceiver,
+        audio_starts,
+        transceiver_starts,
+    } = resources(true, true);
+    let manager = Arc::new(WebrtcSessionManager::new(
+        audio.clone(),
+        transceiver.clone(),
+    ));
+    assert!(!audio.is_open() && !transceiver.is_open(), "no client yet");
+
+    let (client, uuid) = connect_client(&manager).await;
+    assert!(audio.is_open() && transceiver.is_open());
+
+    manager.delete_session(uuid).await;
+    assert_eq!(manager.session_count(), 0);
+    assert!(
+        audio.is_open() && transceiver.is_open(),
+        "kept for the delay"
+    );
+    assert!(until(|| !audio.is_open() && !transceiver.is_open()).await);
+    assert_eq!(audio_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(transceiver_starts.load(Ordering::SeqCst), 1);
+    drop(client);
+}
+
+#[tokio::test]
+async fn a_second_session_inside_the_delay_reuses_the_open_resources() {
+    use std::sync::atomic::Ordering;
+    let _guard = hamlib_test_guard().await;
+    let Resources {
+        audio,
+        transceiver,
+        audio_starts,
+        transceiver_starts,
+    } = resources(true, true);
+    let manager = Arc::new(WebrtcSessionManager::new(audio, transceiver));
+
+    let (first, first_uuid) = connect_client(&manager).await;
+    manager.delete_session(first_uuid).await;
+    let (second, _) = connect_client(&manager).await;
+
+    assert_eq!(audio_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(transceiver_starts.load(Ordering::SeqCst), 1);
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn a_session_is_refused_when_the_rig_does_not_open_and_the_next_one_tries_again() {
+    use std::sync::atomic::Ordering;
+    let _guard = hamlib_test_guard().await;
+    let Resources {
+        audio,
+        transceiver,
+        audio_starts,
+        transceiver_starts,
+    } = resources(true, false);
+    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone());
+
+    let error = manager.add_session(String::new()).await.err().unwrap();
+    assert_eq!(error.to_string(), "the rig does not answer");
+    assert_eq!(manager.session_count(), 0);
+    assert_eq!(
+        audio_starts.load(Ordering::SeqCst),
+        0,
+        "no capture for a rig that does not answer"
+    );
+
+    assert!(manager.add_session(String::new()).await.is_err());
+    assert_eq!(
+        transceiver_starts.load(Ordering::SeqCst),
+        2,
+        "the failure is not kept"
+    );
+}
+
+#[tokio::test]
+async fn the_rig_is_released_when_the_audio_does_not_open() {
+    let _guard = hamlib_test_guard().await;
+    let Resources {
+        audio, transceiver, ..
+    } = resources(false, true);
+    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone());
+
+    let error = manager.add_session(String::new()).await.err().unwrap();
+
+    assert_eq!(error.to_string(), "no audio input device");
+    assert!(transceiver.is_open(), "kept for the delay");
+    assert!(
+        until(|| !transceiver.is_open()).await,
+        "then closed: no session holds it"
+    );
+}

@@ -56,6 +56,8 @@ pub struct WebrtcSession {
     connected: Arc<AtomicBool>,
     /// Signalled when the peer connection is over (failed or closed) or the session is dropped.
     ended: Arc<Notify>,
+    /// What the session uses (the audio capture, the rig): it stays open as long as the session lives.
+    resources: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Receives the events of the agent peer connection (the callbacks of webrtc 0.17).
@@ -159,6 +161,11 @@ impl WebrtcSession {
         self.ended.clone()
     }
 
+    /// Holds what the session needs open until it is dropped.
+    pub(super) fn keep(&mut self, resources: impl std::any::Any + Send + Sync) {
+        self.resources = Some(Box::new(resources));
+    }
+
     pub(super) async fn create_session(
         client_sdp: String,
         encoded_receiver: Receiver<AudioEncodedFrame>,
@@ -225,6 +232,7 @@ impl WebrtcSession {
             audio_start: audio_start.clone(),
             connected: connected.clone(),
             ended,
+            resources: None,
         };
 
         // Create a audio track

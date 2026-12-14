@@ -16,12 +16,10 @@ use std::sync::Arc;
 use tokio::time::Duration;
 
 use crate::audio::{AudioBroadcast, AudioEncodedFrame, AudioFrame};
-use crate::configuration::Audio;
-use crate::hardware::audio_device::AudioSession;
 use bytes::Bytes;
 use cpal::BufferSize;
 use flume::{Receiver, Sender, TrySendError};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, warn};
 
 /// The samples of an Opus frame: 20 ms at 48 kHz.
 const FRAME_SAMPLES: usize = 960;
@@ -30,28 +28,6 @@ const FRAME_SAMPLES: usize = 960;
 /// little time to the capture thread. 1024 is the only period `dsnoop` (the `default` device of ALSA for a USB
 /// sound card) takes.
 const CAPTURE_PERIOD_FRAMES: u32 = 1024;
-
-pub struct AudioSessionManager {
-    configuration: Audio,
-    session: Option<AudioSession>,
-}
-
-impl AudioSessionManager {
-    pub fn new(configuration: Audio) -> Self {
-        Self {
-            configuration,
-            session: None,
-        }
-    }
-
-    /// The encoded audio of the capture, started on the first call.
-    pub fn audio(&mut self) -> AudioBroadcast {
-        self.session
-            .get_or_insert_with(|| AudioSession::new(&self.configuration))
-            .audio
-            .clone()
-    }
-}
 
 /// Encodes the captured frames and hands them to the sessions, until the capture is gone.
 pub(super) fn encode_frames(frames: Receiver<AudioFrame>, audio: &AudioBroadcast) {

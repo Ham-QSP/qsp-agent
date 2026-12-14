@@ -90,6 +90,13 @@ pub struct Transceiver {
     pub port: HashMap<String, String>,
     #[serde(default)]
     pub audio: Audio,
+    /// Seconds the audio capture and the rig connection stay open once the last client has gone.
+    #[serde(rename = "idleDelaySeconds", default = "default_idle_delay_seconds")]
+    pub idle_delay_seconds: u64,
+}
+
+fn default_idle_delay_seconds() -> u64 {
+    30
 }
 
 fn default_state_polling_interval_ms() -> u64 {
@@ -180,4 +187,19 @@ pub(crate) fn load_config<P: AsRef<Path>>(
     let content = fs::read_to_string(path)?;
     let config: Configuration = toml::from_str(&content)?;
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_idle_delay_is_30_seconds_unless_the_configuration_sets_it_and_zero_is_allowed() {
+        let transceiver = |extra: &str| -> Transceiver {
+            toml::from_str(&format!("model = 1\n{extra}")).unwrap()
+        };
+        assert_eq!(transceiver("").idle_delay_seconds, 30);
+        assert_eq!(transceiver("idleDelaySeconds = 5").idle_delay_seconds, 5);
+        assert_eq!(transceiver("idleDelaySeconds = 0").idle_delay_seconds, 0);
+    }
 }

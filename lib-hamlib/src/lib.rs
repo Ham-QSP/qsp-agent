@@ -55,6 +55,17 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_rig_can_be_connected_again() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        drop(rig);
+
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        assert!(rig.get_freq(0).is_ok());
+    }
+
+    #[test]
     fn get_freq() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
