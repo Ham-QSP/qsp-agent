@@ -83,6 +83,7 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         })
     }
 
+    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.state.lock().unwrap().resource.is_some()
     }

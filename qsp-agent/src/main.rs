@@ -21,10 +21,14 @@ mod on_demand;
 mod signaling;
 mod webrtc;
 
+use crate::audio::AudioSource;
 use crate::configuration::{Configuration, TracingLogLevel};
-use crate::hardware::audio_io::AudioSessionManager;
+use crate::hardware::audio_device::AudioSession;
+use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
+use crate::on_demand::OnDemand;
 use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
+use anyhow::anyhow;
 use clap::Parser;
 use nix::fcntl::{open, Flock, FlockArg, OFlag};
 use nix::sys::stat::Mode;
@@ -34,7 +38,8 @@ use std::io;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, error};
 use tracing_subscriber::prelude::*;
 
@@ -265,17 +270,21 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
 }
 
 async fn start_server(config: Configuration) -> IrrecoverableError {
-    let transceiver_manager =
-        hardware::transceiver::transceiver_manager::TransceiverManager::new(config.clone())
-            .unwrap();
-
-    let audio_session_manager = Arc::new(Mutex::new(AudioSessionManager::new(
-        config.transceiver.audio.clone(),
-    )));
-    let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
-        audio_session_manager,
-        transceiver_manager,
-    ));
+    // The rig and the audio capture open for the first client, and close a while after the last one has gone
+    let idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
+    let rig_configuration = config.clone();
+    let transceiver = OnDemand::new(
+        "Transceiver",
+        move || TransceiverManager::new(rig_configuration.clone()).map_err(|e| anyhow!(e.message)),
+        idle_delay,
+    );
+    let audio_configuration = config.transceiver.audio.clone();
+    let audio = OnDemand::new(
+        "Audio capture",
+        move || Ok(Box::new(AudioSession::new(&audio_configuration)?) as Box<dyn AudioSource>),
+        idle_delay,
+    );
+    let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(audio, transceiver));
 
     let signal_server_session =
         SignalingServerManager::new(config.clone(), webrtc_session_manager.clone());

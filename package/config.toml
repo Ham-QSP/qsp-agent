@@ -83,6 +83,12 @@ statePollingInterval = 500
 # after its start. A rig without a clock Hamlib can set is left alone.
 syncTime = true
 
+# The rig connection and the audio capture open when the first client connects,
+# and close this many seconds after the last client has gone (nothing reads the
+# rig or the sound card meanwhile). 0 closes them as soon as the last client
+# leaves.
+#idleDelaySeconds = 30
+
 ###############################################################################
 # Transceiver connection parameters. This parameters depends of your
 # transceiver model and connection type

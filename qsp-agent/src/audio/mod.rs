@@ -42,6 +42,18 @@ pub struct AudioBroadcast {
     subscribers: Arc<Mutex<Vec<Sender<AudioEncodedFrame>>>>,
 }
 
+/// Where the sessions get the encoded audio from.
+pub trait AudioSource: Send + Sync {
+    /// The frames encoded from now on, until the receiver is dropped.
+    fn subscribe(&self) -> Receiver<AudioEncodedFrame>;
+}
+
+impl AudioSource for AudioBroadcast {
+    fn subscribe(&self) -> Receiver<AudioEncodedFrame> {
+        AudioBroadcast::subscribe(self)
+    }
+}
+
 impl AudioBroadcast {
     /// The frames encoded from now on, until the receiver is dropped.
     pub fn subscribe(&self) -> Receiver<AudioEncodedFrame> {
