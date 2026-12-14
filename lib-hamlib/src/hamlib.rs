@@ -697,7 +697,7 @@ unsafe fn rig_open_with<'a>(
     }
 }
 
-unsafe fn rig_token_lookup<'a>(
+pub(crate) unsafe fn rig_token_lookup<'a>(
     rig: *mut hamlib_raw::RIG,
     name: &str,
 ) -> Result<HamlibToken, HamLibError<'a>> {
@@ -713,7 +713,7 @@ unsafe fn rig_token_lookup<'a>(
     Ok(token)
 }
 
-unsafe fn rig_set_conf<'a>(
+pub(crate) unsafe fn rig_set_conf<'a>(
     rig: *mut hamlib_raw::RIG,
     token: HamlibToken,
     value: &str,
@@ -747,5 +747,22 @@ mod tests {
                 RigVfoOperation::Tune
             ]
         );
+    }
+}
+
+/// The value of a configuration of the rig, `None` when this version of hamlib has no such configuration.
+pub(crate) unsafe fn rig_get_conf(rig: *mut hamlib_raw::RIG, name: &str) -> Option<String> {
+    unsafe {
+        let token = rig_token_lookup(rig, name).ok()?;
+        let mut value = [0 as std::os::raw::c_char; 128];
+        let result = hamlib_raw::rig_get_conf2(rig, token, value.as_mut_ptr(), value.len() as i32);
+        if result as u32 != rig_errcode_e_RIG_OK {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr(value.as_ptr())
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
