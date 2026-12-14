@@ -167,6 +167,15 @@ depend on your rig and connection type, for example:
 
 Use the appropriate Hamlib parameters for your hardware.
 
+#### `[transceiver.audio]`
+
+- `inputDevice`: optional ALSA name of the capture device, as listed by `arecord -L`, e.g.
+  `plughw:CARD=CODEC,DEV=0`. Default: the default input device of the system.
+
+For a USB sound card (the one inside an IC-7300 for instance), the default device of ALSA goes through
+`dsnoop`. On a small computer like a Raspberry Pi, the capture can then overrun and lose half of the sound
+(log `A buffer underrun or overrun occurred`); the `plughw` device of the card avoids it.
+
 ## Running The Agent
 
 Run in the foreground:

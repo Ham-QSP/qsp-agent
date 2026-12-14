@@ -33,6 +33,13 @@ pub struct Configuration {
     pub transceiver: Transceiver,
 }
 
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Audio {
+    /// The ALSA name of the capture device (`arecord -L`), the default one of the system when absent.
+    #[serde(rename = "inputDevice", default)]
+    pub input_device: Option<String>,
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct SignalingServer {
     pub url: String,
@@ -78,6 +85,8 @@ pub struct Transceiver {
     pub force_polling: bool,
     #[serde(default)]
     pub port: HashMap<String, String>,
+    #[serde(default)]
+    pub audio: Audio,
 }
 
 fn default_state_polling_interval_ms() -> u64 {

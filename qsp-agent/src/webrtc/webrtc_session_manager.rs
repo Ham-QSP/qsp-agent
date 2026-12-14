@@ -16,10 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use flume::Receiver;
 use tracing::{debug, info};
 
-use crate::audio::AudioEncodedFrame;
+use crate::audio::AudioBroadcast;
 use crate::hardware::audio_io::AudioSessionManager;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::webrtc::webrtc_session::WebrtcSession;
@@ -28,7 +27,7 @@ const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
 
 pub struct WebrtcSessionManager {
     sessions: Arc<Mutex<Vec<WebrtcSession>>>,
-    encoded_receiver: Receiver<AudioEncodedFrame>,
+    audio: AudioBroadcast,
     _session_manager: Arc<Mutex<AudioSessionManager>>,
     transceiver_manager: Arc<TransceiverManager>,
 }
@@ -41,21 +40,21 @@ impl WebrtcSessionManager {
         Self {
             sessions: Arc::new(Mutex::new(Vec::new())),
             _session_manager: session_manager.clone(),
-            encoded_receiver: session_manager.lock().unwrap().get_audio_receiver(),
+            audio: session_manager.lock().unwrap().audio(),
             transceiver_manager,
         }
     }
 
-    /// A manager reading the given encoded audio (no audio device).
+    /// A manager sending the given encoded audio (no audio device).
     #[cfg(test)]
-    pub(crate) fn with_audio_receiver(
-        encoded_receiver: Receiver<AudioEncodedFrame>,
+    pub(crate) fn with_audio(
+        audio: AudioBroadcast,
         transceiver_manager: Arc<TransceiverManager>,
     ) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(Vec::new())),
-            _session_manager: Arc::new(Mutex::new(AudioSessionManager::new())),
-            encoded_receiver,
+            _session_manager: Arc::new(Mutex::new(AudioSessionManager::new(Default::default()))),
+            audio,
             transceiver_manager,
         }
     }
@@ -63,7 +62,7 @@ impl WebrtcSessionManager {
     pub async fn add_session(&self, client_sdp: String) -> Result<(Box<String>, Arc<String>)> {
         let session = WebrtcSession::create_session(
             client_sdp,
-            self.encoded_receiver.clone(),
+            self.audio.subscribe(),
             self.transceiver_manager.clone(),
             vec![STUN_SERVERS.to_owned()],
         )
