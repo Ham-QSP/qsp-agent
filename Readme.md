@@ -155,6 +155,7 @@ default, with a warning in the log):
 - `model`: Hamlib rig model number
 - `hamlibDebugLevel`: optional Hamlib log level. Allowed values: `None`, `Bug`, `Err`, `Warn`, `Verbose`, `Trace`, `Cache`
 - `statePollingInterval`: transceiver polling interval in milliseconds. Default: `500`
+- `syncTime`: when `true`, sets the clock of the rig to the time of the host (its local time and its offset to UTC) when the agent connects to the rig, if they differ by more than 5 seconds. The host must be on time itself (NTP). A rig that keeps no seconds, like the IC-7300, is on time within its minute and is set at the start of the next minute of the host, so the agent may wait up to 60 seconds. Default: `false`, `true` in the example configuration
 
 #### `[transceiver.port]`
 

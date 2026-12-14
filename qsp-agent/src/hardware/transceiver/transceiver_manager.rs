@@ -15,10 +15,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 use crate::configuration::{Configuration, HamlibDebugLevel as ConfigHamlibDebugLevel};
 use crate::hardware::error::IOError;
+use crate::hardware::transceiver::clock_sync::{
+    check_clock, clock_sync_supported, rig_clock_from_host, wait_for_next_minute, ClockCheck,
+    ClockSync,
+};
 use crate::hardware::transceiver::transceiver_state::{
     TransceiverBand, TransceiverMode, TransceiverParameter, TransceiverState,
     TransceiverStateMessage, TransceiverSubsystem,
 };
+use chrono::{DateTime, FixedOffset, Local};
 use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel};
 use hamlib::rig::{Rig, RigEvent, RigFunction, RigLevel, RigVfoOperation};
 use std::cell::Cell;
@@ -143,6 +148,7 @@ impl TransceiverManager {
         }
 
         let force_polling = configuration.transceiver.force_polling;
+        let sync_time = configuration.transceiver.sync_time;
         let model = configuration.transceiver.rig_model;
         let port = configuration.transceiver.port.clone();
         let connection = if force_polling {
@@ -183,10 +189,52 @@ impl TransceiverManager {
 
         manager.follow(source);
 
+        if sync_time {
+            // The clock is set at the start of a minute, which can be a minute away
+            let clock_manager = Arc::clone(&manager);
+            thread::spawn(move || {
+                clock_manager
+                    .sync_rig_clock(|| Local::now().fixed_offset(), thread::sleep)
+                    .log()
+            });
+        }
+
         let polling_manager = Arc::clone(&manager);
         thread::spawn(move || polling_manager.state_polling_thread_loop());
 
         Ok(manager)
+    }
+
+    /// Sets the clock of the rig to the time of the host when it is off by more than `CLOCK_TOLERANCE`.
+    ///
+    /// `now` is the time of the host and `wait` waits for the given time, with the rig free: a rig that keeps no
+    /// seconds is set at the start of the next minute of the host.
+    pub(crate) fn sync_rig_clock(
+        &self,
+        now: impl Fn() -> DateTime<FixedOffset>,
+        wait: impl FnOnce(Duration),
+    ) -> ClockSync {
+        if !clock_sync_supported(&self.caps.lock().unwrap().clock) {
+            return ClockSync::NotSupported;
+        }
+        let rig_clock = self.rig().get_clock().map_err(|e| e.message.to_string());
+        let rig_clock = match rig_clock {
+            Ok(rig_clock) => rig_clock,
+            Err(message) => return ClockSync::Failed(message),
+        };
+        let was_off_by = match check_clock(&rig_clock, now()) {
+            ClockCheck::OnTime => return ClockSync::OnTime,
+            ClockCheck::Off { by } => by,
+        };
+        wait(wait_for_next_minute(now()));
+        match self
+            .rig()
+            .set_clock(&rig_clock_from_host(now()))
+            .map_err(|e| e.message.to_string())
+        {
+            Ok(()) => ClockSync::Synced { was_off_by },
+            Err(message) => ClockSync::Failed(message),
+        }
     }
 
     pub fn full_state_update(&self) -> Result<bool, IOError> {
@@ -758,6 +806,98 @@ mod tests {
         let _guard = hamlib_test_guard().await;
         let transceiver = dummy_transceiver_configured(100, "forcePolling = true");
         assert!(transceiver.reads_frequency_and_mode(1));
+    }
+
+    fn host(time: &str) -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339(time).unwrap()
+    }
+
+    /// Writes the clock of the dummy rig, which is global to the process.
+    fn set_rig_clock(transceiver: &TransceiverManager, time: &str) {
+        let clock = rig_clock_from_host(host(time));
+        transceiver.rig().set_clock(&clock).unwrap();
+    }
+
+    fn rig_clock(transceiver: &TransceiverManager) -> (i32, i32, i32, i32, i32, i32) {
+        let clock = transceiver.rig().get_clock().unwrap();
+        (
+            clock.year,
+            clock.month,
+            clock.day,
+            clock.hour,
+            clock.min,
+            clock.sec,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rig_clock_on_time_is_left_alone() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        set_rig_clock(&transceiver, "2026-12-14T12:00:00+01:00");
+
+        let result = transceiver.sync_rig_clock(
+            || host("2026-12-14T12:00:03+01:00"),
+            |_| panic!("no wait for a rig on time"),
+        );
+
+        assert_eq!(result, ClockSync::OnTime);
+        assert_eq!(rig_clock(&transceiver), (2026, 12, 14, 12, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_rig_clock_off_is_set_to_the_host_at_the_next_minute() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        set_rig_clock(&transceiver, "2026-12-14T11:50:00+01:00");
+        let mut waited = None;
+
+        let result = transceiver.sync_rig_clock(
+            || host("2026-12-14T12:00:40+01:00"),
+            |duration| waited = Some(duration),
+        );
+
+        assert_eq!(
+            result,
+            ClockSync::Synced {
+                was_off_by: Some(chrono::TimeDelta::seconds(640))
+            }
+        );
+        assert_eq!(waited, Some(Duration::from_secs(20)));
+        assert_eq!(rig_clock(&transceiver), (2026, 12, 14, 12, 0, 40));
+    }
+
+    #[tokio::test]
+    async fn the_clock_written_is_read_after_the_wait() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        set_rig_clock(&transceiver, "2026-12-31T23:00:00+01:00");
+        let calls = Cell::new(0);
+        // Compared and waited for at 23:59:30, written once the wait is over
+        let now = || {
+            calls.set(calls.get() + 1);
+            if calls.get() <= 2 {
+                host("2026-12-31T23:59:30+01:00")
+            } else {
+                host("2027-01-01T00:00:00+01:00")
+            }
+        };
+
+        let result = transceiver.sync_rig_clock(now, |duration| {
+            assert_eq!(duration, Duration::from_secs(30))
+        });
+
+        assert!(matches!(result, ClockSync::Synced { .. }));
+        assert_eq!(rig_clock(&transceiver), (2027, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn sync_time_is_off_unless_the_configuration_sets_it() {
+        let transceiver = |extra: &str| -> crate::configuration::Transceiver {
+            toml::from_str(&format!("model = 1\n{extra}")).unwrap()
+        };
+        assert!(!transceiver("").sync_time);
+        assert!(transceiver("syncTime = true").sync_time);
     }
 
     #[test]

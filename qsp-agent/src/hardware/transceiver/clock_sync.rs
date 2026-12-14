@@ -14,8 +14,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeDelta, Timelike};
+use hamlib::hamlib::RigClockCaps;
 use hamlib::rig::RigClock;
 use std::time::Duration;
+use tracing::{info, warn};
 
 /// The difference between the clock of the rig and the one of the host that is not worth a correction.
 pub(crate) const CLOCK_TOLERANCE: TimeDelta = TimeDelta::seconds(5);
@@ -30,6 +32,44 @@ pub(crate) enum ClockCheck {
     Off {
         by: Option<TimeDelta>,
     },
+}
+
+/// What came of the synchronization of the clock of the rig.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ClockSync {
+    NotSupported,
+    OnTime,
+    /// The clock was set to the time of the host. `was_off_by` is as in `ClockCheck::Off`.
+    Synced {
+        was_off_by: Option<TimeDelta>,
+    },
+    Failed(String),
+}
+
+impl ClockSync {
+    pub(crate) fn log(&self) {
+        match self {
+            Self::NotSupported => {
+                info!("The rig has no clock Hamlib can set: syncTime ignored")
+            }
+            Self::OnTime => info!("The rig clock is on time"),
+            Self::Synced {
+                was_off_by: Some(by),
+            } => info!(
+                "The rig clock was off by {} s: set to the time of the host",
+                by.num_seconds()
+            ),
+            Self::Synced { was_off_by: None } => {
+                info!("The rig clock was unreadable: set to the time of the host")
+            }
+            Self::Failed(message) => warn!("Failed to sync the rig clock: {message}"),
+        }
+    }
+}
+
+/// The clock of the rig is synchronized only when it can be read and set.
+pub(crate) fn clock_sync_supported(caps: &RigClockCaps) -> bool {
+    caps.readable && caps.settable
 }
 
 /// The instant the clock of the rig tells, `None` when it is no valid date, time or offset to UTC.
@@ -128,6 +168,26 @@ mod tests {
             msec: 0.0,
             utc_offset,
         }
+    }
+
+    #[test]
+    fn a_rig_without_a_settable_clock_is_not_synced() {
+        let caps = |readable, settable| RigClockCaps { readable, settable };
+        assert!(clock_sync_supported(&caps(true, true)));
+        assert!(!clock_sync_supported(&caps(true, false)));
+        assert!(!clock_sync_supported(&caps(false, true)));
+    }
+
+    #[test]
+    fn every_outcome_is_logged() {
+        ClockSync::NotSupported.log();
+        ClockSync::OnTime.log();
+        ClockSync::Synced {
+            was_off_by: Some(TimeDelta::seconds(640)),
+        }
+        .log();
+        ClockSync::Synced { was_off_by: None }.log();
+        ClockSync::Failed("Timed out".to_string()).log();
     }
 
     #[test]
