@@ -152,9 +152,11 @@ impl TransceiverManager {
         let model = configuration.transceiver.rig_model;
         let port = configuration.transceiver.port.clone();
         let connection = if force_polling {
-            hamlib.rig_connect(model, port).map(|rig| (rig, false))
+            hamlib
+                .rig_connect(model, port, false)
+                .map(|rig| (rig, false))
         } else {
-            hamlib.rig_connect_with_async_data(model, port)
+            hamlib.rig_connect_with_async_data(model, port, false)
         };
         let (rig, hamlib_async_data) = connection.map_err(|e| IOError {
             message: e.message.to_string(),

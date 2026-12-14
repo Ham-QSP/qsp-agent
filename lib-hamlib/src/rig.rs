@@ -17,11 +17,11 @@ use crate::hamlib;
 use crate::hamlib::{rigcaps_mapper, RigCaps};
 use crate::hamlib_raw;
 use crate::hamlib_raw::{
-    freq_t, pbwidth_t, rig_errcode_e_RIG_EINVAL, rig_errcode_e_RIG_OK, rmode_t, setting_t, value_t,
-    vfo_op_t, vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY,
-    vfo_op_t_RIG_OP_DOWN, vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT, vfo_op_t_RIG_OP_MCL,
-    vfo_op_t_RIG_OP_RIGHT, vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO, vfo_op_t_RIG_OP_TUNE,
-    vfo_op_t_RIG_OP_UP, vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
+    freq_t, pbwidth_t, powerstat_t, rig_errcode_e_RIG_EINVAL, rig_errcode_e_RIG_OK, rmode_t,
+    setting_t, value_t, vfo_op_t, vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP,
+    vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN, vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT,
+    vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT, vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO,
+    vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP, vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
 };
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_int;
@@ -57,6 +57,26 @@ const RIG_BANDSELECT_3CM: u32 = 134217728;
 /// The pause hamlib makes after each write while the clock is set: longer than the rig takes to handle one.
 const CLOCK_WRITE_PAUSE_MS: u32 = 250;
 const POST_WRITE_DELAY: &str = "post_write_delay";
+/// Whether the rig is on. Standby counts as off and operate as on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RigPower {
+    Off,
+    On,
+}
+
+const RIG_POWER_OFF: powerstat_t = 0;
+const RIG_POWER_ON: powerstat_t = 1;
+const RIG_POWER_STANDBY: powerstat_t = 2;
+const RIG_POWER_OPERATE: powerstat_t = 4;
+
+fn rig_power_from_hamlib(status: powerstat_t) -> Option<RigPower> {
+    match status {
+        RIG_POWER_OFF | RIG_POWER_STANDBY => Some(RigPower::Off),
+        RIG_POWER_ON | RIG_POWER_OPERATE => Some(RigPower::On),
+        _ => None,
+    }
+}
+
 const RIG_VFO_CURR: u32 = 1 << 29;
 const RIG_PARM_BANDSELECT: u64 = 1024;
 pub struct Rig {
@@ -536,6 +556,31 @@ impl Rig {
         }
     }
 
+    pub fn get_power(&self) -> Result<RigPower, HamLibError<'_>> {
+        let mut status: powerstat_t = 0;
+        let ret = unsafe { hamlib_raw::rig_get_powerstat(self.rig, &mut status) } as u32;
+        if ret != rig_errcode_e_RIG_OK {
+            return Err(HamLibError::from_hamlib_error_code(ret));
+        }
+        rig_power_from_hamlib(status).ok_or(HamLibError {
+            error_code: rig_errcode_e_RIG_EINVAL,
+            message: "unknown power status",
+        })
+    }
+
+    pub fn set_power(&self, power: RigPower) -> Result<(), HamLibError<'_>> {
+        let status = match power {
+            RigPower::Off => RIG_POWER_OFF,
+            RigPower::On => RIG_POWER_ON,
+        };
+        let ret = unsafe { hamlib_raw::rig_set_powerstat(self.rig, status) } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            Ok(())
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
     pub fn get_freq(&self, vfo: u32) -> Result<freq_t, HamLibError<'_>> {
         unsafe {
             let mut freq: freq_t = 0.0;
@@ -618,5 +663,19 @@ fn parse_band_select(band: &str) -> Option<u32> {
         "mw" => Some(RIG_BANDSELECT_MW),
         "air" => Some(RIG_BANDSELECT_AIR),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hamlib_power_status_maps_to_on_or_off() {
+        assert_eq!(rig_power_from_hamlib(0), Some(RigPower::Off));
+        assert_eq!(rig_power_from_hamlib(2), Some(RigPower::Off));
+        assert_eq!(rig_power_from_hamlib(1), Some(RigPower::On));
+        assert_eq!(rig_power_from_hamlib(4), Some(RigPower::On));
+        assert_eq!(rig_power_from_hamlib(8), None);
     }
 }
