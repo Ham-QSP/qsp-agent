@@ -13,16 +13,14 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use std::sync::Arc;
-use std::thread;
 use tokio::time::Duration;
 
 use crate::audio::{AudioBroadcast, AudioEncodedFrame, AudioFrame};
 use crate::configuration::Audio;
+use crate::hardware::audio_device::AudioSession;
 use bytes::Bytes;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, Device, Host, Stream};
-use cpal::{SampleFormat, SupportedStreamConfig, SupportedStreamConfigRange};
-use flume::{Sender, TrySendError};
+use cpal::BufferSize;
+use flume::{Receiver, Sender, TrySendError};
 use tracing::{debug, error, info, warn};
 
 /// The samples of an Opus frame: 20 ms at 48 kHz.
@@ -55,148 +53,39 @@ impl AudioSessionManager {
     }
 }
 
-#[derive(Clone)]
-pub struct AudioSession {
-    _stream: Arc<Stream>,
-    pub audio: AudioBroadcast,
-}
+/// Encodes the captured frames and hands them to the sessions, until the capture is gone.
+pub(super) fn encode_frames(frames: Receiver<AudioFrame>, audio: &AudioBroadcast) {
+    // We just handle 48khz, to handle other sample rates like 44.1khz you need to use a resampler.
+    let mut encoder =
+        opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+    debug!("Start audio encoder");
+    while let Ok(AudioFrame { data }) = frames.recv() {
+        let sample_count = data.len() as u64;
+        // sample duration
+        let duration = Duration::from_millis(sample_count * 1000 / 48000);
+        let encoded = encoder
+            .encode_vec_float(&data, 1024)
+            .expect("Failed to encode");
+        let bytes = Bytes::from(encoded);
 
-impl AudioSession {
-    pub fn new(configuration: &Audio) -> Self {
-        let (sender, frame_receiver) = flume::bounded::<AudioFrame>(3);
-        let audio = AudioBroadcast::default();
-        let encoded_sender = audio.clone();
-
-        thread::spawn(move || {
-            // We just handle 48khz, to handle other sample rates like 44.1khz you need to use a resampler.
-            let mut encoder =
-                opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
-            debug!("Start audio encoder");
-            loop {
-                let AudioFrame { data } = frame_receiver.recv().unwrap();
-
-                let sample_count = data.len() as u64;
-                // sample duration
-                let duration = Duration::from_millis(sample_count * 1000 / 48000);
-                let encoded = encoder
-                    .encode_vec_float(&data, 1024)
-                    .expect("Failed to encode");
-                let bytes = Bytes::from(encoded);
-
-                encoded_sender.send(AudioEncodedFrame { bytes, duration });
-            }
-        });
-
-        let host = cpal::default_host();
-        let device = input_device(&host, configuration.input_device.as_deref())
-            .expect("failed to find input device");
-
-        info!(
-            "Audio input device: {} ({})",
-            device.description().unwrap().name(),
-            device_id(&device).unwrap_or_default()
-        );
-
-        let input_configs = match device.supported_input_configs() {
-            Ok(f) => f.collect(),
-            Err(e) => {
-                println!("    Error getting supported input configs: {:?}", e);
-                Vec::new()
-            }
-        };
-        let config = AudioSession::find_audio_config(input_configs).unwrap();
-
-        debug!("Audio default input config: {:?}", config);
-
-        let stream = build_capture_stream(&device, &config, sender);
-        stream.play().unwrap();
-        Self {
-            _stream: Arc::new(stream),
-            audio,
-        }
+        audio.send(AudioEncodedFrame { bytes, duration });
     }
-
-    fn find_audio_config(
-        configs: Vec<SupportedStreamConfigRange>,
-    ) -> Option<SupportedStreamConfig> {
-        return if !configs.is_empty() {
-            let configs = configs.into_iter().filter(|c| {
-                return c.min_sample_rate() <= 48000
-                    && c.max_sample_rate() >= 48000
-                    && c.sample_format() == SampleFormat::F32
-                    && c.channels() == 1;
-            });
-            let x: Vec<SupportedStreamConfigRange> = configs.collect();
-            return x.first().map(|range| {
-                SupportedStreamConfig::new(1, 48000, range.buffer_size().clone(), SampleFormat::F32)
-            });
-        } else {
-            error!("No supported audio configs found");
-            None
-        };
-    }
-}
-
-/// The capture stream, with a period of `CAPTURE_PERIOD_FRAMES` when the device takes it, else the one it chooses.
-fn build_capture_stream(
-    device: &Device,
-    config: &SupportedStreamConfig,
-    sender: Sender<AudioFrame>,
-) -> Stream {
-    let mut last_error = None;
-    for buffer_size in capture_buffer_sizes() {
-        let mut stream_config = config.config();
-        stream_config.buffer_size = buffer_size;
-        let mut frames = FrameAssembler::new(sender.clone());
-        match device.build_input_stream(
-            stream_config,
-            move |data: &[f32], _| frames.push(data),
-            |err| warn!("An error occurred on stream: {}", err),
-            None,
-        ) {
-            Ok(stream) => {
-                info!("Audio capture with the buffer size {buffer_size:?}");
-                return stream;
-            }
-            Err(error) => {
-                debug!("Audio capture with the buffer size {buffer_size:?} refused: {error}");
-                last_error = Some(error);
-            }
-        }
-    }
-    panic!("Unable to open the audio capture: {last_error:?}")
+    debug!("Audio capture gone, encoder stopped");
 }
 
 /// The buffer sizes to try, the first one taken: a period long enough for the capture thread, else the device's own.
-fn capture_buffer_sizes() -> [BufferSize; 2] {
+pub(super) fn capture_buffer_sizes() -> [BufferSize; 2] {
     [
         BufferSize::Fixed(CAPTURE_PERIOD_FRAMES),
         BufferSize::Default,
     ]
 }
 
-/// The input device named in the configuration, or the default one of the system.
-fn input_device(host: &Host, name: Option<&str>) -> Option<Device> {
-    match name {
-        None => host.default_input_device(),
-        Some(name) => {
-            let devices = host.input_devices().ok()?;
-            let device = find_named(devices.map(|device| (device_id(&device), device)), name);
-            if device.is_none() {
-                error!("Audio input device '{name}' not found, see `arecord -L` for their names");
-            }
-            device
-        }
-    }
-}
-
-/// The name ALSA gives the device, e.g. `plughw:CARD=CODEC,DEV=0`.
-fn device_id(device: &Device) -> Option<String> {
-    device.id().ok().map(|id| id.id().to_string())
-}
-
 /// The first item whose name is `name`.
-fn find_named<T>(items: impl Iterator<Item = (Option<String>, T)>, name: &str) -> Option<T> {
+pub(super) fn find_named<T>(
+    items: impl Iterator<Item = (Option<String>, T)>,
+    name: &str,
+) -> Option<T> {
     items
         .filter(|(item_name, _)| item_name.as_deref() == Some(name))
         .map(|(_, item)| item)
@@ -207,20 +96,20 @@ fn find_named<T>(items: impl Iterator<Item = (Option<String>, T)>, name: &str) -
 ///
 /// It runs in the capture thread of the sound card, which must never wait: a frame the encoder has no room for is
 /// dropped, else the sound card overruns and loses far more.
-struct FrameAssembler {
+pub(super) struct FrameAssembler {
     buffer: Vec<f32>,
     sender: Sender<AudioFrame>,
 }
 
 impl FrameAssembler {
-    fn new(sender: Sender<AudioFrame>) -> Self {
+    pub(super) fn new(sender: Sender<AudioFrame>) -> Self {
         Self {
             buffer: Vec::with_capacity(FRAME_SAMPLES),
             sender,
         }
     }
 
-    fn push(&mut self, samples: &[f32]) {
+    pub(super) fn push(&mut self, samples: &[f32]) {
         for &sample in samples {
             self.buffer.push(sample);
             if self.buffer.len() == FRAME_SAMPLES {
@@ -272,6 +161,30 @@ mod tests {
         // Nor does it wait once the encoder is gone
         drop(receiver);
         frames.push(&[3.0; FRAME_SAMPLES]);
+    }
+
+    #[test]
+    fn the_captured_frames_are_encoded_for_every_session() {
+        let (sender, frames) = flume::bounded(3);
+        let audio = AudioBroadcast::default();
+        let first = audio.subscribe();
+        let second = audio.subscribe();
+
+        sender
+            .send(AudioFrame {
+                data: Arc::new(vec![0.1; FRAME_SAMPLES]),
+            })
+            .unwrap();
+        drop(sender);
+        // Returns once the capture is gone
+        encode_frames(frames, &audio);
+
+        for session in [first, second] {
+            let frame = session.try_recv().unwrap();
+            assert_eq!(frame.duration, Duration::from_millis(20));
+            assert!(!frame.bytes.is_empty());
+            assert!(session.try_recv().is_err());
+        }
     }
 
     #[test]
