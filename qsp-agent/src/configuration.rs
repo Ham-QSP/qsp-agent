@@ -31,6 +31,15 @@ pub struct Configuration {
     pub lock_file: PathBuf,
     pub signaling_server: SignalingServer,
     pub transceiver: Transceiver,
+    #[serde(default)]
+    pub audio: Audio,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Audio {
+    /// The ALSA name of the capture device (`arecord -L`), the default one of the system when absent.
+    #[serde(rename = "inputDevice", default)]
+    pub input_device: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]

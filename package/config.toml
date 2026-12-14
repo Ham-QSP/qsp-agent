@@ -84,3 +84,13 @@ statePollingInterval = 500
 #rig_pathname = "/dev/ttyUSB0"
 # Serial port speed
 #serial_speed = "115200"
+
+###############################################################################
+# Audio capture of the receiver
+[audio]
+# ALSA name of the capture device; the list is given by `arecord -L`.
+# Default: the default device of the system. For a USB sound card such as the
+# one inside the IC-7300, the default device goes through `dsnoop`, which can
+# lose half of the sound on a small computer (Raspberry Pi); the `plughw`
+# device of the card avoids it.
+#inputDevice = "plughw:CARD=CODEC,DEV=0"
