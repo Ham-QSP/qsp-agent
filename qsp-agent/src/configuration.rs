@@ -31,8 +31,6 @@ pub struct Configuration {
     pub lock_file: PathBuf,
     pub signaling_server: SignalingServer,
     pub transceiver: Transceiver,
-    #[serde(default)]
-    pub audio: Audio,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -87,6 +85,8 @@ pub struct Transceiver {
     pub force_polling: bool,
     #[serde(default)]
     pub port: HashMap<String, String>,
+    #[serde(default)]
+    pub audio: Audio,
 }
 
 fn default_state_polling_interval_ms() -> u64 {

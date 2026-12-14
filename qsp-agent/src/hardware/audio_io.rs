@@ -211,11 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn the_input_device_is_the_default_one_unless_the_configuration_names_one() {
-        let audio = |extra: &str| -> Audio { toml::from_str(extra).unwrap() };
-        assert_eq!(audio("").input_device, None);
+    fn the_input_device_is_the_default_one_unless_the_transceiver_audio_section_names_one() {
+        let audio = |extra: &str| {
+            let transceiver: crate::configuration::Transceiver =
+                toml::from_str(&format!("model = 1\n{extra}")).unwrap();
+            transceiver.audio.input_device
+        };
+        assert_eq!(audio(""), None);
         assert_eq!(
-            audio("inputDevice = \"plughw:CARD=CODEC,DEV=0\"").input_device,
+            audio("[audio]\ninputDevice = \"plughw:CARD=CODEC,DEV=0\""),
             Some("plughw:CARD=CODEC,DEV=0".to_string())
         );
     }

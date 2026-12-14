@@ -167,7 +167,7 @@ depend on your rig and connection type, for example:
 
 Use the appropriate Hamlib parameters for your hardware.
 
-#### `[audio]`
+#### `[transceiver.audio]`
 
 - `inputDevice`: optional ALSA name of the capture device, as listed by `arecord -L`, e.g.
   `plughw:CARD=CODEC,DEV=0`. Default: the default input device of the system.

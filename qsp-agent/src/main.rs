@@ -268,8 +268,9 @@ async fn start_server(config: Configuration) -> IrrecoverableError {
         hardware::transceiver::transceiver_manager::TransceiverManager::new(config.clone())
             .unwrap();
 
-    let audio_session_manager =
-        Arc::new(Mutex::new(AudioSessionManager::new(config.audio.clone())));
+    let audio_session_manager = Arc::new(Mutex::new(AudioSessionManager::new(
+        config.transceiver.audio.clone(),
+    )));
     let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
         audio_session_manager,
         transceiver_manager,
