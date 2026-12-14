@@ -34,14 +34,17 @@ pub struct WebrtcSessionManager {
     sessions: Arc<Mutex<Vec<WebrtcSession>>>,
     audio: AudioResource,
     transceiver: TransceiverResource,
+    /// A client that joins finds the rig on: it is powered on if it was turned off meanwhile.
+    auto_power: bool,
 }
 
 impl WebrtcSessionManager {
-    pub fn new(audio: AudioResource, transceiver: TransceiverResource) -> Self {
+    pub fn new(audio: AudioResource, transceiver: TransceiverResource, auto_power: bool) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(Vec::new())),
             audio,
             transceiver,
+            auto_power,
         }
     }
 
@@ -63,6 +66,7 @@ impl WebrtcSessionManager {
                 move || Ok(transceiver_manager.clone()),
                 Duration::ZERO,
             ),
+            false,
         )
     }
 
@@ -70,8 +74,13 @@ impl WebrtcSessionManager {
         // The rig and the audio capture open for the first client and stay open while a session holds them.
         // Opening blocks, and the rig first: a rig that does not answer opens no capture.
         let (audio, transceiver) = (self.audio.clone(), self.transceiver.clone());
+        let auto_power = self.auto_power;
         let (transceiver_lease, audio_lease) = tokio::task::spawn_blocking(move || {
             let transceiver_lease = transceiver.acquire()?;
+            // The rig a first client opens is powered on by its opening, one that was turned off since is not
+            if auto_power {
+                transceiver_lease.power_on_if_off();
+            }
             let audio_lease = audio.acquire()?;
             anyhow::Ok((transceiver_lease, audio_lease))
         })

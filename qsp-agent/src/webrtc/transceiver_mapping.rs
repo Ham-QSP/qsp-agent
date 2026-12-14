@@ -13,8 +13,8 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverMode};
-use hamlib::rig::{RigFunction, RigLevel};
-use qsp_proto_files::qsp::message::v1::{Band, TrxFunction, TrxLevel, TrxVfoMode};
+use hamlib::rig::{RigFunction, RigLevel, RigPower};
+use qsp_proto_files::qsp::message::v1::{Band, TrxFunction, TrxLevel, TrxPowerState, TrxVfoMode};
 
 pub(super) fn trx_level_to_rig_level(level: TrxLevel) -> Option<RigLevel> {
     match level {
@@ -156,5 +156,43 @@ pub(super) fn band_to_transceiver_band(band: Band) -> Option<TransceiverBand> {
         Band::Band5cm => Some(TransceiverBand::Band5cm),
         Band::Band3cm => Some(TransceiverBand::Band3cm),
         Band::Band12mm => Some(TransceiverBand::Band12mm),
+    }
+}
+/// The power a client asks, `None` when it asks nothing.
+pub fn trx_power_state_to_rig_power(state: TrxPowerState) -> Option<RigPower> {
+    match state {
+        TrxPowerState::Unspecified => None,
+        TrxPowerState::Off => Some(RigPower::Off),
+        TrxPowerState::On => Some(RigPower::On),
+    }
+}
+
+pub fn rig_power_to_trx_power_state(power: RigPower) -> TrxPowerState {
+    match power {
+        RigPower::Off => TrxPowerState::Off,
+        RigPower::On => TrxPowerState::On,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unspecified_power_state_is_no_command() {
+        assert_eq!(
+            trx_power_state_to_rig_power(TrxPowerState::Unspecified),
+            None
+        );
+    }
+
+    #[test]
+    fn the_power_states_map_both_ways() {
+        for power in [RigPower::Off, RigPower::On] {
+            assert_eq!(
+                trx_power_state_to_rig_power(rig_power_to_trx_power_state(power)),
+                Some(power)
+            );
+        }
     }
 }

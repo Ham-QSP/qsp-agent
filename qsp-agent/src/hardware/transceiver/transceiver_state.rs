@@ -14,7 +14,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
 use hamlib::hamlib::RigMode;
-use hamlib::rig::{RigFunction, RigLevel};
+use hamlib::rig::{RigFunction, RigLevel, RigPower};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -30,6 +30,8 @@ pub struct TransceiverState {
     pub levels: BTreeMap<RigLevel, f32>,
     /// The last state read from the rig of each function it offers.
     pub functions: BTreeMap<RigFunction, bool>,
+    /// Whether the rig is on, `None` while it has not been read or when the rig cannot tell.
+    pub power: Option<RigPower>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +71,9 @@ pub enum TransceiverParameter {
     Function {
         function: RigFunction,
         enabled: bool,
+    },
+    Power {
+        power: RigPower,
     },
 }
 

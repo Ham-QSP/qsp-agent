@@ -34,6 +34,14 @@ pub struct RigCaps {
     pub filters: Vec<RigModeFilters>,
     /// Whether the rig has a clock hamlib can read and set.
     pub clock: RigClockCaps,
+    pub power: RigPowerCaps,
+}
+
+/// Whether the rig can tell whether it is on, and be powered on or off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RigPowerCaps {
+    pub readable: bool,
+    pub settable: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -357,6 +365,12 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
                 settable: (*caps).set_clock.is_some(),
             }
         },
+        power: unsafe {
+            RigPowerCaps {
+                readable: (*caps).get_powerstat.is_some(),
+                settable: (*caps).set_powerstat.is_some(),
+            }
+        },
     };
     rig
 }
@@ -650,8 +664,12 @@ impl Hamlib {
         &mut self,
         rig_model: u32,
         config: HashMap<String, String>,
+        power_on: bool,
     ) -> Result<Rig, HamLibError<'_>> {
-        unsafe { rig_open_with(hamlib_raw::rig_init(rig_model), config) }
+        unsafe {
+            let rig = hamlib_raw::rig_init(rig_model);
+            rig_open_with(rig, with_power_on(rig, config, power_on))
+        }
     }
 
     /// Connects to the rig with the async data of hamlib on (it reads the changes the rig sends by itself), unless
@@ -659,10 +677,12 @@ impl Hamlib {
     pub fn rig_connect_with_async_data(
         &mut self,
         rig_model: u32,
-        mut config: HashMap<String, String>,
+        config: HashMap<String, String>,
+        power_on: bool,
     ) -> Result<(Rig, bool), HamLibError<'_>> {
         unsafe {
             let rig = hamlib_raw::rig_init(rig_model);
+            let mut config = with_power_on(rig, config, power_on);
             if rig_token_lookup(rig, ASYNC_DATA).is_ok() {
                 config
                     .entry(ASYNC_DATA.to_string())
@@ -674,6 +694,24 @@ impl Hamlib {
             Ok((rig_open_with(rig, config)?, async_data))
         }
     }
+}
+
+/// The configuration that makes the opening of the rig power it on when it is off.
+const AUTO_POWER_ON: &str = "auto_power_on";
+
+/// The configuration asking hamlib to power the rig on while it opens it, when `power_on` and when the rig has
+/// such a configuration (a rig without it is opened as it is).
+unsafe fn with_power_on(
+    rig: *mut hamlib_raw::RIG,
+    mut config: HashMap<String, String>,
+    power_on: bool,
+) -> HashMap<String, String> {
+    if power_on && unsafe { rig_token_lookup(rig, AUTO_POWER_ON) }.is_ok() {
+        config
+            .entry(AUTO_POWER_ON.to_string())
+            .or_insert_with(|| "1".to_string());
+    }
+    config
 }
 
 /// The configuration that makes hamlib read the changes the rig sends by itself.

@@ -21,6 +21,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! The client peer lives behind `TestClient`; the test functions do not use
 //! any type of the webrtc crate.
 
+use hamlib::rig::RigPower;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -35,7 +36,7 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage a
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFilterMessage,
     TrxFrequencyMessage, TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
-    TrxModeMessage, TrxVfoMode,
+    TrxModeMessage, TrxPowerCapability, TrxPowerMessage, TrxPowerState, TrxVfoMode,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -226,6 +227,39 @@ fn filter(width_hz: u32) -> AgentControlMessage {
                 width_hz,
             })),
         })),
+    }
+}
+
+fn power(state: TrxPowerState) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::PowerMessage(TrxPowerMessage {
+                state: state as i32,
+            })),
+        })),
+    }
+}
+
+fn as_power(message: &AgentControlMessage) -> Option<i32> {
+    match &message.message {
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::PowerMessage(power)),
+        })) => Some(power.state),
+        _ => None,
+    }
+}
+
+/// Reads messages until a power update with this state arrives.
+async fn wait_for_power(client: &TestClient, state: TrxPowerState) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .unwrap_or_else(|| panic!("power {state:?} within TIMEOUT"));
+        if as_power(&message) == Some(state as i32) {
+            return;
+        }
     }
 }
 
@@ -578,6 +612,56 @@ async fn a_filter_command_comes_back_as_a_filter_update() {
     client.send(filter(1234)).await;
     client.send(filter(3000)).await;
     wait_for_filter(&client, 3000).await;
+}
+
+#[tokio::test]
+async fn the_capabilities_tell_whether_the_rig_can_be_powered_on_and_off() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    assert_eq!(
+        capabilities.power,
+        Some(TrxPowerCapability {
+            readable: true,
+            settable: true
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_client_powers_the_rig_off_and_on() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    // The rig is on: the state a client gets with the others
+    wait_for_power(&client, TrxPowerState::On).await;
+
+    client.send(power(TrxPowerState::Off)).await;
+    wait_for_power(&client, TrxPowerState::Off).await;
+    assert!(transceiver.is_off());
+
+    client.send(power(TrxPowerState::On)).await;
+    wait_for_power(&client, TrxPowerState::On).await;
+    assert!(!transceiver.is_off());
+}
+
+#[tokio::test]
+async fn an_unspecified_power_state_is_no_command() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+
+    client.send(power(TrxPowerState::Unspecified)).await;
+    client.send(power(TrxPowerState::Off)).await;
+    wait_for_power(&client, TrxPowerState::Off).await;
+    assert!(transceiver.is_off());
+    transceiver.set_power(hamlib::rig::RigPower::On).unwrap();
 }
 
 #[tokio::test]
@@ -1239,6 +1323,7 @@ async fn the_resources_open_with_the_first_session_and_close_after_the_last_one(
     let manager = Arc::new(WebrtcSessionManager::new(
         audio.clone(),
         transceiver.clone(),
+        false,
     ));
     assert!(!audio.is_open() && !transceiver.is_open(), "no client yet");
 
@@ -1267,7 +1352,7 @@ async fn a_second_session_inside_the_delay_reuses_the_open_resources() {
         audio_starts,
         transceiver_starts,
     } = resources(true, true);
-    let manager = Arc::new(WebrtcSessionManager::new(audio, transceiver));
+    let manager = Arc::new(WebrtcSessionManager::new(audio, transceiver, false));
 
     let (first, first_uuid) = connect_client(&manager).await;
     manager.delete_session(first_uuid).await;
@@ -1288,7 +1373,7 @@ async fn a_session_is_refused_when_the_rig_does_not_open_and_the_next_one_tries_
         audio_starts,
         transceiver_starts,
     } = resources(true, false);
-    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone());
+    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone(), false);
 
     let error = manager.add_session(String::new()).await.err().unwrap();
     assert_eq!(error.to_string(), "the rig does not answer");
@@ -1313,7 +1398,7 @@ async fn the_rig_is_released_when_the_audio_does_not_open() {
     let Resources {
         audio, transceiver, ..
     } = resources(false, true);
-    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone());
+    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone(), false);
 
     let error = manager.add_session(String::new()).await.err().unwrap();
 
@@ -1323,4 +1408,131 @@ async fn the_rig_is_released_when_the_audio_does_not_open() {
         until(|| !transceiver.is_open()).await,
         "then closed: no session holds it"
     );
+}
+
+/// A manager whose rig follows the cycle of the clients: powered on and connected for the first one, powered off
+/// and disconnected `IDLE_DELAY` after the last one. Its audio is always open.
+fn powered_rig(
+    auto_power: bool,
+) -> (
+    Arc<WebrtcSessionManager>,
+    crate::webrtc::webrtc_session_manager::TransceiverResource,
+) {
+    use crate::audio::{AudioBroadcast, AudioSource};
+    use crate::on_demand::OnDemand;
+
+    let configuration: crate::configuration::Configuration = toml::from_str(&format!(
+        r#"
+        name = "test agent"
+        description = "session test"
+
+        [signaling_server]
+        url = "ws://localhost:1/server/session"
+        agentId = "test"
+        agentSecret = "test"
+
+        [transceiver]
+        model = {DUMMY_RIG_MODEL}
+        autoPower = {auto_power}
+        "#
+    ))
+    .unwrap();
+    let transceiver = crate::rig_resource(&configuration, IDLE_DELAY);
+    let audio = OnDemand::new(
+        "Test audio",
+        || Ok(Box::new(AudioBroadcast::default()) as Box<dyn AudioSource>),
+        Duration::ZERO,
+    );
+    (
+        Arc::new(WebrtcSessionManager::new(
+            audio,
+            transceiver.clone(),
+            auto_power,
+        )),
+        transceiver,
+    )
+}
+
+#[tokio::test]
+async fn the_rig_is_powered_off_and_disconnected_after_the_last_client() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, transceiver) = powered_rig(true);
+
+    let (client, uuid) = connect_client(&manager).await;
+    let rig = transceiver.acquire().unwrap().resource();
+    assert!(!rig.is_off());
+
+    manager.delete_session(uuid).await;
+    assert!(!rig.is_off(), "kept on for the delay");
+    assert!(until(|| !transceiver.is_open()).await);
+    assert!(rig.is_off(), "powered off before it was disconnected");
+    drop(client);
+}
+
+#[tokio::test]
+async fn a_client_coming_back_within_the_delay_finds_the_rig_on_and_connected() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, transceiver) = powered_rig(true);
+    let (first, first_uuid) = connect_client(&manager).await;
+    let rig = transceiver.acquire().unwrap().resource();
+
+    manager.delete_session(first_uuid).await;
+    let (second, _) = connect_client(&manager).await;
+    tokio::time::sleep(IDLE_DELAY * 2).await;
+
+    assert!(transceiver.is_open());
+    assert!(!rig.is_off());
+    assert!(Arc::ptr_eq(
+        &rig,
+        &transceiver.acquire().unwrap().resource()
+    ));
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn a_client_joining_a_rig_turned_off_meanwhile_powers_it_on() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, transceiver) = powered_rig(true);
+    let (first, _) = connect_client(&manager).await;
+    let rig = transceiver.acquire().unwrap().resource();
+    rig.set_power(RigPower::Off).unwrap();
+
+    let (second, _) = connect_client(&manager).await;
+
+    assert!(!rig.is_off());
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn no_power_command_is_sent_without_auto_power() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, transceiver) = powered_rig(false);
+    let (first, first_uuid) = connect_client(&manager).await;
+    let rig = transceiver.acquire().unwrap().resource();
+    rig.set_power(RigPower::Off).unwrap();
+
+    let (second, second_uuid) = connect_client(&manager).await;
+    assert!(rig.is_off(), "a joining client does not power it on");
+    rig.set_power(RigPower::On).unwrap();
+    manager.delete_session(first_uuid).await;
+    manager.delete_session(second_uuid).await;
+
+    assert!(until(|| !transceiver.is_open()).await);
+    assert!(!rig.is_off(), "nor does the last one leaving power it off");
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn a_rig_turned_off_meanwhile_is_left_as_it_is_when_the_last_client_goes() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, transceiver) = powered_rig(true);
+    let (client, uuid) = connect_client(&manager).await;
+    let rig = transceiver.acquire().unwrap().resource();
+    rig.set_power(RigPower::Off).unwrap();
+
+    manager.delete_session(uuid).await;
+
+    assert!(until(|| !transceiver.is_open()).await);
+    assert!(rig.is_off());
+    drop(client);
 }

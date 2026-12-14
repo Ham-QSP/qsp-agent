@@ -50,7 +50,7 @@ mod tests {
     fn open_rig() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new());
+        let rig = hamlib.rig_connect(1, HashMap::new(), false);
         assert!(rig.is_ok())
     }
 
@@ -58,10 +58,10 @@ mod tests {
     fn a_dropped_rig_can_be_connected_again() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         drop(rig);
 
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         assert!(rig.get_freq(0).is_ok());
     }
 
@@ -69,7 +69,7 @@ mod tests {
     fn get_freq() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         rig.set_freq(0, 100.0);
         let freq = rig.get_freq(0).unwrap();
 
@@ -80,7 +80,7 @@ mod tests {
     fn dummy_rig_squelch_level() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
 
         let caps = rig.caps().unwrap();
         let squelch = caps
@@ -105,7 +105,7 @@ mod tests {
 
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         let caps = rig.caps().unwrap();
 
         let preamp = caps
@@ -140,7 +140,7 @@ mod tests {
 
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         let clock = RigClock {
             year: 2026,
             month: 12,
@@ -162,7 +162,7 @@ mod tests {
 
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         let delay = |rig: &crate::rig::Rig| rig.conf("post_write_delay");
         let before = delay(&rig);
         assert!(before.is_some());
@@ -189,7 +189,7 @@ mod tests {
     fn the_dummy_rig_caps_offer_the_clock() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
 
         assert_eq!(
             rig.caps().unwrap().clock,
@@ -204,7 +204,7 @@ mod tests {
     fn dummy_rig_filter_width() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         let caps = rig.caps().unwrap();
 
         // Named, as a 0 next to a mode is taken by Sonar for the permissions of a file
@@ -235,7 +235,7 @@ mod tests {
 
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
 
         // A VFO given explicitly is passed as it is (RIG_VFO_CURR here), and 0 is taken as the current one
         let current_vfo = 1 << 29;
@@ -253,12 +253,12 @@ mod tests {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
         let (_rig, async_data) = hamlib
-            .rig_connect_with_async_data(1, HashMap::new())
+            .rig_connect_with_async_data(1, HashMap::new(), false)
             .unwrap();
         // On when this version of hamlib has it (4.7 has, older ones may not)
         let _ = async_data;
         let off = HashMap::from([("async".to_string(), "0".to_string())]);
-        let (_rig, async_data) = hamlib.rig_connect_with_async_data(1, off).unwrap();
+        let (_rig, async_data) = hamlib.rig_connect_with_async_data(1, off, false).unwrap();
         assert!(!async_data);
     }
 
@@ -270,7 +270,7 @@ mod tests {
 
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let mut rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let mut rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
         // The dummy rig does not send its changes by itself
         assert!(!rig.supports_async_data());
 
@@ -314,5 +314,46 @@ mod tests {
         rig.set_event_handler(Box::new(|_| {}));
         rig.set_freq(0, 7_074_000.0);
         drop(rig);
+    }
+
+    #[test]
+    fn the_dummy_rig_is_powered_off_and_on() {
+        use crate::rig::RigPower;
+
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        rig.set_power(RigPower::Off).unwrap();
+        assert_eq!(rig.get_power().unwrap(), RigPower::Off);
+        rig.set_power(RigPower::On).unwrap();
+        assert_eq!(rig.get_power().unwrap(), RigPower::On);
+    }
+
+    #[test]
+    fn the_dummy_rig_caps_offer_the_power() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        assert_eq!(
+            rig.caps().unwrap().power,
+            hamlib::RigPowerCaps {
+                readable: true,
+                settable: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_rig_can_be_connected_asking_to_power_it_on() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), true).unwrap();
+        drop(rig);
+        let (rig, _) = hamlib
+            .rig_connect_with_async_data(1, HashMap::new(), true)
+            .unwrap();
+        assert!(rig.get_freq(0).is_ok());
     }
 }

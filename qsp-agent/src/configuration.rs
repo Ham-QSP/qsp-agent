@@ -33,11 +33,30 @@ pub struct Configuration {
     pub transceiver: Transceiver,
 }
 
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct Audio {
     /// The ALSA name of the capture device (`arecord -L`), the default one of the system when absent.
     #[serde(rename = "inputDevice", default)]
     pub input_device: Option<String>,
+    /// Seconds the audio capture stays open once the last client has gone.
+    #[serde(
+        rename = "idleDelaySeconds",
+        default = "default_audio_idle_delay_seconds"
+    )]
+    pub idle_delay_seconds: u64,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            idle_delay_seconds: default_audio_idle_delay_seconds(),
+        }
+    }
+}
+
+fn default_audio_idle_delay_seconds() -> u64 {
+    30
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -90,13 +109,20 @@ pub struct Transceiver {
     pub port: HashMap<String, String>,
     #[serde(default)]
     pub audio: Audio,
-    /// Seconds the audio capture and the rig connection stay open once the last client has gone.
+    /// Seconds the rig stays connected (and powered on, with `autoPower`) once the last client has gone.
     #[serde(rename = "idleDelaySeconds", default = "default_idle_delay_seconds")]
     pub idle_delay_seconds: u64,
+    /// Powers the rig on when the first client connects and off once the last one has been gone for the idle delay.
+    #[serde(rename = "autoPower", default = "default_auto_power")]
+    pub auto_power: bool,
 }
 
 fn default_idle_delay_seconds() -> u64 {
-    30
+    180
+}
+
+fn default_auto_power() -> bool {
+    true
 }
 
 fn default_state_polling_interval_ms() -> u64 {
@@ -193,13 +219,30 @@ pub(crate) fn load_config<P: AsRef<Path>>(
 mod tests {
     use super::*;
 
+    fn transceiver(extra: &str) -> Transceiver {
+        toml::from_str(&format!("model = 1\n{extra}")).unwrap()
+    }
+
     #[test]
-    fn the_idle_delay_is_30_seconds_unless_the_configuration_sets_it_and_zero_is_allowed() {
-        let transceiver = |extra: &str| -> Transceiver {
-            toml::from_str(&format!("model = 1\n{extra}")).unwrap()
-        };
-        assert_eq!(transceiver("").idle_delay_seconds, 30);
+    fn the_rig_idles_for_three_minutes_and_the_audio_for_thirty_seconds() {
+        assert_eq!(transceiver("").idle_delay_seconds, 180);
+        assert_eq!(transceiver("").audio.idle_delay_seconds, 30);
         assert_eq!(transceiver("idleDelaySeconds = 5").idle_delay_seconds, 5);
         assert_eq!(transceiver("idleDelaySeconds = 0").idle_delay_seconds, 0);
+        let audio = transceiver("[audio]\nidleDelaySeconds = 7").audio;
+        assert_eq!(audio.idle_delay_seconds, 7);
+        // The audio section without the delay
+        assert_eq!(
+            transceiver("[audio]\ninputDevice = \"x\"")
+                .audio
+                .idle_delay_seconds,
+            30
+        );
+    }
+
+    #[test]
+    fn auto_power_is_on_unless_the_configuration_turns_it_off() {
+        assert!(transceiver("").auto_power);
+        assert!(!transceiver("autoPower = false").auto_power);
     }
 }
