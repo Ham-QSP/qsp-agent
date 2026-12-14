@@ -83,6 +83,9 @@ pub struct Transceiver {
     /// Reads the frequency and the mode at each poll, even from a rig that sends its changes by itself.
     #[serde(rename = "forcePolling", default)]
     pub force_polling: bool,
+    /// Sets the clock of the rig to the time of the host when it is off by more than a few seconds, at the connection.
+    #[serde(rename = "syncTime", default)]
+    pub sync_time: bool,
     #[serde(default)]
     pub port: HashMap<String, String>,
     #[serde(default)]

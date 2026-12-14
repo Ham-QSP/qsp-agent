@@ -13,6 +13,7 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use crate::errors::HamLibError;
+use crate::hamlib;
 use crate::hamlib::{rigcaps_mapper, RigCaps};
 use crate::hamlib_raw;
 use crate::hamlib_raw::{
@@ -53,6 +54,9 @@ const RIG_BANDSELECT_9CM: u32 = 33554432;
 const RIG_BANDSELECT_5CM: u32 = 67108864;
 const RIG_BANDSELECT_3CM: u32 = 134217728;
 /// RIG_VFO_CURR: the VFO in use. The levels of hamlib refuse "no VFO" (0), which the frequency and the mode accept.
+/// The pause hamlib makes after each write while the clock is set: longer than the rig takes to handle one.
+const CLOCK_WRITE_PAUSE_MS: u32 = 250;
+const POST_WRITE_DELAY: &str = "post_write_delay";
 const RIG_VFO_CURR: u32 = 1 << 29;
 const RIG_PARM_BANDSELECT: u64 = 1024;
 pub struct Rig {
@@ -107,6 +111,20 @@ pub(crate) unsafe extern "C" fn mode_event(
         });
     }
     0
+}
+
+/// The date and the time of the rig, as hamlib has them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RigClock {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+    pub hour: i32,
+    pub min: i32,
+    pub sec: i32,
+    pub msec: f64,
+    /// The offset of the local time to UTC, as hamlib has it: hours and minutes (+01:00 is 100, -05:30 is -530).
+    pub utc_offset: i32,
 }
 
 /// A level of the rig that can be read and set.
@@ -429,6 +447,87 @@ impl Rig {
             } else {
                 Err(HamLibError::from_hamlib_error_code(ret))
             }
+        }
+    }
+
+    /// The date and the time of the rig. Some rigs keep no seconds and answer 0.
+    pub fn get_clock(&self) -> Result<RigClock, HamLibError<'_>> {
+        let mut clock = RigClock {
+            year: 0,
+            month: 0,
+            day: 0,
+            hour: 0,
+            min: 0,
+            sec: 0,
+            msec: 0.0,
+            utc_offset: 0,
+        };
+        let ret = unsafe {
+            hamlib_raw::rig_get_clock(
+                self.rig,
+                &mut clock.year,
+                &mut clock.month,
+                &mut clock.day,
+                &mut clock.hour,
+                &mut clock.min,
+                &mut clock.sec,
+                &mut clock.msec,
+                &mut clock.utc_offset,
+            )
+        } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            Ok(clock)
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
+    /// Sets the date, the time and the offset to UTC of the rig.
+    ///
+    /// The rig takes the three writes one after the other. With the async data of hamlib on, which does not wait
+    /// for the answer of the rig, they leave in a burst and the rig keeps the first one only (the date): hamlib
+    /// is asked to pause after each write while the clock is set.
+    pub fn set_clock(&self, clock: &RigClock) -> Result<(), HamLibError<'_>> {
+        let previous = unsafe { hamlib::rig_get_conf(self.rig, POST_WRITE_DELAY) };
+        self.set_post_write_delay(&CLOCK_WRITE_PAUSE_MS.to_string());
+        let result = self.write_clock(clock);
+        if let Some(previous) = previous {
+            self.set_post_write_delay(&previous);
+        }
+        result
+    }
+
+    /// The value of a configuration of the rig, `None` when hamlib has no such configuration.
+    pub fn conf(&self, name: &str) -> Option<String> {
+        unsafe { hamlib::rig_get_conf(self.rig, name) }
+    }
+
+    fn set_post_write_delay(&self, milliseconds: &str) {
+        unsafe {
+            if let Ok(token) = hamlib::rig_token_lookup(self.rig, POST_WRITE_DELAY) {
+                let _ = hamlib::rig_set_conf(self.rig, token, milliseconds);
+            }
+        }
+    }
+
+    fn write_clock(&self, clock: &RigClock) -> Result<(), HamLibError<'_>> {
+        let ret = unsafe {
+            hamlib_raw::rig_set_clock(
+                self.rig,
+                clock.year,
+                clock.month,
+                clock.day,
+                clock.hour,
+                clock.min,
+                clock.sec,
+                clock.msec,
+                clock.utc_offset,
+            )
+        } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            Ok(())
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
         }
     }
 
