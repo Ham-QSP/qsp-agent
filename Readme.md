@@ -156,9 +156,11 @@ default, with a warning in the log):
 - `hamlibDebugLevel`: optional Hamlib log level. Allowed values: `None`, `Bug`, `Err`, `Warn`, `Verbose`, `Trace`, `Cache`
 - `statePollingInterval`: transceiver polling interval in milliseconds. Default: `500`
 - `syncTime`: when `true`, sets the clock of the rig to the time of the host (its local time and its offset to UTC) when the agent connects to the rig, if they differ by more than 5 seconds. The host must be on time itself (NTP). A rig that keeps no seconds, like the IC-7300, is on time within its minute and is set at the start of the next minute of the host, so the agent may wait up to 60 seconds. Default: `false`, `true` in the example configuration
-- `idleDelaySeconds`: seconds the rig connection and the audio capture stay open once the last client has gone.
-  Both open when the first client connects, so the agent starts (and shows as available) even when the rig is off
-  or unplugged: the client then gets an error. `0` closes them as soon as the last client leaves. Default: `30`
+- `idleDelaySeconds`: seconds the rig stays connected once the last client has gone. The rig connects when the
+  first client connects, so the agent starts (and shows as available) even when the rig is off or unplugged: the
+  client then gets an error. `0` closes it as soon as the last client leaves. Default: `180`
+- `autoPower`: powers the rig on when the first client connects and off, just before the connection closes, once the
+  last client has been gone for `idleDelaySeconds`. `false` leaves the power of the rig alone. Default: `true`
 
 #### `[transceiver.port]`
 
@@ -175,6 +177,8 @@ Use the appropriate Hamlib parameters for your hardware.
 
 - `inputDevice`: optional ALSA name of the capture device, as listed by `arecord -L`, e.g.
   `plughw:CARD=CODEC,DEV=0`. Default: the default input device of the system.
+- `idleDelaySeconds`: seconds the audio capture stays open once the last client has gone. `0` closes it as soon as
+  the last client leaves. Default: `30`
 
 For a USB sound card (the one inside an IC-7300 for instance), the default device of ALSA goes through
 `dsnoop`. On a small computer like a Raspberry Pi, the capture can then overrun and lose half of the sound

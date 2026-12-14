@@ -273,18 +273,19 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
 
 /// The audio capture and the rig, which open for the first client and close a while after the last one has gone.
 fn on_demand_resources(config: &Configuration) -> (AudioResource, TransceiverResource) {
-    let idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
+    let rig_idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
+    let audio_idle_delay = Duration::from_secs(config.transceiver.audio.idle_delay_seconds);
     let rig_configuration = config.clone();
     let transceiver = OnDemand::new(
         "Transceiver",
         move || TransceiverManager::new(rig_configuration.clone()).map_err(|e| anyhow!(e.message)),
-        idle_delay,
+        rig_idle_delay,
     );
     let audio_configuration = config.transceiver.audio.clone();
     let audio = OnDemand::new(
         "Audio capture",
         move || Ok(Box::new(AudioSession::new(&audio_configuration)?) as Box<dyn AudioSource>),
-        idle_delay,
+        audio_idle_delay,
     );
     (audio, transceiver)
 }

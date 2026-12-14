@@ -83,11 +83,15 @@ statePollingInterval = 500
 # after its start. A rig without a clock Hamlib can set is left alone.
 syncTime = true
 
-# The rig connection and the audio capture open when the first client connects,
-# and close this many seconds after the last client has gone (nothing reads the
-# rig or the sound card meanwhile). 0 closes them as soon as the last client
-# leaves.
-#idleDelaySeconds = 30
+# The rig connection opens when the first client connects, and closes this many
+# seconds after the last client has gone (nothing reads the rig meanwhile).
+# 0 closes it as soon as the last client leaves.
+#idleDelaySeconds = 180
+
+# Powers the rig on when the first client connects (the connection opens it
+# powered on), and off just before its connection closes. Set to false to leave
+# the power of the rig alone: it is then only switched from a client.
+#autoPower = true
 
 ###############################################################################
 # Transceiver connection parameters. This parameters depends of your
@@ -108,3 +112,8 @@ syncTime = true
 # lose half of the sound on a small computer (Raspberry Pi); the `plughw`
 # device of the card avoids it.
 #inputDevice = "plughw:CARD=CODEC,DEV=0"
+
+# The audio capture opens when the first client connects, and closes this many
+# seconds after the last client has gone. 0 closes it as soon as the last client
+# leaves.
+#idleDelaySeconds = 30

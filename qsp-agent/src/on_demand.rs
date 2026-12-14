@@ -27,6 +27,8 @@ use tracing::info;
 pub struct OnDemand<R> {
     name: &'static str,
     start: Box<dyn Fn() -> Result<R> + Send + Sync>,
+    /// Called with the resource before it is dropped.
+    stop: Option<Box<dyn Fn(&R) + Send + Sync>>,
     idle_delay: Duration,
     state: Mutex<State<R>>,
 }
@@ -50,9 +52,30 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         start: impl Fn() -> Result<R> + Send + Sync + 'static,
         idle_delay: Duration,
     ) -> Arc<Self> {
+        Self::build(name, Box::new(start), None, idle_delay)
+    }
+
+    /// Like `new`, with a `stop` that sees the resource before it is dropped (a rig is powered off before its
+    /// connection is closed).
+    pub fn with_stop(
+        name: &'static str,
+        start: impl Fn() -> Result<R> + Send + Sync + 'static,
+        stop: impl Fn(&R) + Send + Sync + 'static,
+        idle_delay: Duration,
+    ) -> Arc<Self> {
+        Self::build(name, Box::new(start), Some(Box::new(stop)), idle_delay)
+    }
+
+    fn build(
+        name: &'static str,
+        start: Box<dyn Fn() -> Result<R> + Send + Sync>,
+        stop: Option<Box<dyn Fn(&R) + Send + Sync>>,
+        idle_delay: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name,
-            start: Box::new(start),
+            start,
+            stop,
             idle_delay,
             state: Mutex::new(State {
                 resource: None,
@@ -97,9 +120,7 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         state.generation += 1;
         let generation = state.generation;
         if self.idle_delay.is_zero() {
-            let closed = state.resource.take();
-            drop(state);
-            self.closed(closed);
+            self.close(&mut state);
             return;
         }
         drop(state);
@@ -107,22 +128,23 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         thread::spawn(move || {
             thread::sleep(owner.idle_delay);
             let mut state = owner.state.lock().unwrap();
-            let closed = if state.leases == 0 && state.generation == generation {
-                state.resource.take()
-            } else {
-                None
-            };
-            // The resource can take a while to drop (a port to close): not under the lock
-            drop(state);
-            owner.closed(closed);
+            if state.leases == 0 && state.generation == generation {
+                owner.close(&mut state);
+            }
         });
     }
 
-    fn closed(&self, resource: Option<Arc<R>>) {
-        if resource.is_some() {
-            drop(resource);
-            info!("{} closed", self.name);
+    /// Stops and drops the resource, under the lock: a lease asked meanwhile waits for the close to be over, then
+    /// opens the resource again (two openings of the same port would collide).
+    fn close(&self, state: &mut State<R>) {
+        let Some(resource) = state.resource.take() else {
+            return;
+        };
+        if let Some(stop) = &self.stop {
+            stop(&resource);
         }
+        drop(resource);
+        info!("{} closed", self.name);
     }
 }
 
@@ -317,5 +339,79 @@ mod tests {
 
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(!resource.is_open());
+    }
+
+    /// A resource that notes in `events` when it starts, is stopped and is dropped.
+    struct Noted(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Drop for Noted {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("drop");
+        }
+    }
+
+    fn noting(
+        delay: Duration,
+        stop_takes: Duration,
+    ) -> (Arc<OnDemand<Noted>>, Arc<Mutex<Vec<&'static str>>>) {
+        let events = Arc::new(Mutex::new(vec![]));
+        let (started, stopped) = (events.clone(), events.clone());
+        let resource = OnDemand::with_stop(
+            "Test resource",
+            move || {
+                started.lock().unwrap().push("start");
+                Ok(Noted(started.clone()))
+            },
+            move |_: &Noted| {
+                thread::sleep(stop_takes);
+                stopped.lock().unwrap().push("stop");
+            },
+            delay,
+        );
+        (resource, events)
+    }
+
+    #[test]
+    fn the_stop_hook_sees_the_resource_before_it_is_dropped() {
+        let (resource, events) = noting(DELAY, Duration::ZERO);
+        drop(resource.acquire().unwrap());
+        assert!(events.lock().unwrap().eq(&["start"]));
+
+        thread::sleep(LONG_ENOUGH);
+
+        assert_eq!(*events.lock().unwrap(), ["start", "stop", "drop"]);
+        assert!(!resource.is_open());
+    }
+
+    #[test]
+    fn a_new_lease_cancels_the_stop() {
+        let (resource, events) = noting(DELAY, Duration::ZERO);
+        drop(resource.acquire().unwrap());
+        thread::sleep(DELAY / 2);
+
+        let lease = resource.acquire().unwrap();
+        thread::sleep(LONG_ENOUGH);
+
+        assert_eq!(*events.lock().unwrap(), ["start"]);
+        drop(lease);
+    }
+
+    #[test]
+    fn a_zero_delay_stops_at_once() {
+        let (resource, events) = noting(Duration::ZERO, Duration::ZERO);
+        drop(resource.acquire().unwrap());
+        assert_eq!(*events.lock().unwrap(), ["start", "stop", "drop"]);
+    }
+
+    #[test]
+    fn a_lease_asked_while_the_resource_closes_waits_for_the_close() {
+        let (resource, events) = noting(Duration::from_millis(20), Duration::from_millis(150));
+        drop(resource.acquire().unwrap());
+        // The delay is over and the stop hook is running
+        thread::sleep(Duration::from_millis(80));
+
+        let _lease = resource.acquire().unwrap();
+
+        assert_eq!(*events.lock().unwrap(), ["start", "stop", "drop", "start"]);
     }
 }
