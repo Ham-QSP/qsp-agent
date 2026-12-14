@@ -42,7 +42,7 @@ use std::os::fd::{AsRawFd, IntoRawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error};
+use tracing::{debug, error, info};
 use tracing_subscriber::prelude::*;
 
 const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -275,12 +275,7 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
 fn on_demand_resources(config: &Configuration) -> (AudioResource, TransceiverResource) {
     let rig_idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
     let audio_idle_delay = Duration::from_secs(config.transceiver.audio.idle_delay_seconds);
-    let rig_configuration = config.clone();
-    let transceiver = OnDemand::new(
-        "Transceiver",
-        move || TransceiverManager::new(rig_configuration.clone()).map_err(|e| anyhow!(e.message)),
-        rig_idle_delay,
-    );
+    let transceiver = rig_resource(config, rig_idle_delay);
     let audio_configuration = config.transceiver.audio.clone();
     let audio = OnDemand::new(
         "Audio capture",
@@ -290,9 +285,38 @@ fn on_demand_resources(config: &Configuration) -> (AudioResource, TransceiverRes
     (audio, transceiver)
 }
 
+/// The rig: connected, and powered on with `autoPower`, for the first client; powered off, with `autoPower`, then
+/// disconnected `idle_delay` after the last one has gone. Connection and power follow one cycle.
+pub(crate) fn rig_resource(config: &Configuration, idle_delay: Duration) -> TransceiverResource {
+    let rig_configuration = config.clone();
+    let auto_power = config.transceiver.auto_power;
+    OnDemand::with_stop(
+        "Transceiver",
+        move || TransceiverManager::new(rig_configuration.clone()).map_err(|e| anyhow!(e.message)),
+        move |manager: &Arc<TransceiverManager>| {
+            if !auto_power {
+                return;
+            }
+            if manager.power_off_if_on() {
+                info!("No client for {idle_delay:?}: the rig is powered off");
+            } else {
+                info!(
+                    "No client for {idle_delay:?}: the rig is left as it is (power: {:?})",
+                    manager.power()
+                );
+            }
+        },
+        idle_delay,
+    )
+}
+
 async fn start_server(config: Configuration) -> IrrecoverableError {
     let (audio, transceiver) = on_demand_resources(&config);
-    let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(audio, transceiver));
+    let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
+        audio,
+        transceiver,
+        config.transceiver.auto_power,
+    ));
 
     let signal_server_session =
         SignalingServerManager::new(config.clone(), webrtc_session_manager.clone());

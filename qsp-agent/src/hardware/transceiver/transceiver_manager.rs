@@ -384,6 +384,11 @@ impl TransceiverManager {
         true
     }
 
+    /// Whether the rig is on, as far as it is known.
+    pub fn power(&self) -> Option<RigPower> {
+        self.state.lock().unwrap().power
+    }
+
     pub(crate) fn is_off(&self) -> bool {
         self.state.lock().unwrap().power == Some(RigPower::Off)
     }
