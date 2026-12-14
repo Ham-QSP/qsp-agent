@@ -25,7 +25,7 @@ use crate::hardware::transceiver::transceiver_state::{
 };
 use chrono::{DateTime, FixedOffset, Local};
 use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel};
-use hamlib::rig::{Rig, RigEvent, RigFunction, RigLevel, RigVfoOperation};
+use hamlib::rig::{Rig, RigEvent, RigFunction, RigLevel, RigPower, RigVfoOperation};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -39,6 +39,10 @@ use tracing::{debug, error, info, trace, warn};
 /// The levels are read once every this many state updates: each one is a request to the rig, and they move
 /// less than the frequency.
 const LEVEL_POLL_EVERY: u32 = 5;
+
+/// A rig that is off is asked whether it is on only every this many polls: each question waits for the timeout of
+/// the rig.
+const POWER_POLL_EVERY_WHEN_OFF: u32 = 10;
 
 /// Once the rig sends its changes by itself, the frequency and the mode are still read once every this many polls,
 /// in case one of its messages got lost.
@@ -119,6 +123,8 @@ pub struct TransceiverManager {
     rig_event_at_ms: AtomicU64,
     /// When the last poll whose frequency and mode were kept started reading them.
     read_at_ms: AtomicU64,
+    /// The next poll reads everything, the levels and the functions too: the rig has just been powered on.
+    read_everything: AtomicBool,
     state_update_senders: Mutex<Vec<UnboundedSender<TransceiverStateMessage>>>,
 }
 
@@ -149,14 +155,16 @@ impl TransceiverManager {
 
         let force_polling = configuration.transceiver.force_polling;
         let sync_time = configuration.transceiver.sync_time;
+        // Opening the rig powers it on, for a rig that is off
+        let power_on = configuration.transceiver.auto_power;
         let model = configuration.transceiver.rig_model;
         let port = configuration.transceiver.port.clone();
         let connection = if force_polling {
             hamlib
-                .rig_connect(model, port, false)
+                .rig_connect(model, port, power_on)
                 .map(|rig| (rig, false))
         } else {
-            hamlib.rig_connect_with_async_data(model, port, false)
+            hamlib.rig_connect_with_async_data(model, port, power_on)
         };
         let (rig, hamlib_async_data) = connection.map_err(|e| IOError {
             message: e.message.to_string(),
@@ -175,6 +183,7 @@ impl TransceiverManager {
                 main_vfo_filter_width_hz: None,
                 levels: BTreeMap::new(),
                 functions: BTreeMap::new(),
+                power: None,
             }),
             caps: Mutex::new(caps),
             state_polling_interval: Duration::from_millis(
@@ -186,6 +195,7 @@ impl TransceiverManager {
             started: Instant::now(),
             rig_event_at_ms: AtomicU64::new(0),
             read_at_ms: AtomicU64::new(0),
+            read_everything: AtomicBool::new(false),
             state_update_senders: Mutex::new(vec![]),
         });
 
@@ -261,24 +271,32 @@ impl TransceiverManager {
     pub fn full_state_update(&self) -> Result<bool, IOError> {
         let mut updated = false;
         let poll = self.state_updates.fetch_add(1, Ordering::Relaxed);
+        updated |= self.poll_power(poll);
+        if self.is_off() {
+            // Nothing else is read from a rig that is off: each read would wait for its timeout
+            return Ok(updated);
+        }
         let read_at_ms = self.now_ms();
         let events_before = self.rig_events_applied.load(Ordering::SeqCst);
+        let read_everything = self.read_everything.swap(false, Ordering::SeqCst);
         let rig = self.rig();
         let frequency_and_mode = if self.reads_frequency_and_mode(poll) {
-            let freq = rig.get_freq(0).map_err(|e| IOError {
-                message: e.message.to_string(),
-            })?;
-            let (mode, filter_width) = rig.get_mode_and_width(0).map_err(|e| IOError {
-                message: e.message.to_string(),
-            })?;
-            let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
-                message: format!("unsupported hamlib mode: {mode}"),
-            })?;
-            Some((freq as u64, mode, filter_width))
+            match Self::read_frequency_and_mode(&rig) {
+                Ok(read) => Some(read),
+                Err(error) => {
+                    drop(rig);
+                    // A rig switched off by hand answers nothing: that is its state, not a failure
+                    return if self.confirm_off() {
+                        Ok(true)
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
         } else {
             None
         };
-        let (levels, functions) = if poll % LEVEL_POLL_EVERY == 0 {
+        let (levels, functions) = if read_everything || poll % LEVEL_POLL_EVERY == 0 {
             (self.read_levels(&rig), self.read_functions(&rig))
         } else {
             (Vec::new(), Vec::new())
@@ -302,6 +320,123 @@ impl TransceiverManager {
         }
 
         Ok(updated)
+    }
+
+    fn read_frequency_and_mode(rig: &Rig) -> Result<(u64, TransceiverMode, u32), IOError> {
+        let freq = rig.get_freq(0).map_err(|e| IOError {
+            message: e.message.to_string(),
+        })?;
+        let (mode, filter_width) = rig.get_mode_and_width(0).map_err(|e| IOError {
+            message: e.message.to_string(),
+        })?;
+        let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
+            message: format!("unsupported hamlib mode: {mode}"),
+        })?;
+        Ok((freq as u64, mode, filter_width))
+    }
+
+    /// Reads whether the rig is on, with the polls: with those of the levels, and, when it is off, now and then.
+    /// Tells whether it changed.
+    fn poll_power(&self, poll: u32) -> bool {
+        if !self.caps.lock().unwrap().power.readable {
+            return false;
+        }
+        let due = if self.is_off() {
+            poll % POWER_POLL_EVERY_WHEN_OFF == 0
+        } else {
+            poll % LEVEL_POLL_EVERY == 0
+        };
+        due && self.read_power()
+    }
+
+    /// Tells whether the rig answers that it is off, which the state then says.
+    fn confirm_off(&self) -> bool {
+        self.read_power() && self.is_off()
+    }
+
+    /// Reads whether the rig is on into the state. Tells whether the state changed.
+    fn read_power(&self) -> bool {
+        match self.rig().get_power() {
+            Ok(power) => self.apply_power(power),
+            Err(error) => {
+                debug!("The power of the rig is not readable: {}", error.message);
+                false
+            }
+        }
+    }
+
+    /// Keeps the power of the rig. A rig that comes back on is read in full at the next poll, the changes made
+    /// while it was off included.
+    fn apply_power(&self, power: RigPower) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let before = state.power.replace(power);
+        if before == Some(power) {
+            return false;
+        }
+        if power == RigPower::On {
+            self.rig_events_seen.store(false, Ordering::Relaxed);
+            self.read_everything.store(true, Ordering::SeqCst);
+        }
+        info!(
+            "The rig is {}",
+            if power == RigPower::On { "on" } else { "off" }
+        );
+        true
+    }
+
+    pub(crate) fn is_off(&self) -> bool {
+        self.state.lock().unwrap().power == Some(RigPower::Off)
+    }
+
+    fn ensure_on(&self) -> Result<(), IOError> {
+        if self.is_off() {
+            return Err(IOError {
+                message: "the rig is off".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Powers the rig on or off, and tells the clients. Nothing is done for a rig that already is so.
+    pub fn set_power(&self, power: RigPower) -> Result<(), IOError> {
+        if !self.caps.lock().unwrap().power.settable {
+            return Err(IOError {
+                message: "the transceiver cannot be powered on or off".to_string(),
+            });
+        }
+        if self.state.lock().unwrap().power == Some(power) {
+            return Ok(());
+        }
+        self.rig().set_power(power).map_err(|e| IOError {
+            message: e.message.to_string(),
+        })?;
+        if self.apply_power(power) {
+            self.send_current_state();
+        }
+        Ok(())
+    }
+
+    /// Powers the rig off if it is on. Tells whether a command was sent.
+    pub fn power_off_if_on(&self) -> bool {
+        self.change_power_if(RigPower::On, RigPower::Off)
+    }
+
+    /// Powers the rig on if it is off. Tells whether a command was sent.
+    pub fn power_on_if_off(&self) -> bool {
+        self.change_power_if(RigPower::Off, RigPower::On)
+    }
+
+    fn change_power_if(&self, now: RigPower, to: RigPower) -> bool {
+        if self.state.lock().unwrap().power != Some(now) {
+            return false;
+        }
+        match self.set_power(to) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("Failed to power the rig {to:?}: {}", error.message);
+                false
+            }
+        }
     }
 
     /// Keeps the frequency and the mode a poll read, unless the rig sent a change after `events_before`: the values
@@ -481,10 +616,15 @@ impl TransceiverManager {
     }
 
     pub fn set_frequency(&self, vfo_id: u32, frequency: u64) {
+        if self.ensure_on().is_err() {
+            info!("Frequency {frequency} Hz not set: the rig is off");
+            return;
+        }
         self.rig().set_freq(vfo_id, frequency as f64);
     }
 
     pub fn set_mode(&self, vfo_id: u32, mode: TransceiverMode) -> Result<(), IOError> {
+        self.ensure_on()?;
         self.rig
             .lock()
             .unwrap()
@@ -496,6 +636,7 @@ impl TransceiverManager {
 
     /// Sets a level of the rig, within the range it offers, and tells the clients the value now in force.
     pub fn set_level(&self, vfo_id: u32, level: RigLevel, value: f32) -> Result<(), IOError> {
+        self.ensure_on()?;
         let caps = self
             .caps
             .lock()
@@ -549,6 +690,7 @@ impl TransceiverManager {
     /// Sets the width of the receive filter in the mode of the rig, to one of the widths the rig lists for it.
     /// The mode is asked of the rig, not taken from the state, which is a poll behind a mode just set.
     pub fn set_filter_width(&self, vfo_id: u32, width_hz: u32) -> Result<(), IOError> {
+        self.ensure_on()?;
         let rig = self.rig();
         let (mode, _) = rig.get_mode_and_width(vfo_id).map_err(|e| IOError {
             message: e.message.to_string(),
@@ -605,6 +747,7 @@ impl TransceiverManager {
         function: RigFunction,
         enabled: bool,
     ) -> Result<(), IOError> {
+        self.ensure_on()?;
         let settable = self
             .caps
             .lock()
@@ -655,6 +798,7 @@ impl TransceiverManager {
     }
 
     pub fn set_band(&self, band: TransceiverBand) -> Result<(), IOError> {
+        self.ensure_on()?;
         let band = band.as_hamlib_name().ok_or(IOError {
             message: format!("unsupported hamlib band: {band:?}"),
         })?;
@@ -669,6 +813,7 @@ impl TransceiverManager {
     }
 
     pub fn vfo_operation(&self, vfo_id: u32, operation: RigVfoOperation) -> Result<(), IOError> {
+        self.ensure_on()?;
         if !self.is_vfo_operation_supported(operation) {
             info!("Unsupported VFO operation {:?}", operation);
             return Ok(());
@@ -691,6 +836,12 @@ impl TransceiverManager {
 
     pub fn send_current_state(&self) {
         let state = self.state.lock().unwrap().clone();
+        if let Some(power) = state.power {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::Power { power },
+            });
+        }
         self.send_state_update(TransceiverStateMessage {
             subsystem: TransceiverSubsystem::Vfo { id: 0 },
             parameter: TransceiverParameter::Frequency {
@@ -808,6 +959,112 @@ mod tests {
             parameters.push(update.parameter);
         }
         parameters
+    }
+
+    #[tokio::test]
+    async fn the_rig_is_powered_off_and_on_and_the_clients_told() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        let mut updates = transceiver.add_state_update_receiver();
+
+        transceiver.set_power(RigPower::Off).unwrap();
+        assert!(sent(&mut updates).contains(&TransceiverParameter::Power {
+            power: RigPower::Off
+        }));
+        assert!(transceiver.is_off());
+
+        transceiver.set_power(RigPower::On).unwrap();
+        assert!(sent(&mut updates).contains(&TransceiverParameter::Power {
+            power: RigPower::On
+        }));
+        assert!(!transceiver.is_off());
+    }
+
+    #[tokio::test]
+    async fn commands_other_than_power_are_refused_while_the_rig_is_off() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+
+        transceiver.set_power(RigPower::Off).unwrap();
+        assert!(transceiver.set_mode(0, RigMode::Usb).is_err());
+        assert!(transceiver.set_level(0, RigLevel::Squelch, 0.5).is_err());
+        assert!(transceiver
+            .set_function(0, RigFunction::NoiseBlanker, true)
+            .is_err());
+        assert!(transceiver.set_filter_width(0, 2400).is_err());
+        assert!(transceiver.set_band(TransceiverBand::Band20m).is_err());
+        assert!(transceiver.vfo_operation(0, RigVfoOperation::Copy).is_err());
+
+        transceiver.set_power(RigPower::On).unwrap();
+        assert!(transceiver.set_mode(0, RigMode::Usb).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_rig_off_is_only_asked_its_power_now_and_then() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        let mut updates = transceiver.add_state_update_receiver();
+        transceiver.set_power(RigPower::Off).unwrap();
+        let frequency = transceiver.state.lock().unwrap().main_vfo_freq;
+        transceiver.rig().set_freq(0, 21_074_000.0);
+        sent(&mut updates);
+
+        for _ in 0..3 {
+            assert!(!transceiver.full_state_update().unwrap());
+        }
+
+        assert_eq!(transceiver.state.lock().unwrap().main_vfo_freq, frequency);
+        assert!(sent(&mut updates).is_empty());
+        transceiver.set_power(RigPower::On).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rig_powered_on_is_read_again_in_full() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        transceiver.set_power(RigPower::Off).unwrap();
+        transceiver.rig().set_freq(0, 21_074_000.0);
+
+        transceiver.set_power(RigPower::On).unwrap();
+        transceiver.full_state_update().unwrap();
+
+        assert_eq!(transceiver.state.lock().unwrap().main_vfo_freq, 21_074_000);
+    }
+
+    #[tokio::test]
+    async fn a_rig_switched_off_by_hand_is_noticed_with_the_polls_of_the_levels() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        // The state still says on, the rig is off: only the rig knows
+        transceiver.rig().set_power(RigPower::Off).unwrap();
+        let mut updates = transceiver.add_state_update_receiver();
+
+        let noticed = (0..LEVEL_POLL_EVERY).any(|_| transceiver.full_state_update().unwrap());
+
+        assert!(noticed);
+        assert!(transceiver.is_off());
+        assert!(
+            sent(&mut updates).is_empty(),
+            "the polling thread tells the clients"
+        );
+        transceiver.set_power(RigPower::On).unwrap();
+    }
+
+    #[tokio::test]
+    async fn power_off_if_on_does_nothing_on_a_rig_already_off() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        transceiver.set_power(RigPower::Off).unwrap();
+        let mut updates = transceiver.add_state_update_receiver();
+
+        assert!(!transceiver.power_off_if_on());
+        assert!(sent(&mut updates).is_empty());
+
+        assert!(transceiver.power_on_if_off());
+        assert!(!transceiver.power_on_if_off());
+        assert!(transceiver.power_off_if_on());
+        assert!(transceiver.is_off());
+        transceiver.set_power(RigPower::On).unwrap();
     }
 
     #[tokio::test]

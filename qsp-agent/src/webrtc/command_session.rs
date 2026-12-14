@@ -320,6 +320,8 @@ impl CommandSession {
                     )
                     .await
                 }
+                // Told to the clients once the protocol carries it
+                TransceiverParameter::Power { .. } => true,
             };
             // The session is gone: stop, which releases the data channel (and its peer
             // connection) and unregisters the state receiver.
