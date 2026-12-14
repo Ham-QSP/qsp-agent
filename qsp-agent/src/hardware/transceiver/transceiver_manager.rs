@@ -296,7 +296,7 @@ impl TransceiverManager {
         } else {
             None
         };
-        let (levels, functions) = if read_everything || poll % LEVEL_POLL_EVERY == 0 {
+        let (levels, functions) = if read_everything || poll.is_multiple_of(LEVEL_POLL_EVERY) {
             (self.read_levels(&rig), self.read_functions(&rig))
         } else {
             (Vec::new(), Vec::new())
@@ -342,9 +342,9 @@ impl TransceiverManager {
             return false;
         }
         let due = if self.is_off() {
-            poll % POWER_POLL_EVERY_WHEN_OFF == 0
+            poll.is_multiple_of(POWER_POLL_EVERY_WHEN_OFF)
         } else {
-            poll % LEVEL_POLL_EVERY == 0
+            poll.is_multiple_of(LEVEL_POLL_EVERY)
         };
         due && self.read_power()
     }
