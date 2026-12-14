@@ -260,6 +260,11 @@ impl Drop for Rig {
                 hamlib_raw::rig_set_mode_callback(self.rig, None, std::ptr::null_mut());
             }
         }
+        // Frees the port, so that the rig can be connected again
+        unsafe {
+            hamlib_raw::rig_close(self.rig);
+            hamlib_raw::rig_cleanup(self.rig);
+        }
     }
 }
 
