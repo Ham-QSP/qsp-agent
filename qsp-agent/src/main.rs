@@ -17,6 +17,7 @@ mod audio;
 mod command_line;
 mod configuration;
 mod hardware;
+mod on_demand;
 mod signaling;
 mod webrtc;
 
