@@ -32,6 +32,14 @@ pub struct RigCaps {
     pub preamp_db: Vec<u32>,
     /// The receive filter widths of each mode that has a choice.
     pub filters: Vec<RigModeFilters>,
+    /// Whether the rig has a clock hamlib can read and set.
+    pub clock: RigClockCaps,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RigClockCaps {
+    pub readable: bool,
+    pub settable: bool,
 }
 
 /// The passband widths of the rig in one mode.
@@ -343,6 +351,12 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
         functions: functions_mapper(caps),
         preamp_db: preamp_mapper(caps),
         filters: filters_mapper(caps),
+        clock: unsafe {
+            RigClockCaps {
+                readable: (*caps).get_clock.is_some(),
+                settable: (*caps).set_clock.is_some(),
+            }
+        },
     };
     rig
 }

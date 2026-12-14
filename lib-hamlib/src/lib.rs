@@ -124,6 +124,43 @@ mod tests {
     }
 
     #[test]
+    fn the_dummy_rig_clock_is_written_and_read_back() {
+        use crate::rig::RigClock;
+
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+        let clock = RigClock {
+            year: 2026,
+            month: 12,
+            day: 31,
+            hour: 23,
+            min: 59,
+            sec: 0,
+            msec: 0.0,
+            utc_offset: 100,
+        };
+
+        rig.set_clock(&clock).unwrap();
+        assert_eq!(rig.get_clock().unwrap(), clock);
+    }
+
+    #[test]
+    fn the_dummy_rig_caps_offer_the_clock() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new()).unwrap();
+
+        assert_eq!(
+            rig.caps().unwrap().clock,
+            hamlib::RigClockCaps {
+                readable: true,
+                settable: true
+            }
+        );
+    }
+
+    #[test]
     fn dummy_rig_filter_width() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
