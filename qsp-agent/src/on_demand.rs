@@ -140,14 +140,13 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
     /// Stops and drops the resource, under the lock: a lease asked meanwhile waits for the close to be over, then
     /// opens the resource again (two openings of the same port would collide).
     fn close(&self, state: &mut State<R>) {
-        let Some(resource) = state.resource.take() else {
-            return;
-        };
-        if let Some(stop) = &self.stop {
-            stop(&resource);
+        if let Some(resource) = state.resource.take() {
+            if let Some(stop) = &self.stop {
+                stop(&resource);
+            }
+            drop(resource);
+            info!("{} closed", self.name);
         }
-        drop(resource);
-        info!("{} closed", self.name);
     }
 }
 

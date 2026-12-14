@@ -1521,3 +1521,18 @@ async fn no_power_command_is_sent_without_auto_power() {
     assert!(!rig.is_off(), "nor does the last one leaving power it off");
     drop((first, second));
 }
+
+#[tokio::test]
+async fn a_rig_turned_off_meanwhile_is_left_as_it_is_when_the_last_client_goes() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, transceiver) = powered_rig(true);
+    let (client, uuid) = connect_client(&manager).await;
+    let rig = transceiver.acquire().unwrap().resource();
+    rig.set_power(RigPower::Off).unwrap();
+
+    manager.delete_session(uuid).await;
+
+    assert!(until(|| !transceiver.is_open()).await);
+    assert!(rig.is_off());
+    drop(client);
+}
