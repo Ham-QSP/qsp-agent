@@ -154,7 +154,7 @@ default, with a warning in the log):
 
 - `model`: Hamlib rig model number
 - `hamlibDebugLevel`: optional Hamlib log level. Allowed values: `None`, `Bug`, `Err`, `Warn`, `Verbose`, `Trace`, `Cache`
-- `statePollingInterval`: transceiver polling interval in milliseconds. Default: `1000`
+- `statePollingInterval`: transceiver polling interval in milliseconds. Default: `500`
 
 #### `[transceiver.port]`
 

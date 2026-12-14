@@ -81,7 +81,7 @@ pub struct Transceiver {
 }
 
 fn default_state_polling_interval_ms() -> u64 {
-    1000
+    500
 }
 
 fn default_connection_retry_delay_seconds() -> Vec<u64> {
