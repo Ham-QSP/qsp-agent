@@ -24,11 +24,14 @@ use tracing::info;
 
 /// Opens a resource for the first lease, shares it between the leases, and closes it (drops it) once no lease
 /// has been held for the idle delay.
+/// What is done with the resource before it is dropped.
+type Stop<R> = Box<dyn Fn(&R) + Send + Sync>;
+
 pub struct OnDemand<R> {
     name: &'static str,
     start: Box<dyn Fn() -> Result<R> + Send + Sync>,
     /// Called with the resource before it is dropped.
-    stop: Option<Box<dyn Fn(&R) + Send + Sync>>,
+    stop: Option<Stop<R>>,
     idle_delay: Duration,
     state: Mutex<State<R>>,
 }
@@ -69,7 +72,7 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
     fn build(
         name: &'static str,
         start: Box<dyn Fn() -> Result<R> + Send + Sync>,
-        stop: Option<Box<dyn Fn(&R) + Send + Sync>>,
+        stop: Option<Stop<R>>,
         idle_delay: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
