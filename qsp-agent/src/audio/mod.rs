@@ -13,16 +13,107 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use flume::{Receiver, Sender, TrySendError};
 use tokio::time::Duration;
+
+/// The encoded frames a subscriber may be late by before its next ones are dropped: 100 ms.
+const SUBSCRIBER_FRAMES: usize = 5;
 
 pub struct AudioFrame {
     pub(crate) data: Arc<Vec<f32>>,
 }
 
+#[derive(Clone)]
 pub struct AudioEncodedFrame {
     pub bytes: Bytes,
     pub duration: Duration,
+}
+
+/// Hands each encoded frame to every subscriber (a WebRTC session each).
+///
+/// A single channel read by all the sessions would give each frame to one of them only: two sessions, while the
+/// one of a reloaded page has not timed out yet, would each get one frame out of two. A late subscriber misses its
+/// frames without delaying the others.
+#[derive(Clone, Default)]
+pub struct AudioBroadcast {
+    subscribers: Arc<Mutex<Vec<Sender<AudioEncodedFrame>>>>,
+}
+
+impl AudioBroadcast {
+    /// The frames encoded from now on, until the receiver is dropped.
+    pub fn subscribe(&self) -> Receiver<AudioEncodedFrame> {
+        let (sender, receiver) = flume::bounded(SUBSCRIBER_FRAMES);
+        self.subscribers.lock().unwrap().push(sender);
+        receiver
+    }
+
+    pub fn send(&self, frame: AudioEncodedFrame) {
+        self.subscribers.lock().unwrap().retain(|subscriber| {
+            !matches!(
+                subscriber.try_send(frame.clone()),
+                Err(TrySendError::Disconnected(_))
+            )
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(value: u8) -> AudioEncodedFrame {
+        AudioEncodedFrame {
+            bytes: Bytes::from(vec![value]),
+            duration: Duration::from_millis(20),
+        }
+    }
+
+    fn values(receiver: &Receiver<AudioEncodedFrame>) -> Vec<u8> {
+        receiver.try_iter().map(|frame| frame.bytes[0]).collect()
+    }
+
+    #[test]
+    fn every_subscriber_gets_every_frame() {
+        let audio = AudioBroadcast::default();
+        let first = audio.subscribe();
+        let second = audio.subscribe();
+
+        audio.send(frame(1));
+        audio.send(frame(2));
+
+        assert_eq!(values(&first), [1, 2]);
+        assert_eq!(values(&second), [1, 2]);
+    }
+
+    #[test]
+    fn a_late_subscriber_misses_frames_without_delaying_the_others() {
+        let audio = AudioBroadcast::default();
+        let late = audio.subscribe();
+        let on_time = audio.subscribe();
+
+        for value in 0..SUBSCRIBER_FRAMES as u8 + 2 {
+            audio.send(frame(value));
+            assert_eq!(values(&on_time), [value]);
+        }
+
+        assert_eq!(
+            values(&late),
+            (0..SUBSCRIBER_FRAMES as u8).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_dropped_subscriber_is_forgotten() {
+        let audio = AudioBroadcast::default();
+        drop(audio.subscribe());
+        let kept = audio.subscribe();
+
+        audio.send(frame(1));
+
+        assert_eq!(audio.subscribers.lock().unwrap().len(), 1);
+        assert_eq!(values(&kept), [1]);
+    }
 }

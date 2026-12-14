@@ -838,8 +838,7 @@ async fn the_answer_does_not_wait_for_an_ice_server_that_never_answers() {
 #[tokio::test]
 async fn the_session_manager_returns_an_error_for_an_invalid_offer() {
     let _guard = hamlib_test_guard().await;
-    let (_frames, frame_receiver) = flume::unbounded();
-    let manager = WebrtcSessionManager::with_audio_receiver(frame_receiver, dummy_transceiver());
+    let manager = WebrtcSessionManager::with_audio(Default::default(), dummy_transceiver());
 
     let result = manager.add_session("not an sdp".into()).await;
 
@@ -890,9 +889,8 @@ const LEAVE_DETECTION_TIMEOUT: Duration = Duration::from_secs(60);
 async fn a_session_whose_client_leaves_is_removed_from_the_manager() {
     let _guard = hamlib_test_guard().await;
     let transceiver = dummy_transceiver();
-    let (_frames, frame_receiver) = flume::unbounded();
-    let manager = Arc::new(WebrtcSessionManager::with_audio_receiver(
-        frame_receiver,
+    let manager = Arc::new(WebrtcSessionManager::with_audio(
+        Default::default(),
         transceiver.clone(),
     ));
     // The transceiver manager also holds itself (state polling thread), the session manager holds it too.

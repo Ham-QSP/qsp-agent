@@ -848,9 +848,8 @@ mod server_tests {
             "#,
         )
         .expect("valid test configuration");
-        let (_sender, receiver) = flume::unbounded();
-        let webrtc = Arc::new(WebrtcSessionManager::with_audio_receiver(
-            receiver,
+        let webrtc = Arc::new(WebrtcSessionManager::with_audio(
+            Default::default(),
             dummy_transceiver(),
         ));
         SignalingServerManager::new(configuration, webrtc)
