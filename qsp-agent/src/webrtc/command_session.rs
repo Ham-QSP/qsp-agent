@@ -18,11 +18,14 @@ use crate::hardware::transceiver::transceiver_state::{
 };
 use crate::webrtc::transceiver_mapping::{
     band_to_transceiver_band, rig_function_to_trx_function, rig_level_to_trx_level,
-    transceiver_mode_to_trx_vfo_mode, trx_function_to_rig_function, trx_level_to_rig_level,
-    trx_vfo_mode_to_transceiver_mode,
+    rig_power_to_trx_power_state, transceiver_mode_to_trx_vfo_mode, trx_function_to_rig_function,
+    trx_level_to_rig_level, trx_power_state_to_rig_power, trx_vfo_mode_to_transceiver_mode,
 };
 use bytes::BytesMut;
-use hamlib::hamlib::{RigCaps, RigFrequencyRange, RigFunctionCaps, RigLevelCaps, RigModeFilters};
+use hamlib::hamlib::{
+    RigCaps, RigFrequencyRange, RigFunctionCaps, RigLevelCaps, RigModeFilters, RigPowerCaps,
+};
+use hamlib::rig::RigPower;
 use hamlib::rig::{RigFunction, RigLevel, RigVfoOperation};
 use prost::Message;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentControlPayload;
@@ -35,8 +38,8 @@ use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, Band, RigFrequencyRangeMessage as ProtoRigFrequencyRange, TrxAntenna,
     TrxCapabilitiesMessage, TrxFilterMessage, TrxFrequencyMessage, TrxFunction,
     TrxFunctionCapability, TrxFunctionMessage, TrxLevel, TrxLevelCapability, TrxLevelMessage,
-    TrxModeFilters, TrxModeMessage, TrxVfoFlag, TrxVfoMode, TrxVfoOperation,
-    TrxVfoOperationMessage,
+    TrxModeFilters, TrxModeMessage, TrxPowerCapability, TrxPowerMessage, TrxPowerState, TrxVfoFlag,
+    TrxVfoMode, TrxVfoOperation, TrxVfoOperationMessage,
 };
 use std::sync::Arc;
 use tracing::{debug, error, warn};
@@ -222,6 +225,19 @@ impl CommandSession {
                     error!("Failed to set VFO {vfo_id} filter width to {width_hz} Hz: {reason}");
                 }
             }
+            TransceiverPayload::PowerMessage(power) => {
+                let Some(rig_power) = TrxPowerState::try_from(power.state)
+                    .ok()
+                    .and_then(trx_power_state_to_rig_power)
+                else {
+                    error!("Unsupported power command received: {}", power.state);
+                    return;
+                };
+                debug!("Power command received: {rig_power:?}");
+                if let Err(error) = self.transceiver_manager.set_power(rig_power) {
+                    error!("Failed to power the rig {rig_power:?}: {}", error.message);
+                }
+            }
             TransceiverPayload::TrxVfoMessage(vfo_operation) => {
                 let Some(operation) = rig_vfo_operation_from_trx_vfo_operation(vfo_operation)
                 else {
@@ -265,6 +281,7 @@ impl CommandSession {
                     Some(TransceiverPayload::LevelMessage(_)) => "level",
                     Some(TransceiverPayload::FunctionMessage(_)) => "function",
                     Some(TransceiverPayload::FilterMessage(_)) => "filter",
+                    Some(TransceiverPayload::PowerMessage(_)) => "power",
                 }
             }
             None => "none",
@@ -320,8 +337,9 @@ impl CommandSession {
                     )
                     .await
                 }
-                // Told to the clients once the protocol carries it
-                TransceiverParameter::Power { .. } => true,
+                TransceiverParameter::Power { power } => {
+                    evt_power_updated(power, Arc::clone(&data_channel)).await
+                }
             };
             // The session is gone: stop, which releases the data channel (and its peer
             // connection) and unregisters the state receiver.
@@ -364,8 +382,17 @@ fn trx_capabilities_from_rig_caps(caps: RigCaps) -> TrxCapabilitiesMessage {
             .into_iter()
             .map(proto_mode_filters_from_rig_mode_filters)
             .collect(),
+        power: proto_power_capability_from_rig_power_caps(caps.power),
         ..Default::default()
     }
+}
+
+/// Absent when the rig can neither be read nor powered on or off.
+fn proto_power_capability_from_rig_power_caps(caps: RigPowerCaps) -> Option<TrxPowerCapability> {
+    (caps.readable || caps.settable).then_some(TrxPowerCapability {
+        readable: caps.readable,
+        settable: caps.settable,
+    })
 }
 
 fn proto_mode_filters_from_rig_mode_filters(filters: RigModeFilters) -> TrxModeFilters {
@@ -647,6 +674,20 @@ async fn evt_function_updated(
             send_update(data_channel, &message, "function").await
         }
     }
+}
+
+async fn evt_power_updated(power: RigPower, data_channel: Arc<dyn DataChannel>) -> bool {
+    let message = AgentControlMessage {
+        message: Some(Transceiver(
+            qsp_proto_files::qsp::message::v1::TransceiverMessage {
+                transceiver_message: Some(TransceiverPayload::PowerMessage(TrxPowerMessage {
+                    state: rig_power_to_trx_power_state(power) as i32,
+                })),
+            },
+        )),
+    };
+
+    send_update(data_channel, &message, "power").await
 }
 
 async fn evt_filter_updated(

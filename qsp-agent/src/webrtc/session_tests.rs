@@ -35,7 +35,7 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage a
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFilterMessage,
     TrxFrequencyMessage, TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
-    TrxModeMessage, TrxVfoMode,
+    TrxModeMessage, TrxPowerCapability, TrxPowerMessage, TrxPowerState, TrxVfoMode,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -226,6 +226,39 @@ fn filter(width_hz: u32) -> AgentControlMessage {
                 width_hz,
             })),
         })),
+    }
+}
+
+fn power(state: TrxPowerState) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::PowerMessage(TrxPowerMessage {
+                state: state as i32,
+            })),
+        })),
+    }
+}
+
+fn as_power(message: &AgentControlMessage) -> Option<i32> {
+    match &message.message {
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::PowerMessage(power)),
+        })) => Some(power.state),
+        _ => None,
+    }
+}
+
+/// Reads messages until a power update with this state arrives.
+async fn wait_for_power(client: &TestClient, state: TrxPowerState) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .unwrap_or_else(|| panic!("power {state:?} within TIMEOUT"));
+        if as_power(&message) == Some(state as i32) {
+            return;
+        }
     }
 }
 
@@ -578,6 +611,56 @@ async fn a_filter_command_comes_back_as_a_filter_update() {
     client.send(filter(1234)).await;
     client.send(filter(3000)).await;
     wait_for_filter(&client, 3000).await;
+}
+
+#[tokio::test]
+async fn the_capabilities_tell_whether_the_rig_can_be_powered_on_and_off() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    assert_eq!(
+        capabilities.power,
+        Some(TrxPowerCapability {
+            readable: true,
+            settable: true
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_client_powers_the_rig_off_and_on() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    // The rig is on: the state a client gets with the others
+    wait_for_power(&client, TrxPowerState::On).await;
+
+    client.send(power(TrxPowerState::Off)).await;
+    wait_for_power(&client, TrxPowerState::Off).await;
+    assert!(transceiver.is_off());
+
+    client.send(power(TrxPowerState::On)).await;
+    wait_for_power(&client, TrxPowerState::On).await;
+    assert!(!transceiver.is_off());
+}
+
+#[tokio::test]
+async fn an_unspecified_power_state_is_no_command() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+
+    client.send(power(TrxPowerState::Unspecified)).await;
+    client.send(power(TrxPowerState::Off)).await;
+    wait_for_power(&client, TrxPowerState::Off).await;
+    assert!(transceiver.is_off());
+    transceiver.set_power(hamlib::rig::RigPower::On).unwrap();
 }
 
 #[tokio::test]
