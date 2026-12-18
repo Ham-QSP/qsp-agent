@@ -1521,6 +1521,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mode_the_rig_does_not_offer_on_the_band_is_left_out() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_changing_bands_itself().await;
+        transceiver.set_band(TransceiverBand::Band20m).unwrap();
+        // The dummy rig has no PKTUSB: the frequency is set, the mode stays
+        transceiver
+            .band_memory
+            .remember(7_074_000, Some(RigMode::Pktusb), None);
+
+        transceiver.set_band(TransceiverBand::Band40m).unwrap();
+        assert_eq!(
+            rig_frequency_and_mode(&transceiver),
+            (7_074_000, "USB".to_string())
+        );
+    }
+
+    #[tokio::test]
     async fn a_filter_the_mode_no_longer_offers_is_left_out() {
         let _guard = hamlib_test_guard().await;
         let transceiver = transceiver_changing_bands_itself().await;

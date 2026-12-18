@@ -420,11 +420,7 @@ impl Rig {
 
     /// Selects a band on the rig by its hamlib name (BAND20M). BANDSELECT is a parameter of the string list of
     /// hamlib: its value is a string, not a number, which hamlib would read as a pointer.
-    pub fn set_band_select(&self, band: &str) -> Result<(), HamLibError<'_>> {
-        let band = CString::new(band).map_err(|_| HamLibError {
-            error_code: 0,
-            message: "band contains an interior null byte",
-        })?;
+    pub fn set_band_select(&self, band: &CStr) -> Result<(), HamLibError<'_>> {
         unsafe {
             let value = value_t { cs: band.as_ptr() };
             let ret = hamlib_raw::rig_set_parm(self.rig, RIG_PARM_BANDSELECT, value) as u32;
@@ -611,40 +607,40 @@ fn level_vfo(vfo: u32) -> u32 {
 }
 
 /// The hamlib name of a band (2200m, 20m, 1.25m, 70cm...), as BANDSELECT takes it.
-fn parse_band_select(band: &str) -> Option<&'static str> {
+fn parse_band_select(band: &str) -> Option<&'static CStr> {
     let normalized = band
         .trim()
         .to_ascii_lowercase()
         .replace(['_', '-', ' '], "");
 
     match normalized.as_str() {
-        "2200m" => Some("BAND2200M"),
-        "600m" => Some("BAND600M"),
-        "160m" => Some("BAND160M"),
-        "80m" => Some("BAND80M"),
-        "60m" => Some("BAND60M"),
-        "40m" => Some("BAND40M"),
-        "30m" => Some("BAND30M"),
-        "20m" => Some("BAND20M"),
-        "17m" => Some("BAND17M"),
-        "15m" => Some("BAND15M"),
-        "12m" => Some("BAND12M"),
-        "10m" => Some("BAND10M"),
-        "6m" => Some("BAND6M"),
-        "4m" => Some("BAND4M"),
-        "2m" => Some("BAND2M"),
-        "125m" | "1.25m" => Some("BAND1_25M"),
-        "70cm" => Some("BAND70CM"),
-        "33cm" => Some("BAND33CM"),
-        "23cm" => Some("BAND23CM"),
-        "13cm" => Some("BAND13CM"),
-        "9cm" => Some("BAND9CM"),
-        "5cm" => Some("BAND5CM"),
-        "3cm" => Some("BAND3CM"),
-        "wfm" => Some("BANDWFM"),
-        "gen" | "general" => Some("BANDGEN"),
-        "mw" => Some("BANDMW"),
-        "air" => Some("BANDAIR"),
+        "2200m" => Some(c"BAND2200M"),
+        "600m" => Some(c"BAND600M"),
+        "160m" => Some(c"BAND160M"),
+        "80m" => Some(c"BAND80M"),
+        "60m" => Some(c"BAND60M"),
+        "40m" => Some(c"BAND40M"),
+        "30m" => Some(c"BAND30M"),
+        "20m" => Some(c"BAND20M"),
+        "17m" => Some(c"BAND17M"),
+        "15m" => Some(c"BAND15M"),
+        "12m" => Some(c"BAND12M"),
+        "10m" => Some(c"BAND10M"),
+        "6m" => Some(c"BAND6M"),
+        "4m" => Some(c"BAND4M"),
+        "2m" => Some(c"BAND2M"),
+        "125m" | "1.25m" => Some(c"BAND1_25M"),
+        "70cm" => Some(c"BAND70CM"),
+        "33cm" => Some(c"BAND33CM"),
+        "23cm" => Some(c"BAND23CM"),
+        "13cm" => Some(c"BAND13CM"),
+        "9cm" => Some(c"BAND9CM"),
+        "5cm" => Some(c"BAND5CM"),
+        "3cm" => Some(c"BAND3CM"),
+        "wfm" => Some(c"BANDWFM"),
+        "gen" | "general" => Some(c"BANDGEN"),
+        "mw" => Some(c"BANDMW"),
+        "air" => Some(c"BANDAIR"),
         _ => None,
     }
 }
@@ -652,6 +648,50 @@ fn parse_band_select(band: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_band_has_its_hamlib_name() {
+        let names = [
+            ("2200m", "BAND2200M"),
+            ("600m", "BAND600M"),
+            ("160m", "BAND160M"),
+            ("80m", "BAND80M"),
+            ("60m", "BAND60M"),
+            ("40m", "BAND40M"),
+            ("30m", "BAND30M"),
+            ("20m", "BAND20M"),
+            ("17m", "BAND17M"),
+            ("15m", "BAND15M"),
+            ("12m", "BAND12M"),
+            ("10m", "BAND10M"),
+            ("6m", "BAND6M"),
+            ("4m", "BAND4M"),
+            ("2m", "BAND2M"),
+            ("1.25m", "BAND1_25M"),
+            ("125m", "BAND1_25M"),
+            ("70cm", "BAND70CM"),
+            ("33cm", "BAND33CM"),
+            ("23cm", "BAND23CM"),
+            ("13cm", "BAND13CM"),
+            ("9cm", "BAND9CM"),
+            ("5cm", "BAND5CM"),
+            ("3cm", "BAND3CM"),
+            ("WFM", "BANDWFM"),
+            ("gen", "BANDGEN"),
+            ("General", "BANDGEN"),
+            ("mw", "BANDMW"),
+            ("air", "BANDAIR"),
+            (" 20 m ", "BAND20M"),
+        ];
+        for (band, name) in names {
+            assert_eq!(
+                parse_band_select(band).map(|name| name.to_str().unwrap()),
+                Some(name),
+                "{band}"
+            );
+        }
+        assert_eq!(parse_band_select("11m"), None);
+    }
 
     #[test]
     fn hamlib_power_status_maps_to_on_or_off() {
