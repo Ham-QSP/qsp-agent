@@ -320,6 +320,11 @@ GitHub Actions performs:
 On tags matching `v*`, the workflow publishes the generated `.deb` packages as
 GitHub release assets.
 
+Each package is built on a runner of its own architecture (`ubuntu-latest` for
+`amd64`, `ubuntu-24.04-arm` for `arm64`), not under emulation. Running the
+workflow by hand (Actions, "Run workflow") builds the packages without
+publishing a release: they are kept as the artifacts of the run.
+
 ## Operational Notes
 
 - The signaling connection automatically retries with backoff.
