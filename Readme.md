@@ -99,7 +99,7 @@ name = "My Station"
 description = "Remote HF station"
 
 [signaling_server]
-url = "wss://signaling.example.net/signaling/server/session"
+url = "wss://qspradio.top/signaling/server/session"
 agentId = "YOUR_AGENT_ID"
 agentSecret = "YOUR_AGENT_SECRET"
 
@@ -123,7 +123,7 @@ serial_speed = "115200"
 
 #### `[signaling_server]`
 
-- `url`: WebSocket URL of the signaling server
+- `url`: WebSocket URL of the signaling server. The hosted QSP server is `wss://qspradio.top/signaling/server/session`, the value of the packaged configuration
 - `agentId`: registered agent identifier
 - `agentSecret`: secret used to authenticate the agent
 - `connectionRetryDelaySeconds`: optional retry delay sequence in seconds

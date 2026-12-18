@@ -2,7 +2,7 @@
 # Some parameters here are mandatory to have a functional setup. Check the
 # following sections and update the values.
 #
-# 1. First of all, set the signaling server credential.
+# 1. First of all, set the signaling server credential (agent Id and secret).
 # 2. Then configure your transceiver model and connection (USB, Serial, network...)
 # 3. (Recommended) Customize name and description
 
@@ -23,10 +23,12 @@ lockFile = "/run/qsp-agent/qsp-agent.lock"
 ###############################################################################
 # This section is the configuration to the central signal server
 # Mandatory parameters are the server url, Id and secret for authentication
+# The url below is the hosted QSP server (https://qspradio.top). Change it only
+# for a self-hosted server.
 # Use `wss://` for a server behind TLS (the certificate is checked against the system
 # certificates, package `ca-certificates`) and `ws://` for a plain-text one, e.g. on a trusted network.
 [signaling_server]
-url = "wss://URL_TO_SIGNALING_SERVER/signaling/server/session"
+url = "wss://qspradio.top/signaling/server/session"
 agentId = "AGENT_ID_REGISTRED_IN_THE_SINAGLING_SERVER"
 agentSecret = "AGENT_SECRET_CONNECTION_KEY_SET_IN_THE_SINAGLING_SERVER"
 
