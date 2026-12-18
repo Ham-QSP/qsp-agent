@@ -27,13 +27,16 @@ lockFile = "/run/qsp-agent/qsp-agent.lock"
 
 ###############################################################################
 # This section is the configuration to the central signal server
-# Mandatory parameters are the server url, Id and secret for authentication
-# The url below is the hosted QSP server (https://qspradio.top). Change it only
-# for a self-hosted server.
-# Use `wss://` for a server behind TLS (the certificate is checked against the system
-# certificates, package `ca-certificates`) and `ws://` for a plain-text one, e.g. on a trusted network.
+# Mandatory parameters are the server address (serverUrl), Id and secret for authentication
+# serverUrl is the address of the QSP server, not of a signaling server: the agent reads
+# its /agent-config to find the signaling servers to connect to. The value below is the
+# hosted QSP server. Change it only for a self-hosted server; use `http://` for one
+# without TLS, e.g. on a trusted network. The certificate of an `https://` server is
+# checked against the system certificates (package `ca-certificates`).
+# Upgrading from a version that had `url = "wss://..."` here: replace that line by
+# `serverUrl`, the agent refuses to start with the old `url`.
 [signaling_server]
-url = "wss://qspradio.top/signaling/server/session"
+serverUrl = "https://qspradio.top"
 agentId = "AGENT_ID_REGISTRED_IN_THE_SINAGLING_SERVER"
 agentSecret = "AGENT_SECRET_CONNECTION_KEY_SET_IN_THE_SINAGLING_SERVER"
 

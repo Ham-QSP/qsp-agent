@@ -100,7 +100,7 @@ pub(crate) fn dummy_transceiver_configured(
         description = "session test"
 
         [signaling_server]
-        url = "ws://localhost:1/server/session"
+        serverUrl = "http://localhost:1"
         agentId = "test"
         agentSecret = "test"
 
@@ -1442,7 +1442,7 @@ fn powered_rig(
         description = "session test"
 
         [signaling_server]
-        url = "ws://localhost:1/server/session"
+        serverUrl = "http://localhost:1"
         agentId = "test"
         agentSecret = "test"
 

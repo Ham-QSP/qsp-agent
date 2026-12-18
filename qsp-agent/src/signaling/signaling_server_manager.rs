@@ -15,7 +15,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
+use url::Url;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -30,6 +31,7 @@ use crate::configuration::{
     default_dead_connection_ping_intervals, default_retry_jitter_max_seconds,
     default_retry_jitter_ratio, Configuration, SignalingServer,
 };
+use crate::server_config::{error_chain, fetch_signaling_urls, http_client};
 use crate::signaling::message_decoder::{
     decode_agent_message, AgentDescription, AgentSocketMessage, ClientInitResponsePayload,
 };
@@ -269,6 +271,60 @@ impl SignalingServerManager {
             tuning,
         }
     }
+    /// Reads `/agent-config` of the QSP server at `server_url` until it gives the signaling servers, waiting
+    /// between two attempts as `start` does between two connections. Only returns the list.
+    pub async fn discover(&self, server_url: &Url) -> Vec<Url> {
+        let mut failed_attempts = 0usize;
+        loop {
+            let result = match http_client() {
+                Ok(client) => fetch_signaling_urls(&client, server_url).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(urls) => return urls,
+                Err(error) => error!(
+                    "Cannot get the signaling servers from {}: {}",
+                    server_url,
+                    error_chain(&error)
+                ),
+            }
+            failed_attempts += 1;
+            let retry_delay = self.tuning.jittered(
+                self.retry_delay_for_failed_attempts(failed_attempts),
+                fastrand::f64(),
+            );
+            info!(
+                "Reading /agent-config again in {:.1} seconds",
+                retry_delay.as_secs_f64()
+            );
+            sleep(retry_delay).await;
+        }
+    }
+
+    /// Finds the signaling servers of the QSP server at `server_url`, then keeps the agent connected to all of
+    /// them, each one independently of the others. Returns when any of them reports an irrecoverable error: the
+    /// agent must then stop.
+    pub async fn run(self, server_url: Url) -> IrrecoverableError {
+        let urls = self.discover(&server_url).await;
+        info!(
+            "Signaling servers: {}",
+            urls.iter().map(Url::as_str).collect::<Vec<_>>().join(", ")
+        );
+        let mut connections = tokio::task::JoinSet::new();
+        for url in urls {
+            let span = tracing::info_span!("signaling", server = %url);
+            connections.spawn(self.clone().start(url.to_string()).instrument(span));
+        }
+        loop {
+            match connections.join_next().await {
+                Some(Ok(error)) => return error,
+                // `start` does not panic; should a task fail, the others go on
+                Some(Err(error)) => error!("A signaling connection task failed: {error}"),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
     /// Keeps the agent connected to the signaling server, reconnecting after a delay when the connection
     /// ends. Returns only when the server reports an irrecoverable error: the agent must then stop.
     pub async fn start(self, url: String) -> IrrecoverableError {
@@ -668,6 +724,7 @@ mod irrecoverable_tests {
 mod server_tests {
     use super::{IrrecoverableError, SignalingServerManager};
     use crate::configuration::Configuration;
+    use crate::server_config::test_http::{start_http, start_http_with};
     use crate::webrtc::session_tests::{dummy_transceiver, hamlib_test_guard};
     use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
     use futures_util::{SinkExt, StreamExt};
@@ -832,21 +889,25 @@ mod server_tests {
     }
 
     fn manager() -> SignalingServerManager {
-        let configuration: Configuration = toml::from_str(
+        manager_with_retry_delays("[1]")
+    }
+
+    fn manager_with_retry_delays(delays: &str) -> SignalingServerManager {
+        let configuration: Configuration = toml::from_str(&format!(
             r#"
             name = "test agent"
             description = "server test"
 
             [signaling_server]
-            url = "ws://localhost:1/server/session"
+            serverUrl = "http://localhost:1"
             agentId = "9a808d15-958c-4ac7-a789-5d9caed9e651"
             agentSecret = "a-secret"
-            connectionRetryDelaySeconds = [1]
+            connectionRetryDelaySeconds = {delays}
 
             [transceiver]
             model = 1
-            "#,
-        )
+            "#
+        ))
         .expect("valid test configuration");
         let webrtc = Arc::new(WebrtcSessionManager::with_audio(
             Default::default(),
@@ -1013,6 +1074,123 @@ mod server_tests {
         let pong = server.received.recv().await.expect("a pong report");
         assert_eq!(pong["pong"], true);
     }
+
+    /// The `/agent-config` response that lists `urls` (absolute).
+    fn agent_config_response(urls: &[&str]) -> String {
+        let entries: Vec<String> = urls
+            .iter()
+            .map(|url| format!(r#"{{"url":"{url}"}}"#))
+            .collect();
+        let body = format!(r#"{{"signaling-server":[{}]}}"#, entries.join(","));
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// A URL on which nothing listens.
+    async fn closed_url() -> String {
+        let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!(
+            "ws://{}/server/session",
+            closed.local_addr().expect("address")
+        );
+        drop(closed);
+        url
+    }
+
+    #[tokio::test]
+    async fn the_agent_connects_to_every_listed_server() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut first = start_server(Script::PingRegularly).await;
+        let mut second = start_server(Script::PingRegularly).await;
+        let http = start_http(vec![(
+            "/agent-config",
+            agent_config_response(&[&first.url, &second.url]),
+        )])
+        .await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), manager().run(http)).await;
+
+        assert!(outcome.is_err(), "the agent keeps running");
+        let hello_1 = first.received.recv().await.expect("hello of the first");
+        let hello_2 = second.received.recv().await.expect("hello of the second");
+        assert_eq!(hello_1["command"], "AGENT_HELLO");
+        assert_eq!(hello_2["command"], "AGENT_HELLO");
+        assert_eq!(hello_1["data"]["agentId"], hello_2["data"]["agentId"]);
+        assert_eq!(
+            hello_1["data"]["agentId"],
+            "9a808d15-958c-4ac7-a789-5d9caed9e651"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_be_reached_does_not_stop_the_others() {
+        let _hamlib = hamlib_test_guard().await;
+        let closed = closed_url().await;
+        let mut alive = start_server(Script::PingRegularly).await;
+        let http = start_http(vec![(
+            "/agent-config",
+            agent_config_response(&[&closed, &alive.url]),
+        )])
+        .await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), manager().run(http)).await;
+
+        assert!(outcome.is_err(), "the agent keeps running");
+        let hello = alive.received.recv().await.expect("hello of the live one");
+        assert_eq!(hello["command"], "AGENT_HELLO");
+    }
+
+    #[tokio::test]
+    async fn an_irrecoverable_error_on_one_server_stops_the_agent() {
+        let _hamlib = hamlib_test_guard().await;
+        let fine = start_server(Script::PingRegularly).await;
+        let failing = start_server(Script::Error {
+            irrecoverable: true,
+        })
+        .await;
+        let http = start_http(vec![(
+            "/agent-config",
+            agent_config_response(&[&fine.url, &failing.url]),
+        )])
+        .await;
+
+        let stopped = tokio::time::timeout(Duration::from_secs(5), manager().run(http))
+            .await
+            .expect("the agent must stop");
+
+        assert_eq!(stopped.code, 104);
+    }
+
+    #[tokio::test]
+    async fn the_agent_config_is_fetched_again_until_it_is_served() {
+        let _hamlib = hamlib_test_guard().await;
+        let mut server = start_server(Script::PingRegularly).await;
+        let response = agent_config_response(&[&server.url]);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let http = start_http_with(move |_| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                response.clone()
+            }
+        })
+        .await;
+
+        let run = tokio::spawn(manager_with_retry_delays("[0]").run(http));
+        let hello = tokio::time::timeout(Duration::from_secs(3), server.received.recv())
+            .await
+            .expect("the agent connects once the config is served")
+            .expect("the hello");
+        run.abort();
+
+        assert_eq!(hello["command"], "AGENT_HELLO");
+        assert!(requests.load(Ordering::SeqCst) >= 2);
+    }
 }
 
 #[cfg(test)]
@@ -1028,7 +1206,7 @@ mod keepalive_tests {
             description = "tuning test"
 
             [signaling_server]
-            url = "ws://localhost:1/server/session"
+            serverUrl = "http://localhost:1"
             agentId = "an-id"
             agentSecret = "a-secret"
             {parameters}

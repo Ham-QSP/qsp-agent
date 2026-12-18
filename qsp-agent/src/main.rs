@@ -18,8 +18,6 @@ mod command_line;
 mod configuration;
 mod hardware;
 mod on_demand;
-// Used from the wiring of the next tasks (download of /agent-config)
-#[allow(dead_code)]
 mod server_config;
 mod signaling;
 mod webrtc;
@@ -52,8 +50,8 @@ use tracing_subscriber::prelude::*;
 const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 const AGENT_TYPE_NAME: &str = "QSP Agent";
 
-/// Exit status when the signaling server reports an irrecoverable error (a wrong secret, for instance):
-/// connecting again cannot help. It is EX_CONFIG of sysexits.h. The systemd service lists it in
+/// Exit status when starting again cannot help: the signaling server reports an irrecoverable error (a wrong
+/// secret, for instance), or the configuration cannot be loaded (an invalid file, the old `url`). It is EX_CONFIG of sysexits.h. The systemd service lists it in
 /// RestartPreventExitStatus, so that systemd does not start the daemon again either.
 const EXIT_STATUS_IRRECOVERABLE: u8 = 78;
 
@@ -64,7 +62,7 @@ fn main() {
         Ok(config) => config,
         Err(error) => {
             eprintln!("Failed to load configuration: {error}");
-            return;
+            std::process::exit(i32::from(EXIT_STATUS_IRRECOVERABLE));
         }
     };
 
@@ -374,7 +372,7 @@ async fn start_server(config: Configuration, band_memory: Arc<BandMemory>) -> St
         SignalingServerManager::new(config.clone(), webrtc_session_manager.clone());
 
     tokio::select! {
-        error = signal_server_session.start(config.signaling_server.url) => Stop::Irrecoverable(error),
+        error = signal_server_session.run(config.signaling_server.server_url.clone()) => Stop::Irrecoverable(error),
         name = stop_signal() => Stop::Signal(name),
     }
 }
@@ -431,7 +429,7 @@ mod resources_tests {
             description = "test"
 
             [signaling_server]
-            url = "ws://localhost:1/server/session"
+            serverUrl = "http://localhost:1"
             agentId = "test"
             agentSecret = "test"
 

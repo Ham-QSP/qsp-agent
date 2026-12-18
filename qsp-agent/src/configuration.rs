@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
+use url::Url;
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Configuration {
@@ -65,7 +66,10 @@ fn default_audio_idle_delay_seconds() -> u64 {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct SignalingServer {
-    pub url: String,
+    /// Address of the QSP server (`http://` or `https://`). The agent reads its `/agent-config` to find the
+    /// signaling servers to connect to.
+    #[serde(rename = "serverUrl")]
+    pub server_url: Url,
     #[serde(rename = "agentId")]
     pub agent_id: String,
     #[serde(rename = "agentSecret")]
@@ -256,7 +260,26 @@ pub(crate) fn load_config<P: AsRef<Path>>(
     path: P,
 ) -> Result<Configuration, Box<dyn std::error::Error>> {
     let content = fs::read_to_string(path)?;
-    let config: Configuration = toml::from_str(&content)?;
+    let table: toml::Table = content.parse()?;
+    if table
+        .get("signaling_server")
+        .and_then(|section| section.get("url"))
+        .is_some()
+    {
+        return Err("`url` in [signaling_server] is replaced by `serverUrl`, the address of the QSP server: serverUrl = \"https://qspradio.top\" (or the address of your own server)".into());
+    }
+    let config: Configuration = table.try_into()?;
+    // The scheme also makes sure that the URL can be a base for /agent-config
+    if !matches!(
+        config.signaling_server.server_url.scheme(),
+        "http" | "https"
+    ) {
+        return Err(format!(
+            "serverUrl must start with http:// or https://, not {}",
+            config.signaling_server.server_url
+        )
+        .into());
+    }
     Ok(config)
 }
 
@@ -330,7 +353,7 @@ mod tests {
             {extra}
 
             [signaling_server]
-            url = "ws://localhost:1"
+            serverUrl = "http://localhost:1"
             agentId = "test"
             agentSecret = "test"
 
@@ -350,6 +373,54 @@ mod tests {
         assert_eq!(
             configuration("stateDirectory = \"/var/lib/qsp-agent\"").band_memory_file(),
             PathBuf::from("/var/lib/qsp-agent/band-memory.json")
+        );
+    }
+
+    /// Writes a configuration file whose [signaling_server] section is `signaling_server`, and loads it.
+    fn load(signaling_server: &str) -> Result<Configuration, String> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "qspd-config-test-{}-{}.toml",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        fs::write(
+            &path,
+            format!(
+                "name = \"test\"\ndescription = \"test\"\n[signaling_server]\nagentId = \"a\"\nagentSecret = \"s\"\n{signaling_server}\n[transceiver]\nmodel = 1\n"
+            ),
+        )
+        .unwrap();
+        let result = load_config(&path).map_err(|error| error.to_string());
+        let _ = fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn the_old_url_is_refused_with_a_clear_message() {
+        let error = load("url = \"wss://qspradio.top/signaling/server/session\"").unwrap_err();
+        assert!(
+            error.contains("`url` in [signaling_server] is replaced by `serverUrl`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn server_url_must_be_http_or_https() {
+        let error = load("serverUrl = \"wss://qspradio.top\"").unwrap_err();
+        assert!(
+            error.contains("serverUrl must start with http:// or https://"),
+            "{error}"
+        );
+        assert!(error.contains("wss://qspradio.top"), "{error}");
+    }
+
+    #[test]
+    fn server_url_is_read() {
+        let config = load("serverUrl = \"https://qspradio.top\"").unwrap();
+        assert_eq!(
+            config.signaling_server.server_url.as_str(),
+            "https://qspradio.top/"
         );
     }
 }

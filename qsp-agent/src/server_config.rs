@@ -45,6 +45,8 @@ pub enum AgentConfigError {
 }
 
 /// URL of `/agent-config` for a server URL (appended to the path, which may be a prefix).
+/// `server_url` must be an `http` or `https` URL, which `load_config` checks: a URL that cannot be a base
+/// (`mailto:`...) would make the `join` fail.
 pub fn agent_config_url(server_url: &Url) -> Url {
     let mut url = server_url.clone();
     if !url.path().ends_with('/') {
@@ -104,14 +106,29 @@ pub fn resolve_signaling_urls(
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// HTTP client for `/agent-config`: rustls with the certificates of the system, redirections followed.
-pub fn http_client() -> reqwest::Client {
+/// Building it fails when the host has no usable CA certificates (the platform verifier is created here).
+pub fn http_client() -> Result<reqwest::Client, AgentConfigError> {
+    // ring is the only crypto provider of the dependency graph on purpose: tokio-tungstenite relies on
+    // rustls installing it by itself, and enabling aws-lc-rs as well would make that panic.
     // reqwest (rustls-no-provider) needs a process-wide provider; an error means that one is
     // already installed
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
+    Ok(reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("a valid HTTP client configuration")
+        .build()?)
+}
+
+/// An error and its causes, `a: b: c` (the `Display` of some errors, reqwest's for instance, hides the
+/// cause, a TLS failure for example).
+pub fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// Downloads `/agent-config` from `server_url` and returns the signaling URLs it lists.
@@ -134,6 +151,7 @@ pub async fn fetch_signaling_urls(
 /// A minimal HTTP server for the tests (here and in the modules which fetch `/agent-config`).
 #[cfg(test)]
 pub(crate) mod test_http {
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use url::Url;
@@ -145,16 +163,30 @@ pub(crate) mod test_http {
     /// request path to a raw, complete HTTP response; any other path gets a 404. Every connection
     /// serves one request, any number of them.
     pub(crate) async fn start_http(routes: Vec<(&'static str, String)>) -> Url {
+        start_http_with(move |path| {
+            routes
+                .iter()
+                .find(|(route, _)| *route == path)
+                .map_or(NOT_FOUND.to_string(), |(_, response)| response.clone())
+        })
+        .await
+    }
+
+    /// Like [start_http], with the raw HTTP response computed from the request path at each request.
+    pub(crate) async fn start_http_with(
+        respond: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> Url {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let respond = Arc::new(respond);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                let routes = routes.clone();
+                let respond = respond.clone();
                 tokio::spawn(async move {
-                    let _ = serve(stream, &routes).await;
+                    let _ = serve(stream, respond.as_ref()).await;
                 });
             }
         });
@@ -163,7 +195,7 @@ pub(crate) mod test_http {
 
     async fn serve(
         mut stream: TcpStream,
-        routes: &[(&'static str, String)],
+        respond: &(impl Fn(&str) -> String + ?Sized),
     ) -> std::io::Result<()> {
         let mut request = Vec::new();
         let mut buf = [0u8; 1024];
@@ -176,10 +208,7 @@ pub(crate) mod test_http {
         }
         let request = String::from_utf8_lossy(&request);
         let path = request.split_whitespace().nth(1).unwrap_or("");
-        let response = routes
-            .iter()
-            .find(|(route, _)| *route == path)
-            .map_or(NOT_FOUND, |(_, response)| response.as_str());
+        let response = respond(path);
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await
     }
@@ -288,6 +317,17 @@ mod tests {
         assert_eq!(config.signaling_servers.len(), 1);
     }
 
+    #[test]
+    fn the_error_chain_lists_the_causes() {
+        #[derive(thiserror::Error, Debug)]
+        #[error("outer")]
+        struct Outer(#[source] Inner);
+        #[derive(thiserror::Error, Debug)]
+        #[error("inner")]
+        struct Inner;
+        assert_eq!(error_chain(&Outer(Inner)), "outer: inner");
+    }
+
     fn ok_json(content_type: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -302,7 +342,9 @@ mod tests {
     #[tokio::test]
     async fn the_urls_listed_by_the_server_are_returned() {
         let server = start_http(vec![("/agent-config", ok_json("application/json", CONFIG))]).await;
-        let urls = fetch_signaling_urls(&http_client(), &server).await.unwrap();
+        let urls = fetch_signaling_urls(&http_client().unwrap(), &server)
+            .await
+            .unwrap();
         let expected = format!(
             "ws://127.0.0.1:{}/signaling/server/session",
             server.port().unwrap()
@@ -318,7 +360,9 @@ mod tests {
             b.port().unwrap()
         );
         let a = start_http(vec![("/agent-config", redirect)]).await;
-        let urls = fetch_signaling_urls(&http_client(), &a).await.unwrap();
+        let urls = fetch_signaling_urls(&http_client().unwrap(), &a)
+            .await
+            .unwrap();
         let expected = format!(
             "ws://127.0.0.1:{}/signaling/server/session",
             b.port().unwrap()
@@ -329,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn an_http_error_is_reported() {
         let server = start_http(vec![]).await;
-        let result = fetch_signaling_urls(&http_client(), &server).await;
+        let result = fetch_signaling_urls(&http_client().unwrap(), &server).await;
         assert!(matches!(result, Err(AgentConfigError::Status(404))));
     }
 
@@ -337,7 +381,7 @@ mod tests {
     async fn an_html_page_is_invalid_json() {
         let html = "<!doctype html><html><body>Hello</body></html>";
         let server = start_http(vec![("/agent-config", ok_json("text/html", html))]).await;
-        let result = fetch_signaling_urls(&http_client(), &server).await;
+        let result = fetch_signaling_urls(&http_client().unwrap(), &server).await;
         assert!(matches!(result, Err(AgentConfigError::InvalidJson(_))));
     }
 
@@ -348,6 +392,8 @@ mod tests {
             ok_json("application/octet-stream", CONFIG),
         )])
         .await;
-        assert!(fetch_signaling_urls(&http_client(), &server).await.is_ok());
+        assert!(fetch_signaling_urls(&http_client().unwrap(), &server)
+            .await
+            .is_ok());
     }
 }
