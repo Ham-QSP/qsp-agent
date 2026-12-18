@@ -224,6 +224,24 @@ fn classify_frame(message: Message) -> Incoming {
     }
 }
 
+/// Waits for the first connection task to end and returns its irrecoverable error. A task that panicked
+/// makes the agent panic too, and so exit non-zero, as it did when `start` ran in `block_on`: systemd
+/// (Restart=on-failure) then starts it again. The same goes for an empty set, which would otherwise leave
+/// an agent without any signaling connection that nothing restarts: a task only ends with an error.
+async fn first_error(
+    mut connections: tokio::task::JoinSet<IrrecoverableError>,
+) -> IrrecoverableError {
+    match connections.join_next().await {
+        Some(Ok(error)) => error,
+        Some(Err(error)) => match error.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // The tasks are never aborted one by one: a bug
+            Err(error) => panic!("A signaling connection task was cancelled: {error}"),
+        },
+        None => panic!("No signaling connection task is left"),
+    }
+}
+
 pub struct SignalingServerSession {
     agent_description: Arc<AgentDescription>,
 }
@@ -315,14 +333,7 @@ impl SignalingServerManager {
             let span = tracing::info_span!("signaling", server = %url);
             connections.spawn(self.clone().start(url.to_string()).instrument(span));
         }
-        loop {
-            match connections.join_next().await {
-                Some(Ok(error)) => return error,
-                // `start` does not panic; should a task fail, the others go on
-                Some(Err(error)) => error!("A signaling connection task failed: {error}"),
-                None => std::future::pending().await,
-            }
-        }
+        first_error(connections).await
     }
 
     /// Keeps the agent connected to the signaling server, reconnecting after a delay when the connection
@@ -1089,6 +1100,14 @@ mod server_tests {
         )
     }
 
+    /// The next message the fake server received, which must come in a moment.
+    async fn recv(server: &mut FakeServer) -> Value {
+        tokio::time::timeout(Duration::from_secs(1), server.received.recv())
+            .await
+            .expect("a message comes")
+            .expect("the server is alive")
+    }
+
     /// A URL on which nothing listens.
     async fn closed_url() -> String {
         let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1114,8 +1133,8 @@ mod server_tests {
         let outcome = tokio::time::timeout(Duration::from_secs(2), manager().run(http)).await;
 
         assert!(outcome.is_err(), "the agent keeps running");
-        let hello_1 = first.received.recv().await.expect("hello of the first");
-        let hello_2 = second.received.recv().await.expect("hello of the second");
+        let hello_1 = recv(&mut first).await;
+        let hello_2 = recv(&mut second).await;
         assert_eq!(hello_1["command"], "AGENT_HELLO");
         assert_eq!(hello_2["command"], "AGENT_HELLO");
         assert_eq!(hello_1["data"]["agentId"], hello_2["data"]["agentId"]);
@@ -1139,7 +1158,7 @@ mod server_tests {
         let outcome = tokio::time::timeout(Duration::from_secs(2), manager().run(http)).await;
 
         assert!(outcome.is_err(), "the agent keeps running");
-        let hello = alive.received.recv().await.expect("hello of the live one");
+        let hello = recv(&mut alive).await;
         assert_eq!(hello["command"], "AGENT_HELLO");
     }
 
@@ -1190,6 +1209,40 @@ mod server_tests {
 
         assert_eq!(hello["command"], "AGENT_HELLO");
         assert!(requests.load(Ordering::SeqCst) >= 2);
+    }
+}
+
+#[cfg(test)]
+mod first_error_tests {
+    use super::{first_error, IrrecoverableError};
+    use tokio::task::JoinSet;
+
+    #[tokio::test]
+    async fn the_first_irrecoverable_error_is_returned() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        tasks.spawn(async {
+            IrrecoverableError {
+                code: 104,
+                message: "x".to_string(),
+            }
+        });
+        assert_eq!(first_error(tasks).await.code, 104);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_connection_task_is_not_swallowed() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        tasks.spawn(async { panic!("boom") });
+        let error = tokio::spawn(first_error(tasks)).await.unwrap_err();
+        assert!(error.is_panic());
+    }
+
+    #[tokio::test]
+    async fn an_empty_set_is_a_bug_not_an_agent_that_waits_forever() {
+        let error = tokio::spawn(first_error(JoinSet::new())).await.unwrap_err();
+        assert!(error.is_panic());
     }
 }
 

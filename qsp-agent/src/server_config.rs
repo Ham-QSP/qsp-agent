@@ -36,9 +36,9 @@ pub struct SignalingServerEntry {
 pub enum AgentConfigError {
     #[error("unexpected HTTP status {0}")]
     Status(u16),
-    #[error("cannot fetch /agent-config: {0}")]
+    #[error("cannot fetch /agent-config")]
     Http(#[from] reqwest::Error),
-    #[error("invalid /agent-config document: {0}")]
+    #[error("invalid /agent-config document")]
     InvalidJson(#[from] serde_json::Error),
     #[error("/agent-config lists no usable signaling server")]
     NoSignalingServer,
@@ -315,6 +315,17 @@ mod tests {
     fn unknown_keys_are_ignored() {
         let config = config(r#"{"future": 1, "signaling-server": [{"url": "/s", "weight": 2}]}"#);
         assert_eq!(config.signaling_servers.len(), 1);
+    }
+
+    #[test]
+    fn the_cause_of_an_invalid_document_is_logged_once() {
+        let cause = serde_json::from_str::<AgentConfig>("nope").unwrap_err();
+        let text = error_chain(&AgentConfigError::from(cause));
+        assert!(
+            text.starts_with("invalid /agent-config document: "),
+            "{text}"
+        );
+        assert_eq!(text.matches("expected").count(), 1, "{text}");
     }
 
     #[test]

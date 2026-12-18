@@ -268,7 +268,8 @@ pub(crate) fn load_config<P: AsRef<Path>>(
     {
         return Err("`url` in [signaling_server] is replaced by `serverUrl`, the address of the QSP server: serverUrl = \"https://qspradio.top\" (or the address of your own server)".into());
     }
-    let config: Configuration = table.try_into()?;
+    // Read again from the text, so that an error says where it is (line and column)
+    let config: Configuration = toml::from_str(&content)?;
     // The scheme also makes sure that the URL can be a base for /agent-config
     if !matches!(
         config.signaling_server.server_url.scheme(),
@@ -413,6 +414,14 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("wss://qspradio.top"), "{error}");
+    }
+
+    #[test]
+    fn an_error_of_the_file_says_where_it_is() {
+        let error =
+            load("serverUrl = \"https://qspradio.top\"\nconnectionRetryDelaySeconds = \"x\"")
+                .unwrap_err();
+        assert!(error.contains("line"), "{error}");
     }
 
     #[test]

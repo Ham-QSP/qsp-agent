@@ -51,8 +51,9 @@ const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 const AGENT_TYPE_NAME: &str = "QSP Agent";
 
 /// Exit status when starting again cannot help: the signaling server reports an irrecoverable error (a wrong
-/// secret, for instance), or the configuration cannot be loaded (an invalid file, the old `url`). It is EX_CONFIG of sysexits.h. The systemd service lists it in
-/// RestartPreventExitStatus, so that systemd does not start the daemon again either.
+/// secret, for instance), or the configuration cannot be loaded (an invalid file, the old `url`). It is
+/// EX_CONFIG of sysexits.h. The systemd service lists it in RestartPreventExitStatus, so that systemd does
+/// not start the daemon again either.
 const EXIT_STATUS_IRRECOVERABLE: u8 = 78;
 
 fn main() {
