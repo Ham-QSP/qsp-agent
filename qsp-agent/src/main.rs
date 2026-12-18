@@ -18,6 +18,9 @@ mod command_line;
 mod configuration;
 mod hardware;
 mod on_demand;
+// Used from the wiring of the next tasks (download of /agent-config)
+#[allow(dead_code)]
+mod server_config;
 mod signaling;
 mod webrtc;
 
