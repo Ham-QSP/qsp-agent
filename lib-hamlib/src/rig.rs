@@ -26,34 +26,8 @@ use crate::hamlib_raw::{
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_int;
 
-const RIG_BANDSELECT_2200M: u32 = 2;
-const RIG_BANDSELECT_600M: u32 = 4;
-const RIG_BANDSELECT_160M: u32 = 8;
-const RIG_BANDSELECT_80M: u32 = 16;
-const RIG_BANDSELECT_60M: u32 = 32;
-const RIG_BANDSELECT_40M: u32 = 64;
-const RIG_BANDSELECT_30M: u32 = 128;
-const RIG_BANDSELECT_20M: u32 = 256;
-const RIG_BANDSELECT_17M: u32 = 512;
-const RIG_BANDSELECT_15M: u32 = 1024;
-const RIG_BANDSELECT_12M: u32 = 2048;
-const RIG_BANDSELECT_10M: u32 = 4096;
-const RIG_BANDSELECT_6M: u32 = 8192;
-const RIG_BANDSELECT_WFM: u32 = 16384;
-const RIG_BANDSELECT_GEN: u32 = 32768;
-const RIG_BANDSELECT_MW: u32 = 65536;
-const RIG_BANDSELECT_AIR: u32 = 131072;
-const RIG_BANDSELECT_4M: u32 = 262144;
-const RIG_BANDSELECT_2M: u32 = 524288;
-const RIG_BANDSELECT_1_25M: u32 = 1048576;
-const RIG_BANDSELECT_70CM: u32 = 2097152;
-const RIG_BANDSELECT_33CM: u32 = 4194304;
-const RIG_BANDSELECT_23CM: u32 = 8388608;
-const RIG_BANDSELECT_13CM: u32 = 16777216;
-const RIG_BANDSELECT_9CM: u32 = 33554432;
-const RIG_BANDSELECT_5CM: u32 = 67108864;
-const RIG_BANDSELECT_3CM: u32 = 134217728;
-/// RIG_VFO_CURR: the VFO in use. The levels of hamlib refuse "no VFO" (0), which the frequency and the mode accept.
+/// RIG_VFO_CURR: the VFO in use. The levels and the VFO operations of hamlib refuse "no VFO" (0), which the frequency
+/// and the mode accept.
 /// The pause hamlib makes after each write while the clock is set: longer than the rig takes to handle one.
 const CLOCK_WRITE_PAUSE_MS: u32 = 250;
 const POST_WRITE_DELAY: &str = "post_write_delay";
@@ -78,7 +52,7 @@ fn rig_power_from_hamlib(status: powerstat_t) -> Option<RigPower> {
 }
 
 const RIG_VFO_CURR: u32 = 1 << 29;
-const RIG_PARM_BANDSELECT: u64 = 1024;
+pub(crate) const RIG_PARM_BANDSELECT: u64 = 1024;
 pub struct Rig {
     pub(crate) rig: *mut RIG,
     /// Boxed twice so that hamlib holds a thin pointer to it, which stays put while the rig lives.
@@ -444,9 +418,11 @@ impl Rig {
         }
     }
 
-    pub fn set_band_select(&self, band: u32) -> Result<(), HamLibError<'_>> {
+    /// Selects a band on the rig by its hamlib name (BAND20M). BANDSELECT is a parameter of the string list of
+    /// hamlib: its value is a string, not a number, which hamlib would read as a pointer.
+    pub fn set_band_select(&self, band: &CStr) -> Result<(), HamLibError<'_>> {
         unsafe {
-            let value = value_t { i: band as i32 };
+            let value = value_t { cs: band.as_ptr() };
             let ret = hamlib_raw::rig_set_parm(self.rig, RIG_PARM_BANDSELECT, value) as u32;
             if ret == rig_errcode_e_RIG_OK {
                 Ok(())
@@ -466,7 +442,9 @@ impl Rig {
 
     pub fn vfo_op(&self, vfo: u32, operation: RigVfoOperation) -> Result<(), HamLibError<'_>> {
         unsafe {
-            let ret = hamlib_raw::rig_vfo_op(self.rig, vfo, operation.as_hamlib_vfo_op()) as u32;
+            // As the levels, some rigs refuse "no VFO" (0) for an operation: the VFO in use takes it
+            let ret = hamlib_raw::rig_vfo_op(self.rig, level_vfo(vfo), operation.as_hamlib_vfo_op())
+                as u32;
             if ret == rig_errcode_e_RIG_OK {
                 Ok(())
             } else {
@@ -628,40 +606,41 @@ fn level_vfo(vfo: u32) -> u32 {
     }
 }
 
-fn parse_band_select(band: &str) -> Option<u32> {
+/// The hamlib name of a band (2200m, 20m, 1.25m, 70cm...), as BANDSELECT takes it.
+fn parse_band_select(band: &str) -> Option<&'static CStr> {
     let normalized = band
         .trim()
         .to_ascii_lowercase()
         .replace(['_', '-', ' '], "");
 
     match normalized.as_str() {
-        "2200m" => Some(RIG_BANDSELECT_2200M),
-        "600m" => Some(RIG_BANDSELECT_600M),
-        "160m" => Some(RIG_BANDSELECT_160M),
-        "80m" => Some(RIG_BANDSELECT_80M),
-        "60m" => Some(RIG_BANDSELECT_60M),
-        "40m" => Some(RIG_BANDSELECT_40M),
-        "30m" => Some(RIG_BANDSELECT_30M),
-        "20m" => Some(RIG_BANDSELECT_20M),
-        "17m" => Some(RIG_BANDSELECT_17M),
-        "15m" => Some(RIG_BANDSELECT_15M),
-        "12m" => Some(RIG_BANDSELECT_12M),
-        "10m" => Some(RIG_BANDSELECT_10M),
-        "6m" => Some(RIG_BANDSELECT_6M),
-        "4m" => Some(RIG_BANDSELECT_4M),
-        "2m" => Some(RIG_BANDSELECT_2M),
-        "125m" | "1.25m" => Some(RIG_BANDSELECT_1_25M),
-        "70cm" => Some(RIG_BANDSELECT_70CM),
-        "33cm" => Some(RIG_BANDSELECT_33CM),
-        "23cm" => Some(RIG_BANDSELECT_23CM),
-        "13cm" => Some(RIG_BANDSELECT_13CM),
-        "9cm" => Some(RIG_BANDSELECT_9CM),
-        "5cm" => Some(RIG_BANDSELECT_5CM),
-        "3cm" => Some(RIG_BANDSELECT_3CM),
-        "wfm" => Some(RIG_BANDSELECT_WFM),
-        "gen" | "general" => Some(RIG_BANDSELECT_GEN),
-        "mw" => Some(RIG_BANDSELECT_MW),
-        "air" => Some(RIG_BANDSELECT_AIR),
+        "2200m" => Some(c"BAND2200M"),
+        "600m" => Some(c"BAND600M"),
+        "160m" => Some(c"BAND160M"),
+        "80m" => Some(c"BAND80M"),
+        "60m" => Some(c"BAND60M"),
+        "40m" => Some(c"BAND40M"),
+        "30m" => Some(c"BAND30M"),
+        "20m" => Some(c"BAND20M"),
+        "17m" => Some(c"BAND17M"),
+        "15m" => Some(c"BAND15M"),
+        "12m" => Some(c"BAND12M"),
+        "10m" => Some(c"BAND10M"),
+        "6m" => Some(c"BAND6M"),
+        "4m" => Some(c"BAND4M"),
+        "2m" => Some(c"BAND2M"),
+        "125m" | "1.25m" => Some(c"BAND1_25M"),
+        "70cm" => Some(c"BAND70CM"),
+        "33cm" => Some(c"BAND33CM"),
+        "23cm" => Some(c"BAND23CM"),
+        "13cm" => Some(c"BAND13CM"),
+        "9cm" => Some(c"BAND9CM"),
+        "5cm" => Some(c"BAND5CM"),
+        "3cm" => Some(c"BAND3CM"),
+        "wfm" => Some(c"BANDWFM"),
+        "gen" | "general" => Some(c"BANDGEN"),
+        "mw" => Some(c"BANDMW"),
+        "air" => Some(c"BANDAIR"),
         _ => None,
     }
 }
@@ -669,6 +648,50 @@ fn parse_band_select(band: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_band_has_its_hamlib_name() {
+        let names = [
+            ("2200m", "BAND2200M"),
+            ("600m", "BAND600M"),
+            ("160m", "BAND160M"),
+            ("80m", "BAND80M"),
+            ("60m", "BAND60M"),
+            ("40m", "BAND40M"),
+            ("30m", "BAND30M"),
+            ("20m", "BAND20M"),
+            ("17m", "BAND17M"),
+            ("15m", "BAND15M"),
+            ("12m", "BAND12M"),
+            ("10m", "BAND10M"),
+            ("6m", "BAND6M"),
+            ("4m", "BAND4M"),
+            ("2m", "BAND2M"),
+            ("1.25m", "BAND1_25M"),
+            ("125m", "BAND1_25M"),
+            ("70cm", "BAND70CM"),
+            ("33cm", "BAND33CM"),
+            ("23cm", "BAND23CM"),
+            ("13cm", "BAND13CM"),
+            ("9cm", "BAND9CM"),
+            ("5cm", "BAND5CM"),
+            ("3cm", "BAND3CM"),
+            ("WFM", "BANDWFM"),
+            ("gen", "BANDGEN"),
+            ("General", "BANDGEN"),
+            ("mw", "BANDMW"),
+            ("air", "BANDAIR"),
+            (" 20 m ", "BAND20M"),
+        ];
+        for (band, name) in names {
+            assert_eq!(
+                parse_band_select(band).map(|name| name.to_str().unwrap()),
+                Some(name),
+                "{band}"
+            );
+        }
+        assert_eq!(parse_band_select("11m"), None);
+    }
 
     #[test]
     fn hamlib_power_status_maps_to_on_or_off() {

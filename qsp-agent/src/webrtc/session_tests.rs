@@ -64,6 +64,17 @@ const QUIET: Duration = Duration::from_secs(1);
 
 const DUMMY_RIG_MODEL: u32 = 1;
 
+/// Logs the agent at every level, into nothing: the arguments of its logs are evaluated, as in a run.
+pub(crate) fn log_everything() {
+    static LOGS: OnceLock<()> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("qspd=trace"))
+            .with_writer(std::io::sink)
+            .try_init();
+    });
+}
+
 /// Hamlib has process-global state: tests using a transceiver run serially.
 pub(crate) async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
     static HAMLIB_TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
@@ -101,7 +112,11 @@ pub(crate) fn dummy_transceiver_configured(
     ))
     .expect("valid test configuration");
 
-    TransceiverManager::new(configuration).expect("dummy transceiver")
+    TransceiverManager::new(
+        configuration,
+        Arc::new(crate::hardware::transceiver::band::BandMemory::in_memory()),
+    )
+    .expect("dummy transceiver")
 }
 
 /// Starts an agent session (no ICE server) connected to a test client.
@@ -1437,7 +1452,11 @@ fn powered_rig(
         "#
     ))
     .unwrap();
-    let transceiver = crate::rig_resource(&configuration, IDLE_DELAY);
+    let transceiver = crate::rig_resource(
+        &configuration,
+        IDLE_DELAY,
+        Arc::new(crate::hardware::transceiver::band::BandMemory::in_memory()),
+    );
     let audio = OnDemand::new(
         "Test audio",
         || Ok(Box::new(AudioBroadcast::default()) as Box<dyn AudioSource>),

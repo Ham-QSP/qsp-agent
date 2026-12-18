@@ -120,6 +120,8 @@ serial_speed = "115200"
 - `agentLogLevel`: optional default log level. Allowed values: `Error`, `Warn`, `Info`, `Debug`, `Trace`
 - `pidFile`: optional PID file path. Default: `qsp-agent.pid`
 - `lockFile`: optional lock file path. Default: `qsp-agent.lock`
+- `stateDirectory`: optional folder where the agent keeps what it remembers between two runs, the band memory
+  (`band-memory.json`) for now. Default: the working directory, `/var/lib/qsp-agent` with the packaged systemd service
 
 #### `[signaling_server]`
 
@@ -161,6 +163,13 @@ default, with a warning in the log):
   client then gets an error. `0` closes it as soon as the last client leaves. Default: `180`
 - `autoPower`: powers the rig on when the first client connects and off, just before the connection closes, once the
   last client has been gone for `idleDelaySeconds`. `false` leaves the power of the rig alone. Default: `true`
+- `bandControl`: who changes the band when a client chooses one, or asks for the band up or down. `auto`: the rig,
+  through Hamlib, when Hamlib can do it with the model (the `BANDSELECT` parameter, the `BAND_UP` and `BAND_DOWN`
+  operations), otherwise the agent. `rig`: always the rig. `soft`: always the agent, which sets the last frequency,
+  mode and receive filter used on the band, or a default frequency and mode the first time (14.200 MHz USB on 20 m,
+  for instance); the band up and down go round the bands the rig receives. The agent remembers the last frequency,
+  mode and filter of each band in `band-memory.json`, in `stateDirectory`, written when the rig closes and when the
+  agent stops (SIGTERM, SIGINT). Default: `auto`
 
 #### `[transceiver.port]`
 

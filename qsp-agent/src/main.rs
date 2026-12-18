@@ -24,6 +24,7 @@ mod webrtc;
 use crate::audio::AudioSource;
 use crate::configuration::{Configuration, TracingLogLevel};
 use crate::hardware::audio_device::AudioSession;
+use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
 use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
@@ -106,11 +107,46 @@ fn main() {
         }
     };
 
-    // Only returns when the signaling server reports an error that retrying cannot fix. The lock file is
-    // released by the system when the process ends.
-    std::process::exit(irrecoverable_exit_status(
-        &runtime.block_on(start_server(config)),
-    ));
+    let band_memory = Arc::new(BandMemory::load(config.band_memory_file()));
+
+    // Returns when the signaling server reports an error that retrying cannot fix, or on SIGTERM or SIGINT. The
+    // lock file is released by the system when the process ends.
+    let stop = runtime.block_on(start_server(config, band_memory.clone()));
+    band_memory.save_and_log("the agent stops");
+    std::process::exit(match stop {
+        Stop::Irrecoverable(error) => irrecoverable_exit_status(&error),
+        Stop::Signal(name) => {
+            info!("{name} received: the agent stops");
+            0
+        }
+    });
+}
+
+/// Why the agent stops.
+enum Stop {
+    Irrecoverable(IrrecoverableError),
+    /// SIGTERM (systemctl stop) or SIGINT (Ctrl+C).
+    Signal(&'static str),
+}
+
+/// Listens to SIGTERM and SIGINT from the call on, and resolves with the name of the first one that comes; never
+/// resolves when they cannot be listened to.
+fn stop_signal() -> impl std::future::Future<Output = &'static str> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let signals = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    );
+    async move {
+        let (Ok(mut terminate), Ok(mut interrupt)) = signals else {
+            error!("Failed to listen to SIGTERM and SIGINT: the band memory is saved only when the rig closes");
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        }
+    }
 }
 
 /// Logs why the agent stops and returns the exit status of the process.
@@ -272,10 +308,13 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
 }
 
 /// The audio capture and the rig, which open for the first client and close a while after the last one has gone.
-fn on_demand_resources(config: &Configuration) -> (AudioResource, TransceiverResource) {
+fn on_demand_resources(
+    config: &Configuration,
+    band_memory: Arc<BandMemory>,
+) -> (AudioResource, TransceiverResource) {
     let rig_idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
     let audio_idle_delay = Duration::from_secs(config.transceiver.audio.idle_delay_seconds);
-    let transceiver = rig_resource(config, rig_idle_delay);
+    let transceiver = rig_resource(config, rig_idle_delay, band_memory);
     let audio_configuration = config.transceiver.audio.clone();
     let audio = OnDemand::new(
         "Audio capture",
@@ -286,14 +325,24 @@ fn on_demand_resources(config: &Configuration) -> (AudioResource, TransceiverRes
 }
 
 /// The rig: connected, and powered on with `autoPower`, for the first client; powered off, with `autoPower`, then
-/// disconnected `idle_delay` after the last one has gone. Connection and power follow one cycle.
-pub(crate) fn rig_resource(config: &Configuration, idle_delay: Duration) -> TransceiverResource {
+/// disconnected `idle_delay` after the last one has gone. Connection and power follow one cycle. The band memory
+/// is saved when the rig closes, the end of a session on the air, so that a crash or a power cut loses little.
+pub(crate) fn rig_resource(
+    config: &Configuration,
+    idle_delay: Duration,
+    band_memory: Arc<BandMemory>,
+) -> TransceiverResource {
     let rig_configuration = config.clone();
     let auto_power = config.transceiver.auto_power;
+    let rig_band_memory = band_memory.clone();
     OnDemand::with_stop(
         "Transceiver",
-        move || TransceiverManager::new(rig_configuration.clone()).map_err(|e| anyhow!(e.message)),
+        move || {
+            TransceiverManager::new(rig_configuration.clone(), rig_band_memory.clone())
+                .map_err(|e| anyhow!(e.message))
+        },
         move |manager: &Arc<TransceiverManager>| {
+            band_memory.save_and_log("the rig closes");
             if !auto_power {
                 return;
             }
@@ -310,8 +359,8 @@ pub(crate) fn rig_resource(config: &Configuration, idle_delay: Duration) -> Tran
     )
 }
 
-async fn start_server(config: Configuration) -> IrrecoverableError {
-    let (audio, transceiver) = on_demand_resources(&config);
+async fn start_server(config: Configuration, band_memory: Arc<BandMemory>) -> Stop {
+    let (audio, transceiver) = on_demand_resources(&config, band_memory);
     let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
         audio,
         transceiver,
@@ -321,9 +370,10 @@ async fn start_server(config: Configuration) -> IrrecoverableError {
     let signal_server_session =
         SignalingServerManager::new(config.clone(), webrtc_session_manager.clone());
 
-    signal_server_session
-        .start(config.signaling_server.url)
-        .await
+    tokio::select! {
+        error = signal_server_session.start(config.signaling_server.url) => Stop::Irrecoverable(error),
+        name = stop_signal() => Stop::Signal(name),
+    }
 }
 
 #[cfg(test)]
@@ -367,7 +417,7 @@ mod exit_status_tests {
 
 #[cfg(test)]
 mod resources_tests {
-    use super::on_demand_resources;
+    use super::{on_demand_resources, Arc, BandMemory};
     use crate::configuration::Configuration;
     use crate::webrtc::session_tests::hamlib_test_guard;
 
@@ -392,8 +442,10 @@ mod resources_tests {
     #[tokio::test]
     async fn nothing_is_open_until_a_client_needs_it_and_the_rig_opens_from_the_configuration() {
         let _guard = hamlib_test_guard().await;
-        let (audio, transceiver) =
-            on_demand_resources(&configuration("model = 1\nidleDelaySeconds = 0"));
+        let (audio, transceiver) = on_demand_resources(
+            &configuration("model = 1\nidleDelaySeconds = 0"),
+            Arc::new(BandMemory::in_memory()),
+        );
         assert!(!audio.is_open() && !transceiver.is_open());
 
         let lease = transceiver.acquire().expect("the dummy rig opens");
@@ -408,7 +460,31 @@ mod resources_tests {
 
     #[tokio::test]
     async fn a_rig_that_does_not_open_is_an_error_not_a_panic() {
-        let (_, transceiver) = on_demand_resources(&configuration("model = 99999"));
+        let (_, transceiver) = on_demand_resources(
+            &configuration("model = 99999"),
+            Arc::new(BandMemory::in_memory()),
+        );
         assert!(transceiver.acquire().is_err());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::stop_signal;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_signal_stops_the_agent() {
+        // Listened to before it is sent: the default action, which ends the process, no longer applies
+        let stop = stop_signal();
+        let status = std::process::Command::new("kill")
+            .args(["-INT", &std::process::id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(status.success());
+        let name = tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("the signal comes");
+        assert_eq!(name, "SIGINT");
     }
 }

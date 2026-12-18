@@ -7,7 +7,7 @@ use crate::hamlib_raw::{
     rig_debug_level_e_RIG_DEBUG_VERBOSE, rig_debug_level_e_RIG_DEBUG_WARN, rig_errcode_e_RIG_OK,
     rig_load_all_backends, rmode_t, vfo_op_t, RIG_CONF_END, RIG_MODE_NONE,
 };
-use crate::rig::{Rig, RigFunction, RigLevel, RigVfoOperation};
+use crate::rig::{Rig, RigFunction, RigLevel, RigVfoOperation, RIG_PARM_BANDSELECT};
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_int, c_long};
@@ -35,6 +35,8 @@ pub struct RigCaps {
     /// Whether the rig has a clock hamlib can read and set.
     pub clock: RigClockCaps,
     pub power: RigPowerCaps,
+    /// Whether hamlib can select a band on the rig (the BANDSELECT parameter).
+    pub band_select: bool,
 }
 
 /// Whether the rig can tell whether it is on, and be powered on or off.
@@ -371,6 +373,7 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
                 settable: (*caps).set_powerstat.is_some(),
             }
         },
+        band_select: unsafe { (*caps).has_set_parm & RIG_PARM_BANDSELECT != 0 },
     };
     rig
 }
