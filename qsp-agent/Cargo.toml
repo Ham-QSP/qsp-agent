@@ -14,6 +14,10 @@ path = "src/main.rs"
 tokio = { version= "1.52", features = [ "tracing", "signal", "macros"] }
 # TLS (wss://) with rustls and the certificates of the system (ca-certificates)
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# HTTPS (/agent-config) with rustls and the certificates of the system, no OpenSSL
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# The ring crypto provider, installed for reqwest (rustls-no-provider)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures = "0.3"
 futures-channel = "0.3"
 futures-util = "0.3"
