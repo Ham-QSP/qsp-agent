@@ -158,11 +158,9 @@ impl TransceiverManager {
             }
         })));
 
-        if let Some(level) = configuration.transceiver.hamlib_debug_level {
-            let debug_level = level.into();
-            debug!("Hamlib debug level: {}", level);
-            Hamlib::rig_set_debug(debug_level);
-        }
+        let level = configuration.transceiver.hamlib_debug_level;
+        debug!("Hamlib debug level: {}", level);
+        Hamlib::rig_set_debug(level.into());
 
         let force_polling = configuration.transceiver.force_polling;
         let sync_time = configuration.transceiver.sync_time;
