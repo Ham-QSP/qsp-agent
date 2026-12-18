@@ -29,7 +29,9 @@ pub struct AgentConfig {
 
 #[derive(Deserialize, Debug)]
 pub struct SignalingServerEntry {
-    pub url: String,
+    /// An entry without `url` is skipped (a value of another type is a decoding error).
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -40,6 +42,10 @@ pub enum AgentConfigError {
     Http(#[from] reqwest::Error),
     #[error("invalid /agent-config document")]
     InvalidJson(#[from] serde_json::Error),
+    #[error("the /agent-config document is larger than 64 KiB")]
+    TooLarge,
+    #[error("the /agent-config request was redirected from https to {0}: refusing to send the agent secret in clear")]
+    InsecureRedirect(String),
     #[error("/agent-config lists no usable signaling server")]
     NoSignalingServer,
 }
@@ -64,13 +70,17 @@ pub fn resolve_signaling_urls(
 ) -> Result<Vec<Url>, AgentConfigError> {
     let mut urls: Vec<Url> = Vec::new();
     for entry in &config.signaling_servers {
+        let Some(entry_url) = entry.url.as_deref() else {
+            warn!("Ignoring a signaling server entry without 'url'");
+            continue;
+        };
         // An absolute URL must already be ws/wss; a relative one takes the scheme of the base
         // (https -> wss, http -> ws).
-        let absolute = Url::parse(&entry.url).is_ok();
-        let mut url = match base.join(&entry.url) {
+        let absolute = Url::parse(entry_url).is_ok();
+        let mut url = match base.join(entry_url) {
             Ok(url) => url,
             Err(e) => {
-                warn!("Ignoring the signaling URL '{}': {}", entry.url, e);
+                warn!("Ignoring the signaling URL '{}': {}", entry_url, e);
                 continue;
             }
         };
@@ -81,13 +91,13 @@ pub fn resolve_signaling_urls(
             (_, other) => {
                 warn!(
                     "Ignoring the signaling URL '{}': scheme '{}'",
-                    entry.url, other
+                    entry_url, other
                 );
                 continue;
             }
         };
         if url.set_scheme(&scheme).is_err() {
-            warn!("Ignoring the signaling URL '{}'", entry.url);
+            warn!("Ignoring the signaling URL '{}'", entry_url);
             continue;
         }
         if urls.contains(&url) {
@@ -100,6 +110,14 @@ pub fn resolve_signaling_urls(
         return Err(AgentConfigError::NoSignalingServer);
     }
     Ok(urls)
+}
+
+/// Largest accepted `/agent-config` document.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Whether a request for `original` that ended at `final_url` went from https to something else.
+fn is_downgrade(original: &Url, final_url: &Url) -> bool {
+    original.scheme() == "https" && final_url.scheme() != "https"
 }
 
 /// Timeout of each HTTP request.
@@ -137,14 +155,32 @@ pub async fn fetch_signaling_urls(
     server_url: &Url,
 ) -> Result<Vec<Url>, AgentConfigError> {
     let response = client.get(agent_config_url(server_url)).send().await?;
+    if is_downgrade(server_url, response.url()) {
+        return Err(AgentConfigError::InsecureRedirect(
+            response.url().to_string(),
+        ));
+    }
     let status = response.status();
     if !status.is_success() {
         return Err(AgentConfigError::Status(status.as_u16()));
     }
     // The final URL, after the redirections, is the base of the relative URLs
     let base = response.url().clone();
-    let body = response.text().await?;
-    let config: AgentConfig = serde_json::from_str(&body)?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(AgentConfigError::TooLarge);
+    }
+    let mut response = response;
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(AgentConfigError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let config: AgentConfig = serde_json::from_slice(&body)?;
     resolve_signaling_urls(&config, &base)
 }
 
@@ -406,5 +442,78 @@ mod tests {
         assert!(fetch_signaling_urls(&http_client().unwrap(), &server)
             .await
             .is_ok());
+    }
+
+    fn raw(headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n{body}")
+    }
+
+    fn padded(len: usize) -> String {
+        // valid JSON of exactly `len` bytes
+        let head = r#"{"signaling-server":[{"url":"/s"}],"pad":""#;
+        let tail = r#""}"#;
+        format!("{head}{}{tail}", "a".repeat(len - head.len() - tail.len()))
+    }
+
+    #[tokio::test]
+    async fn a_document_just_under_the_limit_is_accepted() {
+        let body = padded(MAX_RESPONSE_BYTES);
+        let with_length = start_http(vec![(
+            "/agent-config",
+            raw(&format!("Content-Length: {}\r\n", body.len()), &body),
+        )])
+        .await;
+        assert!(fetch_signaling_urls(&http_client().unwrap(), &with_length)
+            .await
+            .is_ok());
+        let without_length = start_http(vec![("/agent-config", raw("", &body))]).await;
+        assert!(
+            fetch_signaling_urls(&http_client().unwrap(), &without_length)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_over_the_limit_is_refused() {
+        let body = padded(MAX_RESPONSE_BYTES + 1);
+        let with_length = start_http(vec![(
+            "/agent-config",
+            raw(&format!("Content-Length: {}\r\n", body.len()), &body),
+        )])
+        .await;
+        let result = fetch_signaling_urls(&http_client().unwrap(), &with_length).await;
+        assert!(matches!(result, Err(AgentConfigError::TooLarge)));
+        let without_length = start_http(vec![("/agent-config", raw("", &body))]).await;
+        let result = fetch_signaling_urls(&http_client().unwrap(), &without_length).await;
+        assert!(matches!(result, Err(AgentConfigError::TooLarge)));
+    }
+
+    #[test]
+    fn only_an_https_to_non_https_redirect_is_a_downgrade() {
+        let d = |a, b| is_downgrade(&url(a), &url(b));
+        assert!(d("https://a/x", "http://b/x"));
+        assert!(!d("https://a/x", "https://b/x"));
+        assert!(!d("http://a/x", "http://b/x"));
+        assert!(!d("http://a/x", "https://b/x"));
+    }
+
+    #[test]
+    fn an_entry_without_url_is_skipped() {
+        assert_eq!(
+            resolve(
+                r#"{"signaling-server": [{"weight":2},{"url":"/signaling/server/session"}]}"#,
+                "https://qspradio.top/agent-config"
+            )
+            .unwrap(),
+            vec!["wss://qspradio.top/signaling/server/session"]
+        );
+        assert!(matches!(
+            resolve(
+                r#"{"signaling-server": [{"weight":2}]}"#,
+                "https://qspradio.top/agent-config"
+            ),
+            Err(AgentConfigError::NoSignalingServer)
+        ));
     }
 }

@@ -224,6 +224,16 @@ fn classify_frame(message: Message) -> Incoming {
     }
 }
 
+/// Most signaling servers the agent connects to.
+const MAX_SIGNALING_SERVERS: usize = 16;
+
+/// Keeps the first `MAX_SIGNALING_SERVERS` URLs; also returns how many were ignored.
+fn cap_signaling_urls(mut urls: Vec<Url>) -> (Vec<Url>, usize) {
+    let ignored = urls.len().saturating_sub(MAX_SIGNALING_SERVERS);
+    urls.truncate(MAX_SIGNALING_SERVERS);
+    (urls, ignored)
+}
+
 /// Waits for the first connection task to end and returns its irrecoverable error. A task that panicked
 /// makes the agent panic too, and so exit non-zero, as it did when `start` ran in `block_on`: systemd
 /// (Restart=on-failure) then starts it again. The same goes for an empty set, which would otherwise leave
@@ -323,7 +333,13 @@ impl SignalingServerManager {
     /// them, each one independently of the others. Returns when any of them reports an irrecoverable error: the
     /// agent must then stop.
     pub async fn run(self, server_url: Url) -> IrrecoverableError {
-        let urls = self.discover(&server_url).await;
+        let (urls, ignored) = cap_signaling_urls(self.discover(&server_url).await);
+        if ignored > 0 {
+            warn!(
+                "/agent-config lists too many signaling servers: ignoring the last {} (keeping {})",
+                ignored, MAX_SIGNALING_SERVERS
+            );
+        }
         info!(
             "Signaling servers: {}",
             urls.iter().map(Url::as_str).collect::<Vec<_>>().join(", ")
@@ -1373,5 +1389,32 @@ mod keepalive_tests {
             none.jittered(Duration::from_secs(60), 0.3),
             Duration::from_secs(60)
         );
+    }
+}
+
+#[cfg(test)]
+mod server_cap_tests {
+    use super::{cap_signaling_urls, MAX_SIGNALING_SERVERS};
+    use url::Url;
+
+    fn urls(n: usize) -> Vec<Url> {
+        (0..n)
+            .map(|i| Url::parse(&format!("wss://h{i}.example/s")).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn at_most_the_first_sixteen_urls_are_kept() {
+        let (kept, ignored) = cap_signaling_urls(urls(20));
+        assert_eq!(MAX_SIGNALING_SERVERS, 16);
+        assert_eq!(kept, urls(16));
+        assert_eq!(ignored, 4);
+    }
+
+    #[test]
+    fn three_urls_are_unchanged() {
+        let (kept, ignored) = cap_signaling_urls(urls(3));
+        assert_eq!(kept, urls(3));
+        assert_eq!(ignored, 0);
     }
 }
