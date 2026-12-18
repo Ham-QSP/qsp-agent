@@ -29,6 +29,10 @@ pub struct Configuration {
     pub pid_file: PathBuf,
     #[serde(rename = "lockFile", default = "default_lock_file")]
     pub lock_file: PathBuf,
+    /// Where the agent keeps what it remembers between two runs; the working directory when absent (the
+    /// StateDirectory of systemd, /var/lib/qsp-agent).
+    #[serde(rename = "stateDirectory", default)]
+    pub state_directory: Option<PathBuf>,
     pub signaling_server: SignalingServer,
     pub transceiver: Transceiver,
 }
@@ -115,6 +119,43 @@ pub struct Transceiver {
     /// Powers the rig on when the first client connects and off once the last one has been gone for the idle delay.
     #[serde(rename = "autoPower", default = "default_auto_power")]
     pub auto_power: bool,
+    /// Who changes the band: the rig, through hamlib, or the agent, by setting the frequency and the mode.
+    #[serde(rename = "bandControl", default)]
+    pub band_control: BandControl,
+}
+
+/// Who changes the band, for the choice of a band and for the band up and down.
+#[derive(Deserialize, Debug, Clone, Copy, Default, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum BandControl {
+    /// The rig when hamlib can do it with the model, otherwise the agent.
+    #[default]
+    Auto,
+    /// Always the rig, through hamlib.
+    Rig,
+    /// Always the agent: the last frequency and mode of the band, or a default one.
+    Soft,
+}
+
+impl BandControl {
+    /// Whether the rig changes the band, when hamlib `rig_can` do it with the model.
+    pub fn uses_rig(self, rig_can: bool) -> bool {
+        match self {
+            Self::Auto => rig_can,
+            Self::Rig => true,
+            Self::Soft => false,
+        }
+    }
+}
+
+impl Configuration {
+    /// The file of the band memory, in the state directory.
+    pub fn band_memory_file(&self) -> PathBuf {
+        self.state_directory
+            .clone()
+            .unwrap_or_default()
+            .join(crate::hardware::transceiver::band::BAND_MEMORY_FILE)
+    }
 }
 
 fn default_idle_delay_seconds() -> u64 {
@@ -244,5 +285,58 @@ mod tests {
     fn auto_power_is_on_unless_the_configuration_turns_it_off() {
         assert!(transceiver("").auto_power);
         assert!(!transceiver("autoPower = false").auto_power);
+    }
+
+    #[test]
+    fn the_band_control_is_auto_unless_the_configuration_sets_it() {
+        assert_eq!(transceiver("").band_control, BandControl::Auto);
+        assert_eq!(
+            transceiver("bandControl = \"rig\"").band_control,
+            BandControl::Rig
+        );
+        assert_eq!(
+            transceiver("bandControl = \"soft\"").band_control,
+            BandControl::Soft
+        );
+        assert!(toml::from_str::<Transceiver>("model = 1\nbandControl = \"other\"").is_err());
+    }
+
+    #[test]
+    fn auto_uses_the_rig_only_when_hamlib_can() {
+        assert!(BandControl::Auto.uses_rig(true));
+        assert!(!BandControl::Auto.uses_rig(false));
+        assert!(BandControl::Rig.uses_rig(false));
+        assert!(!BandControl::Soft.uses_rig(true));
+    }
+
+    fn configuration(extra: &str) -> Configuration {
+        toml::from_str(&format!(
+            r#"
+            name = "test"
+            description = "test"
+            {extra}
+
+            [signaling_server]
+            url = "ws://localhost:1"
+            agentId = "test"
+            agentSecret = "test"
+
+            [transceiver]
+            model = 1
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_band_memory_is_in_the_working_directory_unless_a_state_directory_is_set() {
+        assert_eq!(
+            configuration("").band_memory_file(),
+            PathBuf::from("band-memory.json")
+        );
+        assert_eq!(
+            configuration("stateDirectory = \"/var/lib/qsp-agent\"").band_memory_file(),
+            PathBuf::from("/var/lib/qsp-agent/band-memory.json")
+        );
     }
 }

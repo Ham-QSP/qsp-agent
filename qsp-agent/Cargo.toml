@@ -10,7 +10,8 @@ name = "qspd"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { version= "1.52", features = [ "tracing"] }
+# signal: SIGTERM and SIGINT, to save what the agent remembers before it stops; macros: tokio::select!
+tokio = { version= "1.52", features = [ "tracing", "signal", "macros"] }
 # TLS (wss://) with rustls and the certificates of the system (ca-certificates)
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 futures = "0.3"

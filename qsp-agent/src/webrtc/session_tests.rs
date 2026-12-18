@@ -101,7 +101,11 @@ pub(crate) fn dummy_transceiver_configured(
     ))
     .expect("valid test configuration");
 
-    TransceiverManager::new(configuration).expect("dummy transceiver")
+    TransceiverManager::new(
+        configuration,
+        Arc::new(crate::hardware::transceiver::band::BandMemory::in_memory()),
+    )
+    .expect("dummy transceiver")
 }
 
 /// Starts an agent session (no ICE server) connected to a test client.
@@ -1437,7 +1441,11 @@ fn powered_rig(
         "#
     ))
     .unwrap();
-    let transceiver = crate::rig_resource(&configuration, IDLE_DELAY);
+    let transceiver = crate::rig_resource(
+        &configuration,
+        IDLE_DELAY,
+        Arc::new(crate::hardware::transceiver::band::BandMemory::in_memory()),
+    );
     let audio = OnDemand::new(
         "Test audio",
         || Ok(Box::new(AudioBroadcast::default()) as Box<dyn AudioSource>),

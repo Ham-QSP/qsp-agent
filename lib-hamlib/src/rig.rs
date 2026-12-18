@@ -78,7 +78,7 @@ fn rig_power_from_hamlib(status: powerstat_t) -> Option<RigPower> {
 }
 
 const RIG_VFO_CURR: u32 = 1 << 29;
-const RIG_PARM_BANDSELECT: u64 = 1024;
+pub(crate) const RIG_PARM_BANDSELECT: u64 = 1024;
 pub struct Rig {
     pub(crate) rig: *mut RIG,
     /// Boxed twice so that hamlib holds a thin pointer to it, which stays put while the rig lives.
