@@ -165,11 +165,11 @@ default, with a warning in the log):
   last client has been gone for `idleDelaySeconds`. `false` leaves the power of the rig alone. Default: `true`
 - `bandControl`: who changes the band when a client chooses one, or asks for the band up or down. `auto`: the rig,
   through Hamlib, when Hamlib can do it with the model (the `BANDSELECT` parameter, the `BAND_UP` and `BAND_DOWN`
-  operations), otherwise the agent. `rig`: always the rig. `soft`: always the agent, which sets the last frequency
-  and mode used on the band, or a default one the first time (14.200 MHz USB on 20 m, for instance); the band up and
-  down go round the bands the rig receives. The agent remembers the last frequency and mode of each band in
-  `band-memory.json`, in `stateDirectory`, written when the rig closes and when the agent stops (SIGTERM, SIGINT).
-  Default: `auto`
+  operations), otherwise the agent. `rig`: always the rig. `soft`: always the agent, which sets the last frequency,
+  mode and receive filter used on the band, or a default frequency and mode the first time (14.200 MHz USB on 20 m,
+  for instance); the band up and down go round the bands the rig receives. The agent remembers the last frequency,
+  mode and filter of each band in `band-memory.json`, in `stateDirectory`, written when the rig closes and when the
+  agent stops (SIGTERM, SIGINT). Default: `auto`
 
 #### `[transceiver.port]`
 

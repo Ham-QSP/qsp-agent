@@ -17,7 +17,7 @@ pidFile = "/run/qsp-agent/qsp-agent.pid"
 lockFile = "/run/qsp-agent/qsp-agent.lock"
 
 # Folder where the agent keeps what it remembers between two runs (the last
-# frequency and mode of each band). Default: the working directory, which the
+# frequency, mode and filter of each band). Default: the working directory, which the
 # packaged systemd service sets to /var/lib/qsp-agent.
 #stateDirectory = "/var/lib/qsp-agent"
 
@@ -101,8 +101,8 @@ syncTime = true
 # Who changes the band, when a band is chosen or with the band up and down:
 # - "auto": the rig when Hamlib can do it with this model, otherwise the agent
 # - "rig": always the rig, through Hamlib
-# - "soft": always the agent, which sets the last frequency and mode used on
-#   the band (or a default one the first time). Useful for a rig Hamlib cannot
+# - "soft": always the agent, which sets the last frequency, mode and filter
+#   used on the band (or a default frequency and mode the first time). Useful for a rig Hamlib cannot
 #   switch from band to band, like the IC-7300.
 #bandControl = "auto"
 

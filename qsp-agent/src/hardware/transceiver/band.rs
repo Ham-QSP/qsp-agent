@@ -161,6 +161,8 @@ pub fn mode_offered_at(
 pub struct BandSetting {
     pub frequency_hz: u64,
     pub mode: TransceiverMode,
+    /// The width of the receive filter, when the rig gives it.
+    pub filter_width_hz: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -169,10 +171,13 @@ struct BandMemoryFile {
     bands: BTreeMap<String, StoredSetting>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct StoredSetting {
     frequency: u64,
     mode: String,
+    /// In Hz; absent from a file written before it was kept, and for a rig that gives no width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter: Option<u32>,
 }
 
 struct Memory {
@@ -236,19 +241,22 @@ impl BandMemory {
     }
 
     /// Remembers where the rig is, on the band of the frequency; nothing outside the amateur bands.
-    pub fn remember(&self, frequency_hz: u64, mode: Option<TransceiverMode>) {
+    pub fn remember(
+        &self,
+        frequency_hz: u64,
+        mode: Option<TransceiverMode>,
+        filter_width_hz: Option<u32>,
+    ) {
         let (Some(plan), Some(mode)) = (band_at(frequency_hz), mode) else {
             return;
         };
         let setting = StoredSetting {
             frequency: frequency_hz,
             mode: mode.as_hamlib_name().to_string(),
+            filter: filter_width_hz,
         };
         let mut memory = self.memory.lock().unwrap();
-        let known = memory.bands.get(plan.name);
-        if known
-            .is_some_and(|known| known.frequency == setting.frequency && known.mode == setting.mode)
-        {
+        if memory.bands.get(plan.name) == Some(&setting) {
             return;
         }
         memory.bands.insert(plan.name.to_string(), setting);
@@ -266,6 +274,7 @@ impl BandMemory {
             BandSetting {
                 frequency_hz: stored.frequency,
                 mode,
+                filter_width_hz: stored.filter,
             },
         )
     }
@@ -404,15 +413,16 @@ mod tests {
     #[test]
     fn the_memory_keeps_the_last_frequency_and_mode_of_each_band() {
         let memory = BandMemory::in_memory();
-        memory.remember(14_074_000, Some(RigMode::Pktusb));
-        memory.remember(14_200_000, Some(RigMode::Usb));
-        memory.remember(9_500_000, Some(RigMode::Am));
-        memory.remember(7_100_000, None);
+        memory.remember(14_074_000, Some(RigMode::Pktusb), Some(3_000));
+        memory.remember(14_200_000, Some(RigMode::Usb), Some(2_400));
+        memory.remember(9_500_000, Some(RigMode::Am), Some(6_000));
+        memory.remember(7_100_000, None, None);
         assert_eq!(
             memory.recall(TransceiverBand::Band20m),
             Some(BandSetting {
                 frequency_hz: 14_200_000,
-                mode: RigMode::Usb
+                mode: RigMode::Usb,
+                filter_width_hz: Some(2_400),
             })
         );
         assert_eq!(memory.recall(TransceiverBand::Band40m), None);
@@ -423,7 +433,8 @@ mod tests {
         let path = temporary_path("band-memory");
         let _ = fs::remove_file(&path);
         let memory = BandMemory::load(path.clone());
-        memory.remember(7_074_000, Some(RigMode::Pktusb));
+        memory.remember(7_074_000, Some(RigMode::Pktusb), Some(3_000));
+        memory.remember(14_074_000, Some(RigMode::Pktusb), None);
         assert!(memory.save().unwrap());
 
         let read = BandMemory::load(path.clone());
@@ -431,12 +442,37 @@ mod tests {
             read.recall(TransceiverBand::Band40m),
             Some(BandSetting {
                 frequency_hz: 7_074_000,
-                mode: RigMode::Pktusb
+                mode: RigMode::Pktusb,
+                filter_width_hz: Some(3_000),
             })
+        );
+        assert_eq!(
+            read.recall(TransceiverBand::Band20m)
+                .unwrap()
+                .filter_width_hz,
+            None
         );
         let mut temporary = path.as_os_str().to_owned();
         temporary.push(".tmp");
         assert!(!PathBuf::from(temporary).exists());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_file_without_the_filters_is_still_read() {
+        let path = temporary_path("band-memory-without-filters");
+        fs::write(
+            &path,
+            r#"{"version":1,"bands":{"20m":{"frequency":14074000,"mode":"PKTUSB"}}}"#,
+        )
+        .unwrap();
+        let setting = BandMemory::load(path.clone())
+            .recall(TransceiverBand::Band20m)
+            .unwrap();
+        assert_eq!(
+            (setting.frequency_hz, setting.filter_width_hz),
+            (14_074_000, None)
+        );
         let _ = fs::remove_file(&path);
     }
 

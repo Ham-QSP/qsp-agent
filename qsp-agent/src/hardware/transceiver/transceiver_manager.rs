@@ -319,8 +319,11 @@ impl TransceiverManager {
         if let Some(polled) = frequency_and_mode {
             updated |=
                 self.apply_polled_frequency_and_mode(&mut state, polled, events_before, read_at_ms);
-            self.band_memory
-                .remember(state.main_vfo_freq, state.main_vfo_mode);
+            self.band_memory.remember(
+                state.main_vfo_freq,
+                state.main_vfo_mode,
+                state.main_vfo_filter_width_hz,
+            );
         }
         for (level, value) in levels {
             if state.levels.insert(level, value) != Some(value) {
@@ -550,8 +553,11 @@ impl TransceiverManager {
                     }
                 }
             }
-            self.band_memory
-                .remember(state.main_vfo_freq, state.main_vfo_mode);
+            self.band_memory.remember(
+                state.main_vfo_freq,
+                state.main_vfo_mode,
+                state.main_vfo_filter_width_hz,
+            );
         }
         for parameter in updates {
             self.send_state_update(TransceiverStateMessage {
@@ -978,16 +984,28 @@ impl TransceiverManager {
         let setting = self.band_memory.recall(band).unwrap_or(BandSetting {
             frequency_hz: plan.default_frequency_hz,
             mode: plan.default_mode,
+            filter_width_hz: None,
         });
         info!(
-            "Band {} by the agent: {} Hz, {}",
+            "Band {} by the agent: {} Hz, {}, filter {:?} Hz",
             plan.name,
             setting.frequency_hz,
-            setting.mode.as_hamlib_name()
+            setting.mode.as_hamlib_name(),
+            setting.filter_width_hz
         );
         self.rig().set_freq(0, setting.frequency_hz as f64);
-        if mode_offered_at(&ranges, setting.frequency_hz, setting.mode) {
-            self.set_mode(0, setting.mode)?;
+        if !mode_offered_at(&ranges, setting.frequency_hz, setting.mode) {
+            return Ok(());
+        }
+        self.set_mode(0, setting.mode)?;
+        // After the mode, which takes the normal width of the rig; a width the mode no longer offers is left out
+        if let Some(width_hz) = setting.filter_width_hz {
+            if let Err(error) = self.set_filter_width(0, width_hz) {
+                warn!(
+                    "Filter of {width_hz} Hz not set on {}: {}",
+                    plan.name, error.message
+                );
+            }
         }
         Ok(())
     }
@@ -1515,6 +1533,23 @@ mod tests {
             rig_frequency_and_mode(&transceiver),
             (7_030_000, "CW".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn a_band_comes_back_to_its_last_filter_too() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_changing_bands_itself().await;
+        transceiver.set_band(TransceiverBand::Band40m).unwrap();
+        transceiver.set_mode(0, RigMode::Cw).unwrap();
+        transceiver.set_filter_width(0, 500).unwrap();
+        transceiver.full_state_update().unwrap();
+
+        transceiver.set_band(TransceiverBand::Band20m).unwrap();
+        transceiver.full_state_update().unwrap();
+        transceiver.set_band(TransceiverBand::Band40m).unwrap();
+
+        let (mode, width) = transceiver.rig().get_mode_and_width(0).unwrap();
+        assert_eq!((mode.as_str(), width), ("CW", 500));
     }
 
     #[tokio::test]
