@@ -59,7 +59,7 @@ agentSecret = "AGENT_SECRET_CONNECTION_KEY_SET_IN_THE_SINAGLING_SERVER"
 model = 1
 
 # Hamlib log level.
-# Allowed values: `None`, `Bug`, `Err`, `Warn`, `Verbose`, `Trace`, `Cache`
+# Allowed values: `None`, `Bug`, `Err`, `Warn`, `Verbose`, `Trace`, `Cache`. Default: `Warn`
 #hamlibDebugLevel = "Warn"
 
 # Transceiver polling interval in milliseconds

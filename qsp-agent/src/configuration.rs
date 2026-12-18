@@ -92,8 +92,8 @@ pub struct SignalingServer {
 pub struct Transceiver {
     #[serde(rename = "model")]
     pub rig_model: u32,
-    #[serde(rename = "hamlibDebugLevel", default)]
-    pub hamlib_debug_level: Option<HamlibDebugLevel>,
+    #[serde(rename = "hamlibDebugLevel", default = "default_hamlib_debug_level")]
+    pub hamlib_debug_level: HamlibDebugLevel,
     #[serde(
         rename = "statePollingInterval",
         default = "default_state_polling_interval_ms"
@@ -180,7 +180,11 @@ impl Display for TracingLogLevel {
     }
 }
 
-#[derive(Deserialize, Debug, Clone, Copy)]
+fn default_hamlib_debug_level() -> HamlibDebugLevel {
+    HamlibDebugLevel::Warn
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HamlibDebugLevel {
     None,
     Bug,
@@ -237,6 +241,15 @@ mod tests {
                 .audio
                 .idle_delay_seconds,
             30
+        );
+    }
+
+    #[test]
+    fn hamlib_logs_its_warnings_unless_the_configuration_sets_another_level() {
+        assert_eq!(transceiver("").hamlib_debug_level, HamlibDebugLevel::Warn);
+        assert_eq!(
+            transceiver("hamlibDebugLevel = \"Trace\"").hamlib_debug_level,
+            HamlibDebugLevel::Trace
         );
     }
 
