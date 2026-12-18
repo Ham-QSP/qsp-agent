@@ -107,18 +107,24 @@ jobs:
           path: coverage-html/html
           if-no-files-found: error
 
+  # Each package is built on a runner of its own architecture: the arm64 one took 40 to 53 minutes under QEMU, against
+  # 3 for the amd64 one. A manual run builds the packages without publishing them (the release job does not run).
   package-deb:
     needs: build-and-test
-    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/release'
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/release' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - architecture: amd64
             platform: linux/amd64
+            runner: ubuntu-latest
           - architecture: arm64
             platform: linux/arm64
+            runner: ubuntu-24.04-arm
+# armhf (32 bits) is not built natively: the arm64 runners do not run 32-bit code as far as we know, so it would need
+# QEMU again (docker/setup-qemu-action) or a cross-compilation.
 #          - architecture: armhf
 #            platform: linux/arm/v7
 
@@ -139,9 +145,6 @@ jobs:
           fi
 
           echo "version_override=${version_override}" >> "${GITHUB_OUTPUT}"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
