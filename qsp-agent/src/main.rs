@@ -129,19 +129,23 @@ enum Stop {
     Signal(&'static str),
 }
 
-/// Waits for SIGTERM or SIGINT; never returns when they cannot be listened to.
-async fn stop_signal() -> &'static str {
+/// Listens to SIGTERM and SIGINT from the call on, and resolves with the name of the first one that comes; never
+/// resolves when they cannot be listened to.
+fn stop_signal() -> impl std::future::Future<Output = &'static str> {
     use tokio::signal::unix::{signal, SignalKind};
-    let (Ok(mut terminate), Ok(mut interrupt)) = (
+    let signals = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
-    ) else {
-        error!("Failed to listen to SIGTERM and SIGINT: the band memory is saved only when the rig closes");
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = terminate.recv() => "SIGTERM",
-        _ = interrupt.recv() => "SIGINT",
+    );
+    async move {
+        let (Ok(mut terminate), Ok(mut interrupt)) = signals else {
+            error!("Failed to listen to SIGTERM and SIGINT: the band memory is saved only when the rig closes");
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        }
     }
 }
 
@@ -461,5 +465,26 @@ mod resources_tests {
             Arc::new(BandMemory::in_memory()),
         );
         assert!(transceiver.acquire().is_err());
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::stop_signal;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_signal_stops_the_agent() {
+        // Listened to before it is sent: the default action, which ends the process, no longer applies
+        let stop = stop_signal();
+        let status = std::process::Command::new("kill")
+            .args(["-INT", &std::process::id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(status.success());
+        let name = tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("the signal comes");
+        assert_eq!(name, "SIGINT");
     }
 }

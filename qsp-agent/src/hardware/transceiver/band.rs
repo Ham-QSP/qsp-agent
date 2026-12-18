@@ -333,6 +333,7 @@ fn write_replacing(path: &Path, contents: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webrtc::session_tests::log_everything;
 
     fn range(lower: u64, upper: u64, modes: &[RigMode]) -> RigFrequencyRange {
         RigFrequencyRange {
@@ -352,6 +353,22 @@ mod tests {
 
     fn temporary_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("qspd-{name}-{}.json", std::process::id()))
+    }
+
+    #[test]
+    fn a_plan_holds_what_it_is_given() {
+        let plan = plan(
+            TransceiverBand::Band20m,
+            "20m",
+            14_000_000,
+            14_350_000,
+            14_074_000,
+            RigMode::Pktusb,
+        );
+        assert_eq!(
+            (plan.name, plan.default_frequency_hz, plan.default_mode),
+            ("20m", 14_074_000, RigMode::Pktusb)
+        );
     }
 
     #[test]
@@ -474,6 +491,40 @@ mod tests {
             (14_074_000, None)
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_memory_that_cannot_be_read_or_written_is_logged_and_left_alone() {
+        log_everything();
+        // A directory in place of the file: it can be neither read nor replaced
+        let path = temporary_path("band-memory-directory");
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        let memory = BandMemory::load(path.clone());
+        assert_eq!(memory.recall(TransceiverBand::Band20m), None);
+
+        memory.remember(14_074_000, Some(RigMode::Pktusb), None);
+        assert!(memory.save().is_err());
+        memory.save_and_log("a test");
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        assert!(!PathBuf::from(temporary).exists());
+        assert!(path.is_dir());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_save_is_logged() {
+        log_everything();
+        let path = temporary_path("band-memory-logged");
+        let _ = fs::remove_file(&path);
+        let memory = BandMemory::load(path.clone());
+        memory.save_and_log("unchanged");
+        memory.remember(7_074_000, Some(RigMode::Pktusb), None);
+        memory.save_and_log("changed");
+        assert!(path.exists());
+        let _ = fs::remove_file(&path);
+        BandMemory::in_memory().save_and_log("kept nowhere");
     }
 
     #[test]

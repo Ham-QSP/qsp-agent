@@ -1029,7 +1029,9 @@ impl From<ConfigHamlibDebugLevel> for RigDebugLevel {
 mod tests {
     use super::*;
     use crate::hardware::transceiver::band;
-    use crate::webrtc::session_tests::{dummy_transceiver_configured, hamlib_test_guard};
+    use crate::webrtc::session_tests::{
+        dummy_transceiver_configured, hamlib_test_guard, log_everything,
+    };
     use hamlib::hamlib::RigMode;
     use std::time::Duration;
 
@@ -1474,8 +1476,12 @@ mod tests {
         TransceiverManager::on_hamlib_event(&Weak::new(), frequency(1.0));
     }
 
+    /// The VFO the tests use.
+    const VFO: u32 = 0;
+
     /// The dummy rig, its bands changed by the agent, polled once at its start.
     async fn transceiver_changing_bands_itself() -> Arc<TransceiverManager> {
+        log_everything();
         let transceiver = dummy_transceiver_configured(3_600_000, "bandControl = \"soft\"");
         while transceiver.state.lock().unwrap().main_vfo_mode.is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1494,9 +1500,39 @@ mod tests {
     #[tokio::test]
     async fn the_dummy_rig_changes_bands_itself_in_auto() {
         let _guard = hamlib_test_guard().await;
+        log_everything();
         let transceiver = transceiver_polled_once().await;
         assert!(transceiver.rig_selects_bands());
         assert!(transceiver.rig_steps_bands());
+
+        // Through hamlib: the agent does not set a frequency of its own. The dummy rig takes BANDSELECT, a string,
+        // and lists the band up and down but answers that it has not implemented them
+        let before = rig_frequency_and_mode(&transceiver);
+        transceiver.set_band(TransceiverBand::Band70cm).unwrap();
+        let not_implemented = |result: Result<(), IOError>| {
+            assert!(result
+                .unwrap_err()
+                .message
+                .contains("Feature not implemented"))
+        };
+        not_implemented(transceiver.vfo_operation(VFO, RigVfoOperation::BandUp));
+        not_implemented(transceiver.vfo_operation(VFO, RigVfoOperation::BandDown));
+        assert_eq!(rig_frequency_and_mode(&transceiver), before);
+    }
+
+    #[tokio::test]
+    async fn a_filter_the_mode_no_longer_offers_is_left_out() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_changing_bands_itself().await;
+        transceiver
+            .band_memory
+            .remember(7_030_000, Some(RigMode::Cw), Some(9_999));
+
+        transceiver.set_band(TransceiverBand::Band40m).unwrap();
+        assert_eq!(
+            rig_frequency_and_mode(&transceiver),
+            (7_030_000, "CW".to_string())
+        );
     }
 
     #[tokio::test]
@@ -1518,7 +1554,7 @@ mod tests {
         let transceiver = transceiver_changing_bands_itself().await;
         transceiver.set_band(TransceiverBand::Band40m).unwrap();
         transceiver.rig().set_freq(0, 7_030_000.0);
-        transceiver.set_mode(0, RigMode::Cw).unwrap();
+        transceiver.set_mode(VFO, RigMode::Cw).unwrap();
         transceiver.full_state_update().unwrap();
 
         transceiver.set_band(TransceiverBand::Band20m).unwrap();
@@ -1540,8 +1576,8 @@ mod tests {
         let _guard = hamlib_test_guard().await;
         let transceiver = transceiver_changing_bands_itself().await;
         transceiver.set_band(TransceiverBand::Band40m).unwrap();
-        transceiver.set_mode(0, RigMode::Cw).unwrap();
-        transceiver.set_filter_width(0, 500).unwrap();
+        transceiver.set_mode(VFO, RigMode::Cw).unwrap();
+        transceiver.set_filter_width(VFO, 500).unwrap();
         transceiver.full_state_update().unwrap();
 
         transceiver.set_band(TransceiverBand::Band20m).unwrap();
