@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use flume::Receiver;
 use prost::Message;
 use qsp_proto_files::qsp::message::v1::AgentControlMessage;
 use rtc::media::Sample;
@@ -39,9 +38,8 @@ use webrtc::peer_connection::{
     RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
 };
 
-use crate::audio::AudioEncodedFrame;
-use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::webrtc::command_session::CommandSession;
+use crate::webrtc::session_resources::SessionResourcesView;
 
 /// Upper bound of the ICE gathering before the answer is returned.
 const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,6 +53,8 @@ pub struct WebrtcSession {
     connected: Arc<AtomicBool>,
     /// Signalled when the peer connection is over (failed or closed) or the session is dropped.
     ended: Arc<Notify>,
+    /// Stopped with the session, also while it waits for an audio capture.
+    audio_sender: Option<tokio::task::AbortHandle>,
     /// What the session uses (the audio capture, the rig): it stays open as long as the session lives.
     resources: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -70,7 +70,7 @@ struct SessionEventHandler {
     /// Signalled when the peer connection fails or is closed.
     ended: Arc<Notify>,
     command_session_store: Arc<Mutex<Option<CommandSession>>>,
-    transceiver_manager: Arc<TransceiverManager>,
+    resources: SessionResourcesView,
 }
 
 #[async_trait::async_trait]
@@ -110,7 +110,7 @@ impl PeerConnectionEventHandler for SessionEventHandler {
         let d_id = data_channel.id();
         *self.command_session_store.lock().unwrap() = Some(CommandSession::new(
             data_channel.clone(),
-            self.transceiver_manager.clone(),
+            self.resources.clone(),
         ));
         let command_session = Arc::clone(&self.command_session_store);
 
@@ -128,6 +128,8 @@ impl PeerConnectionEventHandler for SessionEventHandler {
                         }
                         DataChannelEvent::OnClose => {
                             debug!("Data channel closed");
+                            // Stops what the command session sends
+                            command_session.lock().unwrap().take();
                             break;
                         }
                         // Register protobuf message handling
@@ -167,8 +169,7 @@ impl WebrtcSession {
 
     pub(super) async fn create_session(
         client_sdp: String,
-        encoded_receiver: Receiver<AudioEncodedFrame>,
-        transceiver_manager: Arc<TransceiverManager>,
+        resources: SessionResourcesView,
         ice_server_urls: Vec<String>,
     ) -> Result<WebrtcSession> {
         debug!("Starting webRTC session");
@@ -204,7 +205,7 @@ impl WebrtcSession {
             gathering_complete: gathering_complete.clone(),
             ended: ended.clone(),
             command_session_store: Arc::clone(&command_session),
-            transceiver_manager,
+            resources: resources.clone(),
         });
 
         // Create a new RTCPeerConnection
@@ -230,6 +231,7 @@ impl WebrtcSession {
             audio_start: audio_start.clone(),
             connected: connected.clone(),
             ended,
+            audio_sender: None,
             resources: None,
         };
 
@@ -267,8 +269,8 @@ impl WebrtcSession {
 
         // SENDER
         let connected_sender = connected.clone();
-        let audio_receiver = encoded_receiver;
-        let _ = tokio::task::Builder::new()
+        let mut audio = resources.audio;
+        let audio_sender = tokio::task::Builder::new()
             .name("Audio sender")
             .spawn(async move {
                 // Wait for connection established
@@ -288,25 +290,43 @@ impl WebrtcSession {
                     .ok_or_else(|| anyhow!("audio sender has no negotiated codec"))?;
 
                 debug!("Start thread : Send the audio from the encoder");
+                // The encoded audio of the capture: none until it is open, a new one when it is opened again.
+                let mut frames = audio.borrow_and_update().clone();
                 while connected_sender.load(Ordering::Relaxed) {
-                    match audio_receiver.recv_async().await {
-                        Ok(frame) => {
-                            audio_track
-                                .write_sample(
-                                    audio_ssrc,
-                                    payload_type,
-                                    &Sample {
-                                        data: frame.bytes,
-                                        duration: frame.duration,
-                                        ..Sample::new(Instant::now())
-                                    },
-                                    &[],
-                                )
-                                .await?;
-                        }
-                        Err(_) => {
+                    let Some(current) = frames.as_ref() else {
+                        // Nothing to send until a capture is published (the session ends otherwise)
+                        if audio.changed().await.is_err() {
                             break;
                         }
+                        frames = audio.borrow_and_update().clone();
+                        continue;
+                    };
+                    tokio::select! {
+                        changed = audio.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            debug!("The audio capture changed");
+                            frames = audio.borrow_and_update().clone();
+                        }
+                        frame = current.recv_async() => match frame {
+                            Ok(frame) => {
+                                audio_track
+                                    .write_sample(
+                                        audio_ssrc,
+                                        payload_type,
+                                        &Sample {
+                                            data: frame.bytes,
+                                            duration: frame.duration,
+                                            ..Sample::new(Instant::now())
+                                        },
+                                        &[],
+                                    )
+                                    .await?;
+                            }
+                            // The capture is closed: wait for it to be opened again
+                            Err(_) => frames = None,
+                        },
                     }
                 }
                 debug!("End send audio thread");
@@ -314,6 +334,7 @@ impl WebrtcSession {
                 Result::<()>::Ok(())
             });
 
+        session.audio_sender = audio_sender.ok().map(|task| task.abort_handle());
         debug!("Audio track created");
 
         // Wait for the offer to be pasted
@@ -372,6 +393,9 @@ impl Drop for WebrtcSession {
         // (stored permit: it may not be waiting yet).
         self.connected.store(false, Ordering::Relaxed);
         self.audio_start.notify_one();
+        if let Some(audio_sender) = self.audio_sender.take() {
+            audio_sender.abort();
+        }
         self.ended.notify_one();
         // The event handler (owned by the connection) holds the command session, which
         // holds the data channel (which refers to the connection): break this cycle.

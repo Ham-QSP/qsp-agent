@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 use tracing::{debug, error, info, trace, warn};
 
 /// The levels are read once every this many state updates: each one is a request to the rig, and they move
@@ -114,6 +115,8 @@ pub struct TransceiverManager {
     rig: Mutex<Rig>,
     state: Mutex<TransceiverState>,
     caps: Mutex<RigCaps>,
+    /// The power of the rig as it is known, for those who wait for it.
+    power_watch: watch::Sender<Option<RigPower>>,
     state_polling_interval: Duration,
     state_updates: AtomicU32,
     /// The rig sent a change by itself: its events are in use.
@@ -193,6 +196,7 @@ impl TransceiverManager {
                 power: None,
             }),
             caps: Mutex::new(caps),
+            power_watch: watch::channel(None).0,
             state_polling_interval: Duration::from_millis(
                 configuration.transceiver.state_polling_interval_ms,
             ),
@@ -365,11 +369,17 @@ impl TransceiverManager {
             self.rig_events_seen.store(false, Ordering::Relaxed);
             self.read_everything.store(true, Ordering::SeqCst);
         }
+        self.power_watch.send_replace(Some(power));
         info!(
             "The rig is {}",
             if power == RigPower::On { "on" } else { "off" }
         );
         true
+    }
+
+    /// The power of the rig, now and each time it changes.
+    pub fn power_updates(&self) -> watch::Receiver<Option<RigPower>> {
+        self.power_watch.subscribe()
     }
 
     /// Whether the rig is on, as far as it is known.
@@ -1049,6 +1059,19 @@ mod tests {
             parameters.push(update.parameter);
         }
         parameters
+    }
+
+    #[tokio::test]
+    async fn power_updates_follow_the_power_of_the_rig() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        let power = transceiver.power_updates();
+
+        transceiver.set_power(RigPower::Off).unwrap();
+        assert_eq!(*power.borrow(), Some(RigPower::Off));
+
+        transceiver.set_power(RigPower::On).unwrap();
+        assert_eq!(*power.borrow(), Some(RigPower::On));
     }
 
     #[tokio::test]

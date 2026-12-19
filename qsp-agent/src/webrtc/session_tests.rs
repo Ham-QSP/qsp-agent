@@ -30,6 +30,7 @@ use anyhow::Result;
 use bytes::{Bytes, BytesMut};
 use flume::{Receiver, Sender};
 use prost::Message;
+use qsp_proto_files::qsp::message::v1 as proto;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentControlPayload;
 use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPayload;
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage as TransceiverPayload;
@@ -40,7 +41,7 @@ use qsp_proto_files::qsp::message::v1::{
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{watch, Mutex, MutexGuard};
 use tokio::time::Instant;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
@@ -54,6 +55,8 @@ use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit}
 use crate::audio::AudioEncodedFrame;
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
+use crate::subsystem_status::{SubsystemStatus, SubsystemStatuses, SubsystemStep};
+use crate::webrtc::session_resources::SessionResourcesView;
 use crate::webrtc::webrtc_session::WebrtcSession;
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
 
@@ -119,7 +122,69 @@ pub(crate) fn dummy_transceiver_configured(
     .expect("dummy transceiver")
 }
 
-/// Starts an agent session (no ICE server) connected to a test client.
+/// The resources of a session as the test publishes them.
+struct TestResources {
+    statuses: watch::Sender<SubsystemStatuses>,
+    transceiver: watch::Sender<Option<Arc<TransceiverManager>>>,
+    audio: watch::Sender<Option<Receiver<AudioEncodedFrame>>>,
+}
+
+impl TestResources {
+    /// Nothing is ready yet: the rig connects and the audio opens.
+    fn preparing() -> Self {
+        Self {
+            statuses: watch::channel(SubsystemStatuses {
+                transceiver: SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting),
+                audio: SubsystemStatus::Initialization(SubsystemStep::AudioOpening),
+            })
+            .0,
+            transceiver: watch::channel(None).0,
+            audio: watch::channel(None).0,
+        }
+    }
+
+    /// The rig and the audio already ready.
+    fn ready(transceiver: Arc<TransceiverManager>, frames: Receiver<AudioEncodedFrame>) -> Self {
+        let resources = Self::preparing();
+        resources.publish_transceiver(transceiver);
+        resources.publish_audio(frames);
+        resources
+    }
+
+    fn publish_transceiver(&self, transceiver: Arc<TransceiverManager>) {
+        self.transceiver.send_replace(Some(transceiver));
+        self.statuses
+            .send_modify(|statuses| statuses.transceiver = SubsystemStatus::Ready);
+    }
+
+    fn publish_audio(&self, frames: Receiver<AudioEncodedFrame>) {
+        self.audio.send_replace(Some(frames));
+        self.statuses
+            .send_modify(|statuses| statuses.audio = SubsystemStatus::Ready);
+    }
+
+    fn view(&self) -> SessionResourcesView {
+        SessionResourcesView {
+            statuses: self.statuses.subscribe(),
+            transceiver: self.transceiver.subscribe(),
+            audio: self.audio.subscribe(),
+        }
+    }
+}
+
+/// Starts an agent session (no ICE server) using these resources, connected to a test client.
+async fn start_session_with(resources: &TestResources) -> (WebrtcSession, TestClient) {
+    let view = resources.view();
+    let (client, session) = TestClient::connect(|offer| async move {
+        let session = WebrtcSession::create_session(offer, view, Vec::new()).await?;
+        let agent_sdp = session.agent_sdp.as_ref().clone();
+        Ok((session, agent_sdp))
+    })
+    .await;
+    (session, client)
+}
+
+/// Starts an agent session (no ICE server) whose rig and audio are ready, connected to a test client.
 async fn start_session() -> (
     WebrtcSession,
     TestClient,
@@ -128,18 +193,41 @@ async fn start_session() -> (
 ) {
     let transceiver = dummy_transceiver();
     let (frame_sender, frame_receiver) = flume::unbounded();
-    let agent_transceiver = transceiver.clone();
+    let resources = TestResources::ready(transceiver.clone(), frame_receiver);
 
-    let (client, session) = TestClient::connect(|offer| async move {
-        let session =
-            WebrtcSession::create_session(offer, frame_receiver, agent_transceiver, Vec::new())
-                .await?;
-        let agent_sdp = session.agent_sdp.as_ref().clone();
-        Ok((session, agent_sdp))
-    })
-    .await;
+    let (mut session, client) = start_session_with(&resources).await;
+    // The session keeps its resources published as long as it lives
+    session.keep(resources);
 
     (session, client, frame_sender, transceiver)
+}
+
+fn as_status(message: &AgentControlMessage) -> Option<Vec<proto::SubsystemStatus>> {
+    match &message.message {
+        Some(AgentControlPayload::Agent(AgentMessage {
+            agent_message: Some(AgentPayload::Status(status)),
+        })) => Some(status.subsystems.clone()),
+        _ => None,
+    }
+}
+
+fn status_of(
+    subsystems: &[proto::SubsystemStatus],
+    subsystem: proto::AgentSubsystem,
+) -> Option<(proto::SubsystemState, proto::SubsystemStep)> {
+    subsystems
+        .iter()
+        .find(|status| status.subsystem == subsystem as i32)
+        .map(|status| (status.state(), status.step()))
+}
+
+fn is_capabilities(message: &AgentControlMessage) -> bool {
+    matches!(
+        &message.message,
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::TrxCapabilitiesMessage(_)),
+        }))
+    )
 }
 
 fn hello() -> AgentControlMessage {
@@ -366,6 +454,11 @@ async fn audio_frames_reach_the_client() {
     let (_session, client, frames, _transceiver) = start_session().await;
     client.wait_data_channel_open().await;
 
+    assert_frames_reach_the_client(&client, &frames).await;
+}
+
+/// Sends a cycle of frames until the client received each of them, in order.
+async fn assert_frames_reach_the_client(client: &TestClient, frames: &Sender<AudioEncodedFrame>) {
     let expected: Vec<Vec<u8>> = vec![vec![1; 40], vec![2; 40], vec![3; 40]];
     let mut received: Vec<Vec<u8>> = Vec::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(20));
@@ -792,14 +885,153 @@ async fn a_command_before_hello_is_ignored() {
 }
 
 #[tokio::test]
+async fn hello_returns_the_status_first() {
+    let _guard = hamlib_test_guard().await;
+    let resources = TestResources::preparing();
+    let (_session, client) = start_session_with(&resources).await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+
+    let first = next_message(&client, TIMEOUT)
+        .await
+        .expect("a message within TIMEOUT");
+    let statuses = as_status(&first).expect("the status comes first");
+    assert_eq!(
+        status_of(&statuses, proto::AgentSubsystem::Transceiver),
+        Some((
+            proto::SubsystemState::Initialization,
+            proto::SubsystemStep::TransceiverConnecting
+        ))
+    );
+    assert_eq!(
+        status_of(&statuses, proto::AgentSubsystem::Audio),
+        Some((
+            proto::SubsystemState::Initialization,
+            proto::SubsystemStep::AudioOpening
+        ))
+    );
+    let quiet_end = Instant::now() + QUIET;
+    while let Some(message) =
+        next_message(&client, quiet_end.saturating_duration_since(Instant::now())).await
+    {
+        assert!(!is_capabilities(&message), "no capabilities without a rig");
+    }
+}
+
+#[tokio::test]
+async fn the_capabilities_come_when_the_transceiver_becomes_ready() {
+    let _guard = hamlib_test_guard().await;
+    let resources = TestResources::preparing();
+    let (_session, client) = start_session_with(&resources).await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    let first = next_message(&client, TIMEOUT).await.expect("the status");
+    assert!(as_status(&first).is_some());
+
+    resources.publish_transceiver(dummy_transceiver());
+
+    let (mut ready_status, mut capabilities) = (false, false);
+    let deadline = Instant::now() + TIMEOUT;
+    while !(ready_status && capabilities) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(&client, remaining)
+            .await
+            .expect("the ready status and the capabilities within TIMEOUT, without a new hello");
+        capabilities |= is_capabilities(&message);
+        ready_status |= as_status(&message).is_some_and(|statuses| {
+            status_of(&statuses, proto::AgentSubsystem::Transceiver)
+                .is_some_and(|(state, _)| state == proto::SubsystemState::Ready)
+        });
+    }
+}
+
+#[tokio::test]
+async fn hello_after_the_rig_is_ready_returns_the_capabilities_at_once() {
+    let _guard = hamlib_test_guard().await;
+    let resources = TestResources::preparing();
+    let (_session, client) = start_session_with(&resources).await;
+    client.wait_data_channel_open().await;
+    resources.publish_transceiver(dummy_transceiver());
+    resources.publish_audio(flume::unbounded().1);
+
+    client.send(hello()).await;
+
+    let (capabilities, _) = read_until_capabilities(&client).await;
+    assert_eq!(capabilities.rig_model, DUMMY_RIG_MODEL);
+}
+
+#[tokio::test]
+async fn a_command_before_the_transceiver_is_ready_is_ignored() {
+    let _guard = hamlib_test_guard().await;
+    let resources = TestResources::preparing();
+    let (_session, client) = start_session_with(&resources).await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+
+    client.send(frequency(14_074_000)).await;
+    let quiet_end = Instant::now() + QUIET;
+    while let Some(message) =
+        next_message(&client, quiet_end.saturating_duration_since(Instant::now())).await
+    {
+        assert_ne!(as_frequency(&message), Some(14_074_000));
+    }
+
+    resources.publish_transceiver(dummy_transceiver());
+    read_until_capabilities(&client).await;
+
+    client.send(frequency(7_074_000)).await;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(&client, remaining)
+            .await
+            .expect("frequency update 7_074_000 within TIMEOUT");
+        if as_frequency(&message) == Some(7_074_000) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_audio_starts_when_the_capture_is_published() {
+    let _guard = hamlib_test_guard().await;
+    let resources = TestResources::preparing();
+    let (_session, client) = start_session_with(&resources).await;
+    client.wait_data_channel_open().await;
+
+    let (frames, frame_receiver) = flume::unbounded();
+    resources.publish_audio(frame_receiver);
+
+    assert_frames_reach_the_client(&client, &frames).await;
+}
+
+#[tokio::test]
+async fn the_audio_follows_a_reopened_capture() {
+    let _guard = hamlib_test_guard().await;
+    let (first_frames, first_receiver) = flume::unbounded();
+    let resources = TestResources::ready(dummy_transceiver(), first_receiver);
+    let (_session, client) = start_session_with(&resources).await;
+    client.wait_data_channel_open().await;
+    assert_frames_reach_the_client(&client, &first_frames).await;
+
+    // The capture is closed then opened again
+    drop(first_frames);
+    let (frames, frame_receiver) = flume::unbounded();
+    resources.publish_audio(frame_receiver);
+    while client.audio_payloads.try_recv().is_ok() {}
+
+    assert_frames_reach_the_client(&client, &frames).await;
+}
+
+#[tokio::test]
 async fn an_invalid_offer_is_an_error() {
     let _guard = hamlib_test_guard().await;
-    let transceiver = dummy_transceiver();
     let (_frames, frame_receiver) = flume::unbounded();
+    let resources = TestResources::ready(dummy_transceiver(), frame_receiver);
 
     let result =
-        WebrtcSession::create_session("not an sdp".into(), frame_receiver, transceiver, Vec::new())
-            .await;
+        WebrtcSession::create_session("not an sdp".into(), resources.view(), Vec::new()).await;
 
     assert!(result.is_err());
 }
@@ -824,14 +1056,13 @@ const CLIENT_OPUS_PAYLOAD_TYPE: u8 = 109;
 #[tokio::test]
 async fn audio_uses_the_opus_payload_type_of_the_offer() {
     let _guard = hamlib_test_guard().await;
-    let transceiver = dummy_transceiver();
     let (frames, frame_receiver) = flume::unbounded();
+    let resources = TestResources::ready(dummy_transceiver(), frame_receiver);
+    let view = resources.view();
     let (client, _session) = TestClient::connect_with_opus_payload_type(
         Some(CLIENT_OPUS_PAYLOAD_TYPE),
         |offer| async move {
-            let session =
-                WebrtcSession::create_session(offer, frame_receiver, transceiver, Vec::new())
-                    .await?;
+            let session = WebrtcSession::create_session(offer, view, Vec::new()).await?;
             let agent_sdp = session.agent_sdp.as_ref().clone();
             Ok((session, agent_sdp))
         },
@@ -866,35 +1097,34 @@ async fn audio_uses_the_opus_payload_type_of_the_offer() {
 #[tokio::test]
 async fn a_failed_session_releases_its_peer_connection() {
     let _guard = hamlib_test_guard().await;
-    let transceiver = dummy_transceiver();
     let (frames, frame_receiver) = flume::unbounded::<AudioEncodedFrame>();
-    // The transceiver manager also holds itself (state polling thread).
-    let references_before = Arc::strong_count(&transceiver);
+    let resources = TestResources::ready(dummy_transceiver(), frame_receiver);
 
-    let result = WebrtcSession::create_session(
-        "not an sdp".into(),
-        frame_receiver,
-        transceiver.clone(),
-        Vec::new(),
-    )
-    .await;
+    let result =
+        WebrtcSession::create_session("not an sdp".into(), resources.view(), Vec::new()).await;
     assert!(result.is_err());
 
-    // The connection event handler holds the transceiver manager and the
+    // The connection event handler holds the view of the resources and the
     // audio sender holds the frame receiver: both are released once the
     // peer connection is closed and its driver stopped.
+    let released = || {
+        resources.transceiver.receiver_count() == 0
+            && resources.statuses.receiver_count() == 0
+            && resources.audio.receiver_count() == 0
+            // The one the test publishes
+            && frames.receiver_count() == 1
+    };
     let deadline = Instant::now() + TIMEOUT;
-    while (Arc::strong_count(&transceiver) > references_before || frames.receiver_count() > 0)
-        && Instant::now() < deadline
-    {
+    while !released() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(
-        Arc::strong_count(&transceiver),
-        references_before,
+        resources.transceiver.receiver_count(),
+        0,
         "event handler released"
     );
-    assert_eq!(frames.receiver_count(), 0, "audio sender ended");
+    assert_eq!(resources.audio.receiver_count(), 0, "audio sender ended");
+    assert_eq!(frames.receiver_count(), 1, "audio sender ended");
 }
 
 /// Upper bound of the answer when an ICE server never answers (the signaling
@@ -904,17 +1134,16 @@ const ANSWER_WITH_SILENT_ICE_SERVER: Duration = Duration::from_secs(7);
 #[tokio::test]
 async fn the_answer_does_not_wait_for_an_ice_server_that_never_answers() {
     let _guard = hamlib_test_guard().await;
-    let transceiver = dummy_transceiver();
     let (_frames, frame_receiver) = flume::unbounded();
+    let resources = TestResources::ready(dummy_transceiver(), frame_receiver);
+    let view = resources.view();
     // A STUN server that receives the requests and never answers
     let silent_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let ice_server = format!("stun:{}", silent_server.local_addr().unwrap());
 
     let (client, (elapsed, agent_sdp)) = TestClient::connect(|offer| async move {
         let start = Instant::now();
-        let session =
-            WebrtcSession::create_session(offer, frame_receiver, transceiver, vec![ice_server])
-                .await?;
+        let session = WebrtcSession::create_session(offer, view, vec![ice_server]).await?;
         let elapsed = start.elapsed();
         let agent_sdp = session.agent_sdp.as_ref().clone();
         Ok(((elapsed, agent_sdp.clone()), agent_sdp))
@@ -948,18 +1177,11 @@ async fn the_session_manager_returns_an_error_for_an_invalid_offer() {
 async fn a_deleted_session_releases_its_transceiver_event_loop() {
     let _guard = hamlib_test_guard().await;
     let transceiver = dummy_transceiver();
-    // The transceiver manager also holds itself (state polling thread).
-    let references_before = Arc::strong_count(&transceiver);
     let (_frames, frame_receiver) = flume::unbounded();
-    let agent_transceiver = transceiver.clone();
-    let (client, session) = TestClient::connect(|offer| async move {
-        let session =
-            WebrtcSession::create_session(offer, frame_receiver, agent_transceiver, Vec::new())
-                .await?;
-        let agent_sdp = session.agent_sdp.as_ref().clone();
-        Ok((session, agent_sdp))
-    })
-    .await;
+    let resources = TestResources::ready(transceiver.clone(), frame_receiver);
+    // The transceiver manager also holds itself (state polling thread), the published resources hold it too.
+    let references_before = Arc::strong_count(&transceiver);
+    let (session, client) = start_session_with(&resources).await;
     client.wait_data_channel_open().await;
     client.send(hello()).await;
     read_until_capabilities(&client).await;
@@ -1261,19 +1483,40 @@ struct Resources {
     transceiver: Arc<crate::on_demand::OnDemand<Arc<TransceiverManager>>>,
     audio_starts: Arc<std::sync::atomic::AtomicUsize>,
     transceiver_starts: Arc<std::sync::atomic::AtomicUsize>,
+    /// The closings of the rig.
+    transceiver_stops: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 const IDLE_DELAY: Duration = Duration::from_millis(150);
 
 /// Resources that open (or fail to open) and close `IDLE_DELAY` after their last session.
 fn resources(audio_opens: bool, transceiver_opens: bool) -> Resources {
+    resources_with(audio_opens, move || {
+        if transceiver_opens {
+            Ok(dummy_transceiver())
+        } else {
+            Err(anyhow::anyhow!("the rig does not answer"))
+        }
+    })
+}
+
+/// Like `resources`, with a rig opened by `open_rig`, which may take its time as a slow rig does.
+fn resources_with(
+    audio_opens: bool,
+    open_rig: impl Fn() -> Result<Arc<TransceiverManager>> + Send + Sync + 'static,
+) -> Resources {
     use crate::audio::{AudioBroadcast, AudioSource};
     use crate::on_demand::OnDemand;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let audio_starts = Arc::new(AtomicUsize::new(0));
     let transceiver_starts = Arc::new(AtomicUsize::new(0));
-    let (audio_counter, transceiver_counter) = (audio_starts.clone(), transceiver_starts.clone());
+    let transceiver_stops = Arc::new(AtomicUsize::new(0));
+    let (audio_counter, transceiver_counter, stop_counter) = (
+        audio_starts.clone(),
+        transceiver_starts.clone(),
+        transceiver_stops.clone(),
+    );
     let audio = OnDemand::new(
         "Test audio",
         move || {
@@ -1286,15 +1529,14 @@ fn resources(audio_opens: bool, transceiver_opens: bool) -> Resources {
         },
         IDLE_DELAY,
     );
-    let transceiver = OnDemand::new(
+    let transceiver = OnDemand::with_stop(
         "Test transceiver",
         move || {
             transceiver_counter.fetch_add(1, Ordering::SeqCst);
-            if transceiver_opens {
-                Ok(dummy_transceiver())
-            } else {
-                Err(anyhow::anyhow!("the rig does not answer"))
-            }
+            open_rig()
+        },
+        move |_| {
+            stop_counter.fetch_add(1, Ordering::SeqCst);
         },
         IDLE_DELAY,
     );
@@ -1303,11 +1545,41 @@ fn resources(audio_opens: bool, transceiver_opens: bool) -> Resources {
         transceiver,
         audio_starts,
         transceiver_starts,
+        transceiver_stops,
     }
 }
 
+/// A rig whose opening waits for the test to drop the returned sender (or for `TIMEOUT`), then gives `outcome`.
+fn gated_rig(
+    outcome: impl Fn() -> Result<Arc<TransceiverManager>> + Send + Sync + 'static,
+) -> (
+    Sender<()>,
+    impl Fn() -> Result<Arc<TransceiverManager>> + Send + Sync + 'static,
+) {
+    let (release, gate) = flume::unbounded::<()>();
+    (release, move || {
+        let _ = gate.recv_timeout(TIMEOUT);
+        outcome()
+    })
+}
+
+/// A manager of these resources, whose audio is tried again once after 50 ms.
+fn manager_of(resources: &Resources, error_close_delay: Duration) -> Arc<WebrtcSessionManager> {
+    Arc::new(WebrtcSessionManager::with_delays(
+        resources.audio.clone(),
+        resources.transceiver.clone(),
+        false,
+        vec![Duration::from_millis(50)],
+        error_close_delay,
+    ))
+}
+
 async fn until(condition: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    until_within(Duration::from_secs(3), condition).await
+}
+
+async fn until_within(limit: Duration, condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
     while !condition() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1325,6 +1597,43 @@ async fn connect_client(manager: &Arc<WebrtcSessionManager>) -> (TestClient, Str
     (client, uuid)
 }
 
+/// Reads the messages of the client until `done` has seen what it waits for.
+async fn read_until(client: &TestClient, mut done: impl FnMut(&AgentControlMessage) -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .expect("the awaited messages within TIMEOUT");
+        if done(&message) {
+            return;
+        }
+    }
+}
+
+/// The state and error message of a subsystem in a status message.
+fn state_of(
+    message: &AgentControlMessage,
+    subsystem: proto::AgentSubsystem,
+) -> Option<(proto::SubsystemState, String)> {
+    as_status(message)?
+        .into_iter()
+        .find(|status| status.subsystem == subsystem as i32)
+        .map(|status| (status.state(), status.error_message))
+}
+
+/// Reads until the client knows the rig is ready and has its capabilities.
+async fn read_until_transceiver_ready(client: &TestClient) {
+    let (mut ready, mut capabilities) = (false, false);
+    read_until(client, |message| {
+        capabilities |= is_capabilities(message);
+        ready |= state_of(message, proto::AgentSubsystem::Transceiver)
+            .is_some_and(|(state, _)| state == proto::SubsystemState::Ready);
+        ready && capabilities
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn the_resources_open_with_the_first_session_and_close_after_the_last_one() {
     use std::sync::atomic::Ordering;
@@ -1334,6 +1643,7 @@ async fn the_resources_open_with_the_first_session_and_close_after_the_last_one(
         transceiver,
         audio_starts,
         transceiver_starts,
+        ..
     } = resources(true, true);
     let manager = Arc::new(WebrtcSessionManager::new(
         audio.clone(),
@@ -1343,7 +1653,7 @@ async fn the_resources_open_with_the_first_session_and_close_after_the_last_one(
     assert!(!audio.is_open() && !transceiver.is_open(), "no client yet");
 
     let (client, uuid) = connect_client(&manager).await;
-    assert!(audio.is_open() && transceiver.is_open());
+    assert!(until(|| audio.is_open() && transceiver.is_open()).await);
 
     manager.delete_session(uuid).await;
     assert_eq!(manager.session_count(), 0);
@@ -1366,63 +1676,187 @@ async fn a_second_session_inside_the_delay_reuses_the_open_resources() {
         transceiver,
         audio_starts,
         transceiver_starts,
+        ..
     } = resources(true, true);
-    let manager = Arc::new(WebrtcSessionManager::new(audio, transceiver, false));
+    let manager = Arc::new(WebrtcSessionManager::new(
+        audio.clone(),
+        transceiver.clone(),
+        false,
+    ));
 
     let (first, first_uuid) = connect_client(&manager).await;
+    assert!(until(|| audio.is_open() && transceiver.is_open()).await);
     manager.delete_session(first_uuid).await;
     let (second, _) = connect_client(&manager).await;
+    tokio::time::sleep(IDLE_DELAY * 2).await;
 
+    assert!(audio.is_open() && transceiver.is_open());
     assert_eq!(audio_starts.load(Ordering::SeqCst), 1);
     assert_eq!(transceiver_starts.load(Ordering::SeqCst), 1);
     drop((first, second));
 }
 
 #[tokio::test]
-async fn a_session_is_refused_when_the_rig_does_not_open_and_the_next_one_tries_again() {
+async fn a_rig_that_does_not_open_ends_the_session_after_the_delay() {
     use std::sync::atomic::Ordering;
     let _guard = hamlib_test_guard().await;
-    let Resources {
-        audio,
-        transceiver,
-        audio_starts,
-        transceiver_starts,
-    } = resources(true, false);
-    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone(), false);
+    let (release, open_rig) = gated_rig(|| Err(anyhow::anyhow!("the rig does not answer")));
+    let resources = resources_with(true, open_rig);
+    let manager = manager_of(&resources, Duration::from_millis(300));
 
-    let error = manager.add_session(String::new()).await.err().unwrap();
-    assert_eq!(error.to_string(), "the rig does not answer");
-    assert_eq!(manager.session_count(), 0);
+    let (client, _) = connect_client(&manager).await;
     assert_eq!(
-        audio_starts.load(Ordering::SeqCst),
-        0,
-        "no capture for a rig that does not answer"
+        manager.session_count(),
+        1,
+        "the session is answered at once"
+    );
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    read_until(&client, |message| {
+        state_of(message, proto::AgentSubsystem::Transceiver)
+            .is_some_and(|(state, _)| state == proto::SubsystemState::Initialization)
+    })
+    .await;
+
+    drop(release);
+
+    read_until(&client, |message| {
+        state_of(message, proto::AgentSubsystem::Transceiver)
+            == Some((
+                proto::SubsystemState::Error,
+                "the rig does not answer".to_string(),
+            ))
+    })
+    .await;
+    assert!(
+        until(|| manager.session_count() == 0).await,
+        "the session is closed after the delay"
     );
 
-    assert!(manager.add_session(String::new()).await.is_err());
-    assert_eq!(
-        transceiver_starts.load(Ordering::SeqCst),
-        2,
-        "the failure is not kept"
+    let (again, _) = connect_client(&manager).await;
+    assert!(
+        until(|| resources.transceiver_starts.load(Ordering::SeqCst) == 2).await,
+        "a new session tries the rig again"
     );
+    drop((client, again));
 }
 
 #[tokio::test]
-async fn the_rig_is_released_when_the_audio_does_not_open() {
+async fn an_audio_error_keeps_the_session() {
     let _guard = hamlib_test_guard().await;
-    let Resources {
-        audio, transceiver, ..
-    } = resources(false, true);
-    let manager = WebrtcSessionManager::new(audio.clone(), transceiver.clone(), false);
+    let resources = resources(false, true);
+    let manager = manager_of(&resources, Duration::from_millis(300));
 
-    let error = manager.add_session(String::new()).await.err().unwrap();
+    let (client, _) = connect_client(&manager).await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
 
-    assert_eq!(error.to_string(), "no audio input device");
-    assert!(transceiver.is_open(), "kept for the delay");
+    let (mut audio_error, mut transceiver_ready, mut capabilities) = (false, false, false);
+    read_until(&client, |message| {
+        capabilities |= is_capabilities(message);
+        transceiver_ready |= state_of(message, proto::AgentSubsystem::Transceiver)
+            .is_some_and(|(state, _)| state == proto::SubsystemState::Ready);
+        audio_error |= state_of(message, proto::AgentSubsystem::Audio)
+            == Some((
+                proto::SubsystemState::Error,
+                "no audio input device".to_string(),
+            ));
+        audio_error && transceiver_ready && capabilities
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(manager.session_count(), 1, "the session stays");
+    assert!(resources.transceiver.is_open(), "the rig stays open");
+    drop(client);
+}
+
+#[tokio::test]
+async fn the_answer_does_not_wait_for_a_slow_rig() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _guard = hamlib_test_guard().await;
+    // The rig opens only once the test releases the gate, after the answer
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_by_rig = opened.clone();
+    let (release, open_rig) = gated_rig(move || {
+        opened_by_rig.store(true, Ordering::SeqCst);
+        Ok(dummy_transceiver())
+    });
+    let resources = resources_with(true, open_rig);
+    let manager = manager_of(&resources, Duration::from_millis(300));
+
+    let (client, uuid) = connect_client(&manager).await;
+
     assert!(
-        until(|| !transceiver.is_open()).await,
-        "then closed: no session holds it"
+        !opened.load(Ordering::SeqCst) && !resources.transceiver.is_open(),
+        "the answer came before the rig is open"
     );
+    drop(release);
+    assert!(
+        until_within(TIMEOUT, || opened.load(Ordering::SeqCst)).await,
+        "the rig opens once released"
+    );
+    // The rig opens, then closes after the delay: nothing of it is left for the next test
+    manager.delete_session(uuid).await;
+    assert!(
+        until_within(TIMEOUT, || resources
+            .transceiver_stops
+            .load(Ordering::SeqCst)
+            == 1)
+        .await
+    );
+    drop(client);
+}
+
+#[tokio::test]
+async fn two_clients_during_the_opening_open_the_rig_once() {
+    use std::sync::atomic::Ordering;
+    let _guard = hamlib_test_guard().await;
+    let (release, open_rig) = gated_rig(|| Ok(dummy_transceiver()));
+    let resources = resources_with(true, open_rig);
+    let manager = manager_of(&resources, Duration::from_millis(300));
+
+    let ((first, _), (second, _)) =
+        tokio::join!(connect_client(&manager), connect_client(&manager));
+    for client in [&first, &second] {
+        client.wait_data_channel_open().await;
+        client.send(hello()).await;
+    }
+    assert!(!resources.transceiver.is_open(), "still opening");
+
+    drop(release);
+
+    read_until_transceiver_ready(&first).await;
+    read_until_transceiver_ready(&second).await;
+    assert_eq!(resources.transceiver_starts.load(Ordering::SeqCst), 1);
+    drop((first, second));
+}
+
+#[tokio::test]
+async fn a_client_gone_while_the_rig_opens_releases_it() {
+    use std::sync::atomic::Ordering;
+    let _guard = hamlib_test_guard().await;
+    let (release, open_rig) = gated_rig(|| Ok(dummy_transceiver()));
+    let resources = resources_with(true, open_rig);
+    let manager = manager_of(&resources, Duration::from_millis(300));
+
+    let (client, uuid) = connect_client(&manager).await;
+    assert!(
+        until(|| resources.transceiver_starts.load(Ordering::SeqCst) == 1).await,
+        "the rig opens"
+    );
+    manager.delete_session(uuid).await;
+    assert_eq!(manager.session_count(), 0);
+
+    drop(release);
+
+    assert!(
+        until(|| resources.transceiver_stops.load(Ordering::SeqCst) == 1).await,
+        "the rig opened for nobody is closed after the delay"
+    );
+    assert!(!resources.transceiver.is_open());
+    assert_eq!(resources.transceiver_starts.load(Ordering::SeqCst), 1);
+    drop(client);
 }
 
 /// A manager whose rig follows the cycle of the clients: powered on and connected for the first one, powered off
@@ -1518,7 +1952,10 @@ async fn a_client_joining_a_rig_turned_off_meanwhile_powers_it_on() {
 
     let (second, _) = connect_client(&manager).await;
 
-    assert!(!rig.is_off());
+    assert!(
+        until(|| !rig.is_off()).await,
+        "powered on by its preparation"
+    );
     drop((first, second));
 }
 

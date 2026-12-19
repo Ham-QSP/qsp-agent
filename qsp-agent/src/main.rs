@@ -20,6 +20,7 @@ mod hardware;
 mod on_demand;
 mod server_config;
 mod signaling;
+mod subsystem_status;
 mod webrtc;
 
 use crate::audio::AudioSource;
