@@ -48,6 +48,8 @@ pub(super) fn rig_level_to_proto_level(level: RigLevel) -> proto::RigLevel {
         RigLevel::NoiseReduction => proto::RigLevel::NoiseReduction,
         RigLevel::NoiseBlanker => proto::RigLevel::NoiseBlanker,
         RigLevel::Preamp => proto::RigLevel::Preamp,
+        // Not in the protocol yet (proto 0.4.0)
+        RigLevel::Attenuator | RigLevel::RfGain => proto::RigLevel::Unspecified,
     }
 }
 

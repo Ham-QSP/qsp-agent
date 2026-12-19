@@ -129,6 +129,10 @@ pub enum RigLevel {
     NoiseBlanker,
     /// The gain of the preamplifier, in dB (0: off).
     Preamp,
+    /// The attenuation of the attenuator, in dB (0: off).
+    Attenuator,
+    /// The gain of the receiver (RF gain), from 0.0 to 1.0.
+    RfGain,
 }
 
 /// A function of the rig that is on or off.
@@ -159,6 +163,8 @@ impl RigLevel {
             Self::NoiseReduction,
             Self::NoiseBlanker,
             Self::Preamp,
+            Self::Attenuator,
+            Self::RfGain,
         ]
     }
 
@@ -166,6 +172,8 @@ impl RigLevel {
     pub(crate) fn index(self) -> usize {
         match self {
             Self::Preamp => 0,
+            Self::Attenuator => 1,
+            Self::RfGain => 4,
             Self::Squelch => 5,
             Self::NoiseReduction => 8,
             Self::NoiseBlanker => 38,
@@ -178,7 +186,7 @@ impl RigLevel {
 
     /// Hamlib gives this level as an integer instead of a float.
     pub(crate) fn is_integer(self) -> bool {
-        matches!(self, Self::Preamp)
+        matches!(self, Self::Preamp | Self::Attenuator)
     }
 }
 

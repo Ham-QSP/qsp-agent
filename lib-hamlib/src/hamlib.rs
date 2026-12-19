@@ -30,6 +30,8 @@ pub struct RigCaps {
     pub functions: Vec<RigFunctionCaps>,
     /// The gains of the preamplifier the rig offers, in dB (without 0, which is off).
     pub preamp_db: Vec<u32>,
+    /// The attenuations of the attenuator the rig offers, in dB (without 0, which is off).
+    pub attenuator_db: Vec<u32>,
     /// The receive filter widths of each mode that has a choice.
     pub filters: Vec<RigModeFilters>,
     /// Whether the rig has a clock hamlib can read and set.
@@ -360,6 +362,7 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
         levels: levels_mapper(caps),
         functions: functions_mapper(caps),
         preamp_db: preamp_mapper(caps),
+        attenuator_db: attenuator_mapper(caps),
         filters: filters_mapper(caps),
         clock: unsafe {
             RigClockCaps {
@@ -435,6 +438,15 @@ fn preamp_mapper(caps: *const rig_caps) -> Vec<u32> {
         .collect()
 }
 
+/// The list of the attenuations ends with a 0.
+fn attenuator_mapper(caps: *const rig_caps) -> Vec<u32> {
+    unsafe { (*caps).attenuator }
+        .iter()
+        .take_while(|db| **db > 0)
+        .map(|db| *db as u32)
+        .collect()
+}
+
 fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
     RigLevel::all()
         .iter()
@@ -460,9 +472,15 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
                 }
             };
             let (min, max) = level_range(*level, min, max);
-            // The preamplifier gives its gains as a list: its range runs to the largest
-            let max = if *level == RigLevel::Preamp && max == 0.0 {
+            // The preamplifier and the attenuator give their values as a list: the range runs to the largest
+            let max = if max == 0.0 && *level == RigLevel::Preamp {
                 unsafe { (*caps).preamp }.iter().copied().max().unwrap_or(0) as f32
+            } else if max == 0.0 && *level == RigLevel::Attenuator {
+                unsafe { (*caps).attenuator }
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0) as f32
             } else {
                 max
             };
