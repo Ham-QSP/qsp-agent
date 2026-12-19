@@ -335,6 +335,40 @@ fn filter(width_hz: u32) -> AgentControlMessage {
     }
 }
 
+fn rit(enabled: bool, offset_hz: i32) -> AgentControlMessage {
+    AgentControlMessage {
+        message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::RitMessage(proto::RigRitMessage {
+                vfo_id: 0,
+                enabled,
+                offset_hz,
+            })),
+        })),
+    }
+}
+
+fn as_rit(message: &AgentControlMessage) -> Option<(bool, i32)> {
+    match &message.message {
+        Some(AgentControlPayload::Transceiver(TransceiverMessage {
+            transceiver_message: Some(TransceiverPayload::RitMessage(rit)),
+        })) => Some((rit.enabled, rit.offset_hz)),
+        _ => None,
+    }
+}
+
+async fn wait_for_rit(client: &TestClient, enabled: bool, offset_hz: i32) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let message = next_message(client, remaining)
+            .await
+            .unwrap_or_else(|| panic!("RIT {enabled} {offset_hz} within TIMEOUT"));
+        if as_rit(&message) == Some((enabled, offset_hz)) {
+            return;
+        }
+    }
+}
+
 fn power(state: proto::RigPowerState) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
@@ -916,6 +950,59 @@ async fn the_filter_width_is_part_of_the_state_sent_after_hello() {
     transceiver.set_filter_width(0, 1800).unwrap();
     client.send(hello()).await;
     wait_for_filter(&client, 1800).await;
+}
+
+#[tokio::test]
+async fn the_capabilities_list_the_rit_of_the_rig() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    assert_eq!(
+        capabilities.rit,
+        Some(proto::RigRitCapability {
+            max_offset_hz: 9990,
+            switchable: true,
+            readable: true,
+            settable: true,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_rit_command_comes_back_as_a_rit_update() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(rit(true, -500)).await;
+    wait_for_rit(&client, true, -500).await;
+
+    client.send(rit(false, -500)).await;
+    wait_for_rit(&client, false, -500).await;
+}
+
+#[tokio::test]
+async fn the_rit_is_part_of_the_state_sent_after_hello() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    transceiver
+        .set_rit(
+            0,
+            crate::hardware::transceiver::transceiver_state::RigRit {
+                enabled: true,
+                offset_hz: 250,
+            },
+        )
+        .unwrap();
+    client.send(hello()).await;
+    wait_for_rit(&client, true, 250).await;
 }
 
 #[tokio::test]

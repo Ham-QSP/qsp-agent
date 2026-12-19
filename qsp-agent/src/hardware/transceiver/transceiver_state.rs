@@ -30,8 +30,17 @@ pub struct TransceiverState {
     pub levels: BTreeMap<RigLevel, f32>,
     /// The last state read from the rig of each function it offers.
     pub functions: BTreeMap<RigFunction, bool>,
+    /// The RIT of the rig, `None` while it has not been read or when the rig has none.
+    pub rit: Option<RigRit>,
     /// Whether the rig is on, `None` while it has not been read or when the rig cannot tell.
     pub power: Option<RigPower>,
+}
+
+/// The RIT (receiver incremental tuning): the shift of the receive frequency, on or off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RigRit {
+    pub enabled: bool,
+    pub offset_hz: i32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +83,9 @@ pub enum TransceiverParameter {
     },
     Power {
         power: RigPower,
+    },
+    Rit {
+        rit: RigRit,
     },
 }
 
