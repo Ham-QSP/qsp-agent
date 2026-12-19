@@ -3,3 +3,4 @@
 *.iml
 .env-*
 .DS_Store
+/band-memory.json
