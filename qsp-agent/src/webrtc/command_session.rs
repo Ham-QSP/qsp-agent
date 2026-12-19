@@ -239,6 +239,9 @@ impl CommandSession {
                     error!("Failed to set VFO {vfo_id} filter width to {width_hz} Hz: {reason}");
                 }
             }
+            TransceiverPayload::RitMessage(_) => {
+                warn!("RIT command received but not handled yet");
+            }
             TransceiverPayload::PowerMessage(power) => {
                 let Some(rig_power) = proto::RigPowerState::try_from(power.state)
                     .ok()
@@ -296,6 +299,7 @@ impl CommandSession {
                     Some(TransceiverPayload::FunctionMessage(_)) => "function",
                     Some(TransceiverPayload::FilterMessage(_)) => "filter",
                     Some(TransceiverPayload::PowerMessage(_)) => "power",
+                    Some(TransceiverPayload::RitMessage(_)) => "rit",
                 }
             }
             None => "none",
@@ -440,6 +444,7 @@ fn proto_capabilities_from_rig_caps(caps: RigCaps) -> proto::RigCapabilitiesMess
             .map(proto_function_capability_from_rig_function_caps)
             .collect(),
         preamp_db: caps.preamp_db,
+        attenuator_db: caps.attenuator_db,
         filters: caps
             .filters
             .into_iter()

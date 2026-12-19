@@ -662,19 +662,21 @@ impl TransceiverManager {
             });
         }
         let value = value.clamp(caps.min, caps.max);
-        // The preamplifier has the gains the rig lists, or none (0)
-        if level == RigLevel::Preamp
-            && value.round() != 0.0
-            && !self
-                .caps
-                .lock()
-                .unwrap()
-                .preamp_db
-                .contains(&(value.round() as u32))
-        {
-            return Err(IOError {
-                message: format!("the transceiver has no preamplifier of {value} dB"),
-            });
+        // The preamplifier and the attenuator have the values the rig lists, or none (0)
+        let listed = {
+            let caps = self.caps.lock().unwrap();
+            match level {
+                RigLevel::Preamp => Some(("preamplifier", caps.preamp_db.clone())),
+                RigLevel::Attenuator => Some(("attenuator", caps.attenuator_db.clone())),
+                _ => None,
+            }
+        };
+        if let Some((name, db)) = listed {
+            if value.round() != 0.0 && !db.contains(&(value.round() as u32)) {
+                return Err(IOError {
+                    message: format!("the transceiver has no {name} of {value} dB"),
+                });
+            }
         }
 
         self.rig
@@ -1104,6 +1106,9 @@ mod tests {
         assert_eq!(transceiver.rig().get_freq(0).unwrap(), frequency);
         assert!(transceiver.set_mode(0, RigMode::Usb).is_err());
         assert!(transceiver.set_level(0, RigLevel::Squelch, 0.5).is_err());
+        assert!(transceiver
+            .set_level(0, RigLevel::Attenuator, 10.0)
+            .is_err());
         assert!(transceiver
             .set_function(0, RigFunction::NoiseBlanker, true)
             .is_err());

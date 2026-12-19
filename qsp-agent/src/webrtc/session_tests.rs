@@ -633,6 +633,59 @@ async fn the_capabilities_list_the_noise_functions_levels_and_preamp_of_the_rig(
 }
 
 #[tokio::test]
+async fn the_capabilities_list_the_attenuator_and_the_rf_gain_of_the_rig() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+
+    for wanted in [proto::RigLevel::Attenuator, proto::RigLevel::RfGain] {
+        assert!(
+            capabilities
+                .levels
+                .iter()
+                .any(|level| level.level == wanted as i32 && level.settable),
+            "{wanted:?} level"
+        );
+    }
+    assert_eq!(capabilities.attenuator_db, vec![10, 20, 30]);
+}
+
+#[tokio::test]
+async fn the_attenuator_and_the_rf_gain_can_be_set() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, _transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    client.send(hello()).await;
+    client.send(level(proto::RigLevel::Attenuator, 20.0)).await;
+    client.send(level(proto::RigLevel::RfGain, 0.5)).await;
+
+    wait_for_level(&client, proto::RigLevel::Attenuator, 20.0).await;
+    wait_for_level(&client, proto::RigLevel::RfGain, 0.5).await;
+}
+
+#[tokio::test]
+async fn an_attenuator_the_rig_does_not_list_is_refused() {
+    let _guard = hamlib_test_guard().await;
+    let (_session, client, _frames, transceiver) = start_session().await;
+    client.wait_data_channel_open().await;
+
+    // The dummy rig lists 10, 20 and 30 dB: 15 dB would be rounded by the rig, so it is not sent
+    let error = transceiver
+        .set_level(0, hamlib::rig::RigLevel::Attenuator, 15.0)
+        .expect_err("15 dB is not offered");
+    assert!(error.message.contains("attenuator"), "{}", error.message);
+
+    // 0 (off) is always allowed
+    client.send(hello()).await;
+    client.send(level(proto::RigLevel::Attenuator, 0.0)).await;
+    wait_for_level(&client, proto::RigLevel::Attenuator, 0.0).await;
+}
+
+#[tokio::test]
 async fn a_function_command_comes_back_as_a_function_update() {
     let _guard = hamlib_test_guard().await;
     let (_session, client, _frames, transceiver) = start_session().await;
