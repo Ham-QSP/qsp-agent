@@ -16,7 +16,7 @@ use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::hardware::transceiver::transceiver_state::{
     TransceiverMode, TransceiverParameter, TransceiverSubsystem,
 };
-use crate::resource_status::{status_message, ResourceStatuses};
+use crate::subsystem_status::{status_message, SubsystemStatuses};
 use crate::webrtc::session_resources::SessionResourcesView;
 use crate::webrtc::transceiver_mapping::{
     band_to_transceiver_band, rig_function_to_trx_function, rig_level_to_trx_level,
@@ -324,7 +324,7 @@ impl CommandSession {
 
     async fn relay_statuses(
         data_channel: Arc<dyn DataChannel>,
-        mut statuses: watch::Receiver<ResourceStatuses>,
+        mut statuses: watch::Receiver<SubsystemStatuses>,
     ) {
         while statuses.changed().await.is_ok() {
             let status = status_message(&statuses.borrow_and_update());

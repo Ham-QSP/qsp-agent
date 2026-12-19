@@ -55,7 +55,7 @@ use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit}
 use crate::audio::AudioEncodedFrame;
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
-use crate::resource_status::{ResourceStatus, ResourceStatuses, ResourceStep};
+use crate::subsystem_status::{SubsystemStatus, SubsystemStatuses, SubsystemStep};
 use crate::webrtc::session_resources::SessionResourcesView;
 use crate::webrtc::webrtc_session::WebrtcSession;
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
@@ -124,7 +124,7 @@ pub(crate) fn dummy_transceiver_configured(
 
 /// The resources of a session as the test publishes them.
 struct TestResources {
-    statuses: watch::Sender<ResourceStatuses>,
+    statuses: watch::Sender<SubsystemStatuses>,
     transceiver: watch::Sender<Option<Arc<TransceiverManager>>>,
     audio: watch::Sender<Option<Receiver<AudioEncodedFrame>>>,
 }
@@ -133,9 +133,9 @@ impl TestResources {
     /// Nothing is ready yet: the rig connects and the audio opens.
     fn preparing() -> Self {
         Self {
-            statuses: watch::channel(ResourceStatuses {
-                transceiver: ResourceStatus::InProgress(ResourceStep::TransceiverConnecting),
-                audio: ResourceStatus::InProgress(ResourceStep::AudioOpening),
+            statuses: watch::channel(SubsystemStatuses {
+                transceiver: SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting),
+                audio: SubsystemStatus::Initialization(SubsystemStep::AudioOpening),
             })
             .0,
             transceiver: watch::channel(None).0,
@@ -154,13 +154,13 @@ impl TestResources {
     fn publish_transceiver(&self, transceiver: Arc<TransceiverManager>) {
         self.transceiver.send_replace(Some(transceiver));
         self.statuses
-            .send_modify(|statuses| statuses.transceiver = ResourceStatus::Ready);
+            .send_modify(|statuses| statuses.transceiver = SubsystemStatus::Ready);
     }
 
     fn publish_audio(&self, frames: Receiver<AudioEncodedFrame>) {
         self.audio.send_replace(Some(frames));
         self.statuses
-            .send_modify(|statuses| statuses.audio = ResourceStatus::Ready);
+            .send_modify(|statuses| statuses.audio = SubsystemStatus::Ready);
     }
 
     fn view(&self) -> SessionResourcesView {
@@ -202,22 +202,22 @@ async fn start_session() -> (
     (session, client, frame_sender, transceiver)
 }
 
-fn as_status(message: &AgentControlMessage) -> Option<Vec<proto::ResourceStatus>> {
+fn as_status(message: &AgentControlMessage) -> Option<Vec<proto::SubsystemStatus>> {
     match &message.message {
         Some(AgentControlPayload::Agent(AgentMessage {
             agent_message: Some(AgentPayload::Status(status)),
-        })) => Some(status.resources.clone()),
+        })) => Some(status.subsystems.clone()),
         _ => None,
     }
 }
 
 fn status_of(
-    resources: &[proto::ResourceStatus],
-    resource: proto::AgentResource,
-) -> Option<(proto::ResourceState, proto::ResourceStep)> {
-    resources
+    subsystems: &[proto::SubsystemStatus],
+    subsystem: proto::AgentSubsystem,
+) -> Option<(proto::SubsystemState, proto::SubsystemStep)> {
+    subsystems
         .iter()
-        .find(|status| status.resource == resource as i32)
+        .find(|status| status.subsystem == subsystem as i32)
         .map(|status| (status.state(), status.step()))
 }
 
@@ -898,17 +898,17 @@ async fn hello_returns_the_status_first() {
         .expect("a message within TIMEOUT");
     let statuses = as_status(&first).expect("the status comes first");
     assert_eq!(
-        status_of(&statuses, proto::AgentResource::Transceiver),
+        status_of(&statuses, proto::AgentSubsystem::Transceiver),
         Some((
-            proto::ResourceState::InProgress,
-            proto::ResourceStep::TransceiverConnecting
+            proto::SubsystemState::Initialization,
+            proto::SubsystemStep::TransceiverConnecting
         ))
     );
     assert_eq!(
-        status_of(&statuses, proto::AgentResource::Audio),
+        status_of(&statuses, proto::AgentSubsystem::Audio),
         Some((
-            proto::ResourceState::InProgress,
-            proto::ResourceStep::AudioOpening
+            proto::SubsystemState::Initialization,
+            proto::SubsystemStep::AudioOpening
         ))
     );
     let quiet_end = Instant::now() + QUIET;
@@ -940,8 +940,8 @@ async fn the_capabilities_come_when_the_transceiver_becomes_ready() {
             .expect("the ready status and the capabilities within TIMEOUT, without a new hello");
         capabilities |= is_capabilities(&message);
         ready_status |= as_status(&message).is_some_and(|statuses| {
-            status_of(&statuses, proto::AgentResource::Transceiver)
-                .is_some_and(|(state, _)| state == proto::ResourceState::Ready)
+            status_of(&statuses, proto::AgentSubsystem::Transceiver)
+                .is_some_and(|(state, _)| state == proto::SubsystemState::Ready)
         });
     }
 }
@@ -1611,14 +1611,14 @@ async fn read_until(client: &TestClient, mut done: impl FnMut(&AgentControlMessa
     }
 }
 
-/// The state and error message of a resource in a status message.
+/// The state and error message of a subsystem in a status message.
 fn state_of(
     message: &AgentControlMessage,
-    resource: proto::AgentResource,
-) -> Option<(proto::ResourceState, String)> {
+    subsystem: proto::AgentSubsystem,
+) -> Option<(proto::SubsystemState, String)> {
     as_status(message)?
         .into_iter()
-        .find(|status| status.resource == resource as i32)
+        .find(|status| status.subsystem == subsystem as i32)
         .map(|status| (status.state(), status.error_message))
 }
 
@@ -1627,8 +1627,8 @@ async fn read_until_transceiver_ready(client: &TestClient) {
     let (mut ready, mut capabilities) = (false, false);
     read_until(client, |message| {
         capabilities |= is_capabilities(message);
-        ready |= state_of(message, proto::AgentResource::Transceiver)
-            .is_some_and(|(state, _)| state == proto::ResourceState::Ready);
+        ready |= state_of(message, proto::AgentSubsystem::Transceiver)
+            .is_some_and(|(state, _)| state == proto::SubsystemState::Ready);
         ready && capabilities
     })
     .await;
@@ -1713,17 +1713,17 @@ async fn a_rig_that_does_not_open_ends_the_session_after_the_delay() {
     client.wait_data_channel_open().await;
     client.send(hello()).await;
     read_until(&client, |message| {
-        state_of(message, proto::AgentResource::Transceiver)
-            .is_some_and(|(state, _)| state == proto::ResourceState::InProgress)
+        state_of(message, proto::AgentSubsystem::Transceiver)
+            .is_some_and(|(state, _)| state == proto::SubsystemState::Initialization)
     })
     .await;
 
     drop(release);
 
     read_until(&client, |message| {
-        state_of(message, proto::AgentResource::Transceiver)
+        state_of(message, proto::AgentSubsystem::Transceiver)
             == Some((
-                proto::ResourceState::Error,
+                proto::SubsystemState::Error,
                 "the rig does not answer".to_string(),
             ))
     })
@@ -1754,11 +1754,11 @@ async fn an_audio_error_keeps_the_session() {
     let (mut audio_error, mut transceiver_ready, mut capabilities) = (false, false, false);
     read_until(&client, |message| {
         capabilities |= is_capabilities(message);
-        transceiver_ready |= state_of(message, proto::AgentResource::Transceiver)
-            .is_some_and(|(state, _)| state == proto::ResourceState::Ready);
-        audio_error |= state_of(message, proto::AgentResource::Audio)
+        transceiver_ready |= state_of(message, proto::AgentSubsystem::Transceiver)
+            .is_some_and(|(state, _)| state == proto::SubsystemState::Ready);
+        audio_error |= state_of(message, proto::AgentSubsystem::Audio)
             == Some((
-                proto::ResourceState::Error,
+                proto::SubsystemState::Error,
                 "no audio input device".to_string(),
             ));
         audio_error && transceiver_ready && capabilities

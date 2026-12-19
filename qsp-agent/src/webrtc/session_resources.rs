@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use crate::audio::{AudioEncodedFrame, AudioSource};
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::{Availability, Lease, OnDemand};
-use crate::resource_status::{ResourceStatus, ResourceStatuses, ResourceStep};
+use crate::subsystem_status::{SubsystemStatus, SubsystemStatuses, SubsystemStep};
 use crate::webrtc::webrtc_session_manager::{AudioResource, TransceiverResource};
 
 /// The waits before each new attempt to open the audio once the rig is ready (a USB sound card appears a few
@@ -42,7 +42,7 @@ pub const AUDIO_RETRY_DELAYS: [Duration; 4] = [
 /// What a session sees of its resources, cloned by its parts (command session, audio sender, manager).
 #[derive(Clone)]
 pub struct SessionResourcesView {
-    pub statuses: watch::Receiver<ResourceStatuses>,
+    pub statuses: watch::Receiver<SubsystemStatuses>,
     pub transceiver: watch::Receiver<Option<Arc<TransceiverManager>>>,
     /// The encoded audio of the capture; replaced when the capture is opened again.
     pub audio: watch::Receiver<Option<flume::Receiver<AudioEncodedFrame>>>,
@@ -62,7 +62,7 @@ impl ResourcePreparation {
         transceiver: TransceiverResource,
     ) -> (SessionResourcesView, tokio::task::JoinHandle<()>) {
         let preparation = Preparation {
-            statuses: watch::channel(ResourceStatuses::default()).0,
+            statuses: watch::channel(SubsystemStatuses::default()).0,
             transceiver: watch::channel(None).0,
             audio: watch::channel(None).0,
             audio_retry_delays: self.audio_retry_delays.clone(),
@@ -89,7 +89,7 @@ impl ResourcePreparation {
 
 /// The state of one preparation, owned by its task.
 struct Preparation {
-    statuses: watch::Sender<ResourceStatuses>,
+    statuses: watch::Sender<SubsystemStatuses>,
     transceiver: watch::Sender<Option<Arc<TransceiverManager>>>,
     audio: watch::Sender<Option<flume::Receiver<AudioEncodedFrame>>>,
     audio_retry_delays: Vec<Duration>,
@@ -108,11 +108,11 @@ async fn acquire<R: Send + Sync + 'static>(resource: &Arc<OnDemand<R>>) -> Resul
 }
 
 impl Preparation {
-    fn set_transceiver(&self, status: ResourceStatus) {
+    fn set_transceiver(&self, status: SubsystemStatus) {
         self.statuses.send_modify(|s| s.transceiver = status);
     }
 
-    fn set_audio(&self, status: ResourceStatus) {
+    fn set_audio(&self, status: SubsystemStatus) {
         self.statuses.send_modify(|s| s.audio = status);
     }
 
@@ -122,37 +122,37 @@ impl Preparation {
     ) -> Option<TransceiverLease> {
         // The watch, not `is_open`: that one waits for the lock a closing holds while the rig powers off
         if *transceiver.availability().borrow() != Availability::Open {
-            self.set_transceiver(ResourceStatus::InProgress(
-                ResourceStep::TransceiverConnecting,
+            self.set_transceiver(SubsystemStatus::Initialization(
+                SubsystemStep::TransceiverConnecting,
             ));
         }
         let lease = match acquire(&transceiver).await {
             Ok(lease) => lease,
             Err(error) => {
                 warn!("The transceiver failed to open: {error}");
-                self.set_transceiver(ResourceStatus::Error(error.to_string()));
+                self.set_transceiver(SubsystemStatus::Error(error.to_string()));
                 return None;
             }
         };
         let manager: Arc<TransceiverManager> = (*lease).clone();
         // The rig a first client opens is powered on by its opening, one that was turned off since is not
         if self.auto_power && manager.is_off() {
-            self.set_transceiver(ResourceStatus::InProgress(
-                ResourceStep::TransceiverPoweringOn,
+            self.set_transceiver(SubsystemStatus::Initialization(
+                SubsystemStep::TransceiverPoweringOn,
             ));
             let powered = manager.clone();
             let _ = tokio::task::spawn_blocking(move || powered.power_on_if_off()).await;
         }
         // The manager comes first: who sees the rig ready finds it.
         self.transceiver.send_replace(Some(manager));
-        self.set_transceiver(ResourceStatus::Ready);
+        self.set_transceiver(SubsystemStatus::Ready);
         Some(lease)
     }
 
     /// Opens the audio at once, then, if it fails, again once the rig is ready (a sound card of the rig appears
     /// after it), and again each time the rig is powered on while the audio is in error.
     async fn prepare_audio(&self, audio: AudioResource) -> Option<AudioLease> {
-        self.set_audio(ResourceStatus::InProgress(ResourceStep::AudioOpening));
+        self.set_audio(SubsystemStatus::Initialization(SubsystemStep::AudioOpening));
         let error = match self.open_audio(&audio).await {
             Ok(lease) => return Some(lease),
             Err(error) => error,
@@ -160,20 +160,20 @@ impl Preparation {
 
         let mut statuses = self.statuses.subscribe();
         if !settled(&statuses.borrow().transceiver) {
-            self.set_audio(ResourceStatus::InProgress(
-                ResourceStep::AudioWaitingForTransceiver,
+            self.set_audio(SubsystemStatus::Initialization(
+                SubsystemStep::AudioWaitingForTransceiver,
             ));
         }
         let transceiver = statuses
             .wait_for(|s| settled(&s.transceiver))
             .await
             .map(|s| s.transceiver.clone())
-            .unwrap_or(ResourceStatus::Error(String::new()));
+            .unwrap_or(SubsystemStatus::Error(String::new()));
         let published = self.transceiver.borrow().clone();
         let manager = match (transceiver, published) {
-            (ResourceStatus::Ready, Some(manager)) => manager,
+            (SubsystemStatus::Ready, Some(manager)) => manager,
             _ => {
-                self.set_audio(ResourceStatus::Error(error.to_string()));
+                self.set_audio(SubsystemStatus::Error(error.to_string()));
                 return None;
             }
         };
@@ -217,14 +217,14 @@ impl Preparation {
             if !delay.is_zero() {
                 tokio::time::sleep(*delay).await;
             }
-            self.set_audio(ResourceStatus::InProgress(ResourceStep::AudioOpening));
+            self.set_audio(SubsystemStatus::Initialization(SubsystemStep::AudioOpening));
             match self.open_audio(audio).await {
                 Ok(lease) => return Ok(lease),
                 Err(error) => message = error.to_string(),
             }
         }
         warn!("The audio failed to open: {message}");
-        self.set_audio(ResourceStatus::Error(message.clone()));
+        self.set_audio(SubsystemStatus::Error(message.clone()));
         Err(message)
     }
 
@@ -232,13 +232,13 @@ impl Preparation {
     async fn open_audio(&self, audio: &AudioResource) -> Result<AudioLease> {
         let lease = acquire(audio).await?;
         self.audio.send_replace(Some(lease.subscribe()));
-        self.set_audio(ResourceStatus::Ready);
+        self.set_audio(SubsystemStatus::Ready);
         Ok(lease)
     }
 }
 
-fn settled(status: &ResourceStatus) -> bool {
-    matches!(status, ResourceStatus::Ready | ResourceStatus::Error(_))
+fn settled(status: &SubsystemStatus) -> bool {
+    matches!(status, SubsystemStatus::Ready | SubsystemStatus::Error(_))
 }
 
 #[cfg(test)]
@@ -246,7 +246,7 @@ mod tests {
     use super::*;
     use crate::audio::{AudioBroadcast, AudioSource};
     use crate::on_demand::OnDemand;
-    use crate::resource_status::{ResourceStatus, ResourceStep};
+    use crate::subsystem_status::{SubsystemStatus, SubsystemStep};
     use crate::webrtc::session_tests::{dummy_transceiver, hamlib_test_guard};
     use anyhow::{anyhow, Result};
     use hamlib::rig::RigPower;
@@ -299,8 +299,8 @@ mod tests {
     /// The statuses once `wanted` holds.
     async fn statuses_when(
         view: &SessionResourcesView,
-        wanted: impl FnMut(&ResourceStatuses) -> bool,
-    ) -> ResourceStatuses {
+        wanted: impl FnMut(&SubsystemStatuses) -> bool,
+    ) -> SubsystemStatuses {
         let mut statuses = view.statuses.clone();
         let found = tokio::time::timeout(TIMEOUT, statuses.wait_for(wanted))
             .await
@@ -310,8 +310,8 @@ mod tests {
         found
     }
 
-    fn settled(status: &ResourceStatus) -> bool {
-        matches!(status, ResourceStatus::Ready | ResourceStatus::Error(_))
+    fn settled(status: &SubsystemStatus) -> bool {
+        matches!(status, SubsystemStatus::Ready | SubsystemStatus::Error(_))
     }
 
     async fn until(condition: impl Fn() -> bool) -> bool {
@@ -337,7 +337,7 @@ mod tests {
         let (view, task) = preparation().start(audio, dummy_rig());
 
         statuses_when(&view, |s| {
-            s.transceiver == ResourceStatus::Ready && s.audio == ResourceStatus::Ready
+            s.transceiver == SubsystemStatus::Ready && s.audio == SubsystemStatus::Ready
         })
         .await;
         assert!(view.transceiver.borrow().is_some());
@@ -356,11 +356,11 @@ mod tests {
         let statuses = statuses_when(&view, |s| settled(&s.transceiver) && settled(&s.audio)).await;
         assert_eq!(
             statuses.transceiver,
-            ResourceStatus::Error("the rig does not answer".to_string())
+            SubsystemStatus::Error("the rig does not answer".to_string())
         );
         assert_eq!(
             statuses.audio,
-            ResourceStatus::Error("no audio input device".to_string())
+            SubsystemStatus::Error("no audio input device".to_string())
         );
         assert!(view.transceiver.borrow().is_none());
         assert!(view.audio.borrow().is_none());
@@ -382,10 +382,10 @@ mod tests {
         let (view, task) = preparation().start(audio, transceiver);
 
         statuses_when(&view, |s| {
-            s.audio == ResourceStatus::InProgress(ResourceStep::AudioWaitingForTransceiver)
+            s.audio == SubsystemStatus::Initialization(SubsystemStep::AudioWaitingForTransceiver)
         })
         .await;
-        statuses_when(&view, |s| s.audio == ResourceStatus::Ready).await;
+        statuses_when(&view, |s| s.audio == SubsystemStatus::Ready).await;
         assert!(view.audio.borrow().is_some());
         finish(view, task).await;
     }
@@ -401,12 +401,12 @@ mod tests {
 
         let (view, task) = preparation().start(audio, transceiver);
 
-        let statuses = statuses_when(&view, |s| s.audio == ResourceStatus::Ready).await;
+        let statuses = statuses_when(&view, |s| s.audio == SubsystemStatus::Ready).await;
         assert_eq!(
             statuses.transceiver,
-            ResourceStatus::InProgress(ResourceStep::TransceiverConnecting)
+            SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting)
         );
-        statuses_when(&view, |s| s.transceiver == ResourceStatus::Ready).await;
+        statuses_when(&view, |s| s.transceiver == SubsystemStatus::Ready).await;
         finish(view, task).await;
     }
 
@@ -421,9 +421,9 @@ mod tests {
         let statuses = statuses_when(&view, |s| settled(&s.audio)).await;
         assert_eq!(
             statuses.audio,
-            ResourceStatus::Error("no audio input device".to_string())
+            SubsystemStatus::Error("no audio input device".to_string())
         );
-        assert_eq!(statuses.transceiver, ResourceStatus::Ready);
+        assert_eq!(statuses.transceiver, SubsystemStatus::Ready);
         assert_eq!(
             audio_starts.load(Ordering::SeqCst),
             1 + preparation.audio_retry_delays.len()
@@ -439,7 +439,7 @@ mod tests {
         let (audio, _) = audio(move || present.load(Ordering::SeqCst));
 
         let (view, task) = preparation().start(audio, dummy_rig());
-        statuses_when(&view, |s| matches!(s.audio, ResourceStatus::Error(_))).await;
+        statuses_when(&view, |s| matches!(s.audio, SubsystemStatus::Error(_))).await;
         assert!(view.audio.borrow().is_none());
         let manager = view.transceiver.borrow().clone().expect("the rig is ready");
 
@@ -447,7 +447,7 @@ mod tests {
         sound_card.store(true, Ordering::SeqCst);
         manager.set_power(RigPower::On).unwrap();
 
-        statuses_when(&view, |s| s.audio == ResourceStatus::Ready).await;
+        statuses_when(&view, |s| s.audio == SubsystemStatus::Ready).await;
         assert!(view.audio.borrow().is_some());
         drop(manager);
         finish(view, task).await;
@@ -460,7 +460,7 @@ mod tests {
         let transceiver = dummy_rig();
         let (view, task) = preparation().start(audio.clone(), transceiver.clone());
         statuses_when(&view, |s| {
-            s.transceiver == ResourceStatus::Ready && s.audio == ResourceStatus::Ready
+            s.transceiver == SubsystemStatus::Ready && s.audio == SubsystemStatus::Ready
         })
         .await;
         assert!(transceiver.is_open() && audio.is_open());
@@ -488,7 +488,7 @@ mod tests {
         );
         let (view, task) = preparation().start(audio, transceiver.clone());
         statuses_when(&view, |s| {
-            s.transceiver == ResourceStatus::InProgress(ResourceStep::TransceiverConnecting)
+            s.transceiver == SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting)
         })
         .await;
 

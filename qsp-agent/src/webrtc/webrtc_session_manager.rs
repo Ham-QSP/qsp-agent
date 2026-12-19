@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use crate::audio::AudioSource;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
-use crate::resource_status::ResourceStatus;
+use crate::subsystem_status::SubsystemStatus;
 use crate::webrtc::session_resources::{ResourcePreparation, AUDIO_RETRY_DELAYS};
 use crate::webrtc::webrtc_session::WebrtcSession;
 
@@ -145,7 +145,7 @@ impl WebrtcSessionManager {
         let error_close_delay = self.error_close_delay;
         tokio::spawn(async move {
             let failed = statuses
-                .wait_for(|s| matches!(s.transceiver, ResourceStatus::Error(_)))
+                .wait_for(|s| matches!(s.transceiver, SubsystemStatus::Error(_)))
                 .await
                 .is_ok();
             if !failed {
