@@ -14,10 +14,15 @@ path = "src/main.rs"
 tokio = { version= "1.52", features = [ "tracing", "signal", "macros"] }
 # TLS (wss://) with rustls and the certificates of the system (ca-certificates)
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# HTTPS (/agent-config) with rustls and the certificates of the system, no OpenSSL
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# The ring crypto provider, installed for reqwest (rustls-no-provider). It is the only provider of the graph on
+# purpose: tokio-tungstenite relies on rustls installing it by itself, and enabling aws-lc-rs would make that panic.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures = "0.3"
 futures-channel = "0.3"
 futures-util = "0.3"
-url = "2.5"
+url = { version = "2.5", features = ["serde"] }
 # Jitter of the reconnection delays
 fastrand = "2.4"
 serde = { version = "1.0", features = ["derive", "rc"] }

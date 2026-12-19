@@ -99,7 +99,7 @@ name = "My Station"
 description = "Remote HF station"
 
 [signaling_server]
-url = "wss://qspradio.top/signaling/server/session"
+serverUrl = "https://qspradio.top"
 agentId = "YOUR_AGENT_ID"
 agentSecret = "YOUR_AGENT_SECRET"
 
@@ -125,7 +125,7 @@ serial_speed = "115200"
 
 #### `[signaling_server]`
 
-- `url`: WebSocket URL of the signaling server. The hosted QSP server is `wss://qspradio.top/signaling/server/session`, the value of the packaged configuration
+- `serverUrl`: address of the QSP server (`https://` or `http://`), for instance `https://qspradio.top`, the hosted server and the value of the packaged configuration. The agent reads its `/agent-config` to find the signaling servers and connects to all of them. It replaces the former `url` (a WebSocket URL), which the agent now refuses: replace it by `serverUrl` when you upgrade
 - `agentId`: registered agent identifier
 - `agentSecret`: secret used to authenticate the agent
 - `connectionRetryDelaySeconds`: optional retry delay sequence in seconds

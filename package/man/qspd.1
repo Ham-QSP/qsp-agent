@@ -51,6 +51,11 @@ journalctl -u qsp-agent.service
 .TP
 .B 78
 The signaling server reported an error that retrying cannot fix, for instance a wrong agent identifier or secret.
+The same status is returned when the configuration file cannot be loaded (an invalid file, or the former
+.B url
+of [signaling_server], replaced by
+.B serverUrl
+).
 The agent stops instead of connecting again, and the log gives the reason.
 The systemd service does not start it again either (RestartPreventExitStatus=78): fix the cause, in the
 configuration file, then start the service.
