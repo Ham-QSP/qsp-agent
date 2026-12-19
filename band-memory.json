@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "bands": {
+    "2m": {
+      "frequency": 145030000,
+      "mode": "AM",
+      "filter": 8000
+    }
+  }
+}

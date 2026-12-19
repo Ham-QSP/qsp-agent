@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::audio::AudioSource;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
@@ -119,9 +119,10 @@ impl WebrtcSessionManager {
         self.sessions.lock().unwrap().len()
     }
 
-    pub async fn delete_session(&self, uuid: String) {
+    #[cfg(test)]
+    pub(crate) async fn delete_session(&self, uuid: String) {
         if Self::remove(&self.sessions, &uuid) {
-            debug!("Delete session {}", uuid)
+            tracing::debug!("Delete session {}", uuid)
         } else {
             info!("Failed to delete session: uuid {} not found", uuid)
         }

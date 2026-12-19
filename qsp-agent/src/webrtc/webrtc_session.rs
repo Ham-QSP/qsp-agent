@@ -49,7 +49,6 @@ const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct WebrtcSession {
     pub agent_rtc_uuid: Arc<String>,
     peer_rtc_connection: Option<Arc<dyn PeerConnection>>,
-    encoded_receiver: Receiver<AudioEncodedFrame>,
     command_session: Arc<Mutex<Option<CommandSession>>>,
     pub agent_sdp: Arc<String>,
     audio_start: Arc<Notify>,
@@ -226,7 +225,6 @@ impl WebrtcSession {
         let mut session = WebrtcSession {
             agent_rtc_uuid: Arc::new(Uuid::new_v4().to_string()),
             peer_rtc_connection: Some(peer_connection.clone()),
-            encoded_receiver: encoded_receiver.clone(),
             command_session,
             agent_sdp: Arc::new(String::new()),
             audio_start: audio_start.clone(),
@@ -269,7 +267,7 @@ impl WebrtcSession {
 
         // SENDER
         let connected_sender = connected.clone();
-        let audio_receiver = encoded_receiver.clone();
+        let audio_receiver = encoded_receiver;
         let _ = tokio::task::Builder::new()
             .name("Audio sender")
             .spawn(async move {

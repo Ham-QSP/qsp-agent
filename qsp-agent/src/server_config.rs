@@ -126,11 +126,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP client for `/agent-config`: rustls with the certificates of the system, redirections followed.
 /// Building it fails when the host has no usable CA certificates (the platform verifier is created here).
 pub fn http_client() -> Result<reqwest::Client, AgentConfigError> {
-    // ring is the only crypto provider of the dependency graph on purpose: tokio-tungstenite relies on
-    // rustls installing it by itself, and enabling aws-lc-rs as well would make that panic.
-    // reqwest (rustls-no-provider) needs a process-wide provider; an error means that one is
-    // already installed
-    let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .build()?)
