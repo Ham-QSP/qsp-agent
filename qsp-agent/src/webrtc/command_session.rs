@@ -19,9 +19,10 @@ use crate::hardware::transceiver::transceiver_state::{
 use crate::subsystem_status::{status_message, SubsystemStatuses};
 use crate::webrtc::session_resources::SessionResourcesView;
 use crate::webrtc::transceiver_mapping::{
-    band_to_transceiver_band, rig_function_to_trx_function, rig_level_to_trx_level,
-    rig_power_to_trx_power_state, transceiver_mode_to_trx_vfo_mode, trx_function_to_rig_function,
-    trx_level_to_rig_level, trx_power_state_to_rig_power, trx_vfo_mode_to_transceiver_mode,
+    band_to_transceiver_band, proto_function_to_rig_function, proto_level_to_rig_level,
+    proto_power_state_to_rig_power, proto_vfo_mode_to_transceiver_mode,
+    rig_function_to_proto_function, rig_level_to_proto_level, rig_power_to_proto_power_state,
+    transceiver_mode_to_proto_vfo_mode,
 };
 use bytes::BytesMut;
 use hamlib::hamlib::{
@@ -30,6 +31,7 @@ use hamlib::hamlib::{
 use hamlib::rig::RigPower;
 use hamlib::rig::{RigFunction, RigLevel, RigVfoOperation};
 use prost::Message;
+use qsp_proto_files::qsp::message::v1 as proto;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentControlPayload;
 use qsp_proto_files::qsp::message::v1::agent_control_message::Message::Transceiver;
 use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPayload;
@@ -37,11 +39,7 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage a
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage::FrequencyMessage;
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage::ModeMessage;
 use qsp_proto_files::qsp::message::v1::{
-    AgentControlMessage, Band, RigFrequencyRangeMessage as ProtoRigFrequencyRange, TrxAntenna,
-    TrxCapabilitiesMessage, TrxFilterMessage, TrxFrequencyMessage, TrxFunction,
-    TrxFunctionCapability, TrxFunctionMessage, TrxLevel, TrxLevelCapability, TrxLevelMessage,
-    TrxModeFilters, TrxModeMessage, TrxPowerCapability, TrxPowerMessage, TrxPowerState, TrxVfoFlag,
-    TrxVfoMode, TrxVfoOperation, TrxVfoOperationMessage,
+    AgentControlMessage, Band, RigFrequencyRangeMessage as ProtoRigFrequencyRange,
 };
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -142,9 +140,9 @@ impl CommandSession {
                 transceiver_manager.set_frequency(frequency.vfo_id, frequency.frequency);
             }
             TransceiverPayload::ModeMessage(mode) => {
-                let Some(transceiver_mode) = TrxVfoMode::try_from(mode.mode)
+                let Some(transceiver_mode) = proto::RigVfoMode::try_from(mode.mode)
                     .ok()
-                    .and_then(trx_vfo_mode_to_transceiver_mode)
+                    .and_then(proto_vfo_mode_to_transceiver_mode)
                 else {
                     error!("Unsupported mode command received: {}", mode.mode);
                     return;
@@ -181,13 +179,13 @@ impl CommandSession {
                     );
                 }
             }
-            TransceiverPayload::TrxCapabilitiesMessage(_) => {
+            TransceiverPayload::RigCapabilitiesMessage(_) => {
                 warn!("Transceiver capabilities message received from DataChannel");
             }
             TransceiverPayload::LevelMessage(level) => {
-                let Some(rig_level) = TrxLevel::try_from(level.level)
+                let Some(rig_level) = proto::RigLevel::try_from(level.level)
                     .ok()
-                    .and_then(trx_level_to_rig_level)
+                    .and_then(proto_level_to_rig_level)
                 else {
                     error!("Unsupported level command received: {}", level.level);
                     return;
@@ -207,9 +205,9 @@ impl CommandSession {
                 }
             }
             TransceiverPayload::FunctionMessage(function) => {
-                let Some(rig_function) = TrxFunction::try_from(function.function)
+                let Some(rig_function) = proto::RigFunction::try_from(function.function)
                     .ok()
-                    .and_then(trx_function_to_rig_function)
+                    .and_then(proto_function_to_rig_function)
                 else {
                     error!(
                         "Unsupported function command received: {}",
@@ -242,9 +240,9 @@ impl CommandSession {
                 }
             }
             TransceiverPayload::PowerMessage(power) => {
-                let Some(rig_power) = TrxPowerState::try_from(power.state)
+                let Some(rig_power) = proto::RigPowerState::try_from(power.state)
                     .ok()
-                    .and_then(trx_power_state_to_rig_power)
+                    .and_then(proto_power_state_to_rig_power)
                 else {
                     error!("Unsupported power command received: {}", power.state);
                     return;
@@ -254,8 +252,8 @@ impl CommandSession {
                     error!("Failed to power the rig {rig_power:?}: {}", error.message);
                 }
             }
-            TransceiverPayload::TrxVfoMessage(vfo_operation) => {
-                let Some(operation) = rig_vfo_operation_from_trx_vfo_operation(vfo_operation)
+            TransceiverPayload::RigVfoMessage(vfo_operation) => {
+                let Some(operation) = rig_vfo_operation_from_proto_vfo_operation(vfo_operation)
                 else {
                     error!("Unsupported or missing VFO operation command received");
                     return;
@@ -292,8 +290,8 @@ impl CommandSession {
                     Some(FrequencyMessage(_)) => "frequency",
                     Some(ModeMessage(_)) => "mode",
                     Some(TransceiverPayload::BandMessage(_)) => "band",
-                    Some(TransceiverPayload::TrxCapabilitiesMessage(_)) => "capabilities",
-                    Some(TransceiverPayload::TrxVfoMessage(_)) => "trx_vfo",
+                    Some(TransceiverPayload::RigCapabilitiesMessage(_)) => "capabilities",
+                    Some(TransceiverPayload::RigVfoMessage(_)) => "rig_vfo",
                     Some(TransceiverPayload::LevelMessage(_)) => "level",
                     Some(TransceiverPayload::FunctionMessage(_)) => "function",
                     Some(TransceiverPayload::FilterMessage(_)) => "filter",
@@ -357,8 +355,8 @@ impl CommandSession {
         let message = AgentControlMessage {
             message: Some(Transceiver(
                 qsp_proto_files::qsp::message::v1::TransceiverMessage {
-                    transceiver_message: Some(TransceiverPayload::TrxCapabilitiesMessage(
-                        trx_capabilities_from_rig_caps(caps),
+                    transceiver_message: Some(TransceiverPayload::RigCapabilitiesMessage(
+                        proto_capabilities_from_rig_caps(caps),
                     )),
                 },
             )),
@@ -416,8 +414,8 @@ impl CommandSession {
     }
 }
 
-fn trx_capabilities_from_rig_caps(caps: RigCaps) -> TrxCapabilitiesMessage {
-    TrxCapabilitiesMessage {
+fn proto_capabilities_from_rig_caps(caps: RigCaps) -> proto::RigCapabilitiesMessage {
+    proto::RigCapabilitiesMessage {
         rig_model: caps.rig_model,
         model_name: caps.model_name,
         manufacturer_name: caps.manufacturer_name,
@@ -453,16 +451,18 @@ fn trx_capabilities_from_rig_caps(caps: RigCaps) -> TrxCapabilitiesMessage {
 }
 
 /// Absent when the rig can neither be read nor powered on or off.
-fn proto_power_capability_from_rig_power_caps(caps: RigPowerCaps) -> Option<TrxPowerCapability> {
-    (caps.readable || caps.settable).then_some(TrxPowerCapability {
+fn proto_power_capability_from_rig_power_caps(
+    caps: RigPowerCaps,
+) -> Option<proto::RigPowerCapability> {
+    (caps.readable || caps.settable).then_some(proto::RigPowerCapability {
         readable: caps.readable,
         settable: caps.settable,
     })
 }
 
-fn proto_mode_filters_from_rig_mode_filters(filters: RigModeFilters) -> TrxModeFilters {
-    TrxModeFilters {
-        mode: transceiver_mode_to_trx_vfo_mode(filters.mode) as i32,
+fn proto_mode_filters_from_rig_mode_filters(filters: RigModeFilters) -> proto::RigModeFilters {
+    proto::RigModeFilters {
+        mode: transceiver_mode_to_proto_vfo_mode(filters.mode) as i32,
         normal_width_hz: filters.normal_width_hz,
         widths_hz: filters.widths_hz,
     }
@@ -470,17 +470,17 @@ fn proto_mode_filters_from_rig_mode_filters(filters: RigModeFilters) -> TrxModeF
 
 fn proto_function_capability_from_rig_function_caps(
     caps: RigFunctionCaps,
-) -> TrxFunctionCapability {
-    TrxFunctionCapability {
-        function: rig_function_to_trx_function(caps.function) as i32,
+) -> proto::RigFunctionCapability {
+    proto::RigFunctionCapability {
+        function: rig_function_to_proto_function(caps.function) as i32,
         readable: caps.readable,
         settable: caps.settable,
     }
 }
 
-fn proto_level_capability_from_rig_level_caps(caps: RigLevelCaps) -> TrxLevelCapability {
-    TrxLevelCapability {
-        level: rig_level_to_trx_level(caps.level) as i32,
+fn proto_level_capability_from_rig_level_caps(caps: RigLevelCaps) -> proto::RigLevelCapability {
+    proto::RigLevelCapability {
+        level: rig_level_to_proto_level(caps.level) as i32,
         readable: caps.readable,
         settable: caps.settable,
         min: caps.min,
@@ -499,7 +499,7 @@ fn proto_rig_frequency_range_from_rig_frequency_range(
         modes: range
             .modes
             .into_iter()
-            .map(|mode| transceiver_mode_to_trx_vfo_mode(mode) as i32)
+            .map(|mode| transceiver_mode_to_proto_vfo_mode(mode) as i32)
             .collect(),
         vfo: rig_vfo_flags_from_hamlib_vfo(range.vfo),
         antenna: rig_antennas_from_hamlib_antenna(range.antenna),
@@ -507,30 +507,30 @@ fn proto_rig_frequency_range_from_rig_frequency_range(
     }
 }
 
-fn rig_vfo_operation_from_trx_vfo_operation(
-    message: &TrxVfoOperationMessage,
+fn rig_vfo_operation_from_proto_vfo_operation(
+    message: &proto::RigVfoOperationMessage,
 ) -> Option<RigVfoOperation> {
-    match TrxVfoOperation::try_from(message.operation).ok()? {
-        TrxVfoOperation::Unspecified => None,
-        TrxVfoOperation::BandUp => Some(RigVfoOperation::BandUp),
-        TrxVfoOperation::BandDown => Some(RigVfoOperation::BandDown),
+    match proto::RigVfoOperation::try_from(message.operation).ok()? {
+        proto::RigVfoOperation::Unspecified => None,
+        proto::RigVfoOperation::BandUp => Some(RigVfoOperation::BandUp),
+        proto::RigVfoOperation::BandDown => Some(RigVfoOperation::BandDown),
     }
 }
 
 fn rig_antennas_from_hamlib_antenna(antenna: u32) -> Vec<i32> {
-    const HAMLIB_ANTENNA_FLAGS: &[(u32, TrxAntenna)] = &[
-        (1u32 << 0, TrxAntenna::TrxAntenna1),
-        (1u32 << 1, TrxAntenna::TrxAntenna2),
-        (1u32 << 2, TrxAntenna::TrxAntenna3),
-        (1u32 << 3, TrxAntenna::TrxAntenna4),
-        (1u32 << 4, TrxAntenna::TrxAntenna5),
-        (1u32 << 5, TrxAntenna::TrxAntenna6),
-        (1u32 << 6, TrxAntenna::TrxAntenna7),
-        (1u32 << 7, TrxAntenna::TrxAntenna8),
+    const HAMLIB_ANTENNA_FLAGS: &[(u32, proto::RigAntenna)] = &[
+        (1u32 << 0, proto::RigAntenna::RigAntenna1),
+        (1u32 << 1, proto::RigAntenna::RigAntenna2),
+        (1u32 << 2, proto::RigAntenna::RigAntenna3),
+        (1u32 << 3, proto::RigAntenna::RigAntenna4),
+        (1u32 << 4, proto::RigAntenna::RigAntenna5),
+        (1u32 << 5, proto::RigAntenna::RigAntenna6),
+        (1u32 << 6, proto::RigAntenna::RigAntenna7),
+        (1u32 << 7, proto::RigAntenna::RigAntenna8),
     ];
 
     if antenna == 0 {
-        return vec![TrxAntenna::Unspecified as i32];
+        return vec![proto::RigAntenna::Unspecified as i32];
     }
 
     let known_mask = HAMLIB_ANTENNA_FLAGS
@@ -554,27 +554,27 @@ fn rig_antennas_from_hamlib_antenna(antenna: u32) -> Vec<i32> {
 }
 
 fn rig_vfo_flags_from_hamlib_vfo(vfo: u32) -> Vec<i32> {
-    const HAMLIB_VFO_FLAGS: &[(u32, TrxVfoFlag)] = &[
-        (1u32 << 0, TrxVfoFlag::A),
-        (1u32 << 1, TrxVfoFlag::B),
-        (1u32 << 2, TrxVfoFlag::C),
-        (1u32 << 3, TrxVfoFlag::SubC),
-        (1u32 << 4, TrxVfoFlag::MainC),
-        (1u32 << 5, TrxVfoFlag::Other),
-        (1u32 << 21, TrxVfoFlag::SubA),
-        (1u32 << 22, TrxVfoFlag::SubB),
-        (1u32 << 23, TrxVfoFlag::MainA),
-        (1u32 << 24, TrxVfoFlag::MainB),
-        (1u32 << 25, TrxVfoFlag::Sub),
-        (1u32 << 26, TrxVfoFlag::Main),
-        (1u32 << 27, TrxVfoFlag::Vfo),
-        (1u32 << 28, TrxVfoFlag::Mem),
-        (1u32 << 29, TrxVfoFlag::Curr),
-        (1u32 << 30, TrxVfoFlag::TxFlag),
+    const HAMLIB_VFO_FLAGS: &[(u32, proto::RigVfoFlag)] = &[
+        (1u32 << 0, proto::RigVfoFlag::A),
+        (1u32 << 1, proto::RigVfoFlag::B),
+        (1u32 << 2, proto::RigVfoFlag::C),
+        (1u32 << 3, proto::RigVfoFlag::SubC),
+        (1u32 << 4, proto::RigVfoFlag::MainC),
+        (1u32 << 5, proto::RigVfoFlag::Other),
+        (1u32 << 21, proto::RigVfoFlag::SubA),
+        (1u32 << 22, proto::RigVfoFlag::SubB),
+        (1u32 << 23, proto::RigVfoFlag::MainA),
+        (1u32 << 24, proto::RigVfoFlag::MainB),
+        (1u32 << 25, proto::RigVfoFlag::Sub),
+        (1u32 << 26, proto::RigVfoFlag::Main),
+        (1u32 << 27, proto::RigVfoFlag::Vfo),
+        (1u32 << 28, proto::RigVfoFlag::Mem),
+        (1u32 << 29, proto::RigVfoFlag::Curr),
+        (1u32 << 30, proto::RigVfoFlag::TxFlag),
     ];
 
     if vfo == 0 {
-        return vec![TrxVfoFlag::Unspecified as i32];
+        return vec![proto::RigVfoFlag::Unspecified as i32];
     }
 
     let known_mask = HAMLIB_VFO_FLAGS
@@ -607,7 +607,7 @@ async fn evt_freq_updated(
             let message = AgentControlMessage {
                 message: Some(Transceiver(
                     qsp_proto_files::qsp::message::v1::TransceiverMessage {
-                        transceiver_message: Some(FrequencyMessage(TrxFrequencyMessage {
+                        transceiver_message: Some(FrequencyMessage(proto::RigFrequencyMessage {
                             vfo_id: id as u32,
                             frequency: freq,
                         })),
@@ -638,12 +638,12 @@ async fn evt_mode_updated(
 ) -> bool {
     match transceiver_subsystem {
         TransceiverSubsystem::Vfo { id } => {
-            let mode_value = transceiver_mode_to_trx_vfo_mode(mode);
+            let mode_value = transceiver_mode_to_proto_vfo_mode(mode);
 
             let message = AgentControlMessage {
                 message: Some(Transceiver(
                     qsp_proto_files::qsp::message::v1::TransceiverMessage {
-                        transceiver_message: Some(ModeMessage(TrxModeMessage {
+                        transceiver_message: Some(ModeMessage(proto::RigModeMessage {
                             vfo_id: id as u32,
                             mode: mode_value as i32,
                         })),
@@ -699,9 +699,9 @@ async fn evt_level_updated(
                 message: Some(Transceiver(
                     qsp_proto_files::qsp::message::v1::TransceiverMessage {
                         transceiver_message: Some(TransceiverPayload::LevelMessage(
-                            TrxLevelMessage {
+                            proto::RigLevelMessage {
                                 vfo_id: id as u32,
-                                level: rig_level_to_trx_level(level) as i32,
+                                level: rig_level_to_proto_level(level) as i32,
                                 value,
                             },
                         )),
@@ -726,9 +726,9 @@ async fn evt_function_updated(
                 message: Some(Transceiver(
                     qsp_proto_files::qsp::message::v1::TransceiverMessage {
                         transceiver_message: Some(TransceiverPayload::FunctionMessage(
-                            TrxFunctionMessage {
+                            proto::RigFunctionMessage {
                                 vfo_id: id as u32,
-                                function: rig_function_to_trx_function(function) as i32,
+                                function: rig_function_to_proto_function(function) as i32,
                                 enabled,
                             },
                         )),
@@ -745,9 +745,11 @@ async fn evt_power_updated(power: RigPower, data_channel: Arc<dyn DataChannel>) 
     let message = AgentControlMessage {
         message: Some(Transceiver(
             qsp_proto_files::qsp::message::v1::TransceiverMessage {
-                transceiver_message: Some(TransceiverPayload::PowerMessage(TrxPowerMessage {
-                    state: rig_power_to_trx_power_state(power) as i32,
-                })),
+                transceiver_message: Some(TransceiverPayload::PowerMessage(
+                    proto::RigPowerMessage {
+                        state: rig_power_to_proto_power_state(power) as i32,
+                    },
+                )),
             },
         )),
     };
@@ -766,7 +768,7 @@ async fn evt_filter_updated(
                 message: Some(Transceiver(
                     qsp_proto_files::qsp::message::v1::TransceiverMessage {
                         transceiver_message: Some(TransceiverPayload::FilterMessage(
-                            TrxFilterMessage {
+                            proto::RigFilterMessage {
                                 vfo_id: id as u32,
                                 width_hz,
                             },
