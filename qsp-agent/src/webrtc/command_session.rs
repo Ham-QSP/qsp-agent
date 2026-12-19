@@ -781,3 +781,117 @@ async fn evt_filter_updated(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vfo_operation(operation: proto::RigVfoOperation) -> proto::RigVfoOperationMessage {
+        proto::RigVfoOperationMessage {
+            vfo_id: 0,
+            operation: operation as i32,
+        }
+    }
+
+    #[test]
+    fn the_vfo_operations_map_to_the_rig_operations() {
+        assert_eq!(
+            rig_vfo_operation_from_proto_vfo_operation(&vfo_operation(
+                proto::RigVfoOperation::BandUp
+            )),
+            Some(RigVfoOperation::BandUp)
+        );
+        assert_eq!(
+            rig_vfo_operation_from_proto_vfo_operation(&vfo_operation(
+                proto::RigVfoOperation::BandDown
+            )),
+            Some(RigVfoOperation::BandDown)
+        );
+        assert_eq!(
+            rig_vfo_operation_from_proto_vfo_operation(&vfo_operation(
+                proto::RigVfoOperation::Unspecified
+            )),
+            None
+        );
+        assert_eq!(
+            rig_vfo_operation_from_proto_vfo_operation(&proto::RigVfoOperationMessage {
+                vfo_id: 0,
+                operation: 9999,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn each_hamlib_antenna_bit_maps_to_its_proto_antenna() {
+        let antennas = [
+            proto::RigAntenna::RigAntenna1,
+            proto::RigAntenna::RigAntenna2,
+            proto::RigAntenna::RigAntenna3,
+            proto::RigAntenna::RigAntenna4,
+            proto::RigAntenna::RigAntenna5,
+            proto::RigAntenna::RigAntenna6,
+            proto::RigAntenna::RigAntenna7,
+            proto::RigAntenna::RigAntenna8,
+        ];
+        for (bit, antenna) in antennas.iter().enumerate() {
+            assert_eq!(
+                rig_antennas_from_hamlib_antenna(1 << bit),
+                vec![*antenna as i32]
+            );
+        }
+        assert_eq!(
+            rig_antennas_from_hamlib_antenna(0b101),
+            vec![
+                proto::RigAntenna::RigAntenna1 as i32,
+                proto::RigAntenna::RigAntenna3 as i32
+            ]
+        );
+        assert_eq!(
+            rig_antennas_from_hamlib_antenna(0),
+            vec![proto::RigAntenna::Unspecified as i32]
+        );
+        // Unknown bits are ignored (and logged), the known ones are kept.
+        assert_eq!(
+            rig_antennas_from_hamlib_antenna(1 | (1 << 20)),
+            vec![proto::RigAntenna::RigAntenna1 as i32]
+        );
+    }
+
+    #[test]
+    fn each_hamlib_vfo_bit_maps_to_its_proto_flag() {
+        let flags = [
+            (0, proto::RigVfoFlag::A),
+            (1, proto::RigVfoFlag::B),
+            (2, proto::RigVfoFlag::C),
+            (3, proto::RigVfoFlag::SubC),
+            (4, proto::RigVfoFlag::MainC),
+            (5, proto::RigVfoFlag::Other),
+            (21, proto::RigVfoFlag::SubA),
+            (22, proto::RigVfoFlag::SubB),
+            (23, proto::RigVfoFlag::MainA),
+            (24, proto::RigVfoFlag::MainB),
+            (25, proto::RigVfoFlag::Sub),
+            (26, proto::RigVfoFlag::Main),
+            (27, proto::RigVfoFlag::Vfo),
+            (28, proto::RigVfoFlag::Mem),
+            (29, proto::RigVfoFlag::Curr),
+            (30, proto::RigVfoFlag::TxFlag),
+        ];
+        for (bit, flag) in flags {
+            assert_eq!(rig_vfo_flags_from_hamlib_vfo(1 << bit), vec![flag as i32]);
+        }
+        assert_eq!(
+            rig_vfo_flags_from_hamlib_vfo(0b11),
+            vec![proto::RigVfoFlag::A as i32, proto::RigVfoFlag::B as i32]
+        );
+        assert_eq!(
+            rig_vfo_flags_from_hamlib_vfo(0),
+            vec![proto::RigVfoFlag::Unspecified as i32]
+        );
+        assert_eq!(
+            rig_vfo_flags_from_hamlib_vfo(1 | (1 << 10)),
+            vec![proto::RigVfoFlag::A as i32]
+        );
+    }
+}
