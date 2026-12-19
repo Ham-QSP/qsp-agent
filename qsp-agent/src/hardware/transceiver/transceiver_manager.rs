@@ -111,7 +111,6 @@ impl Drop for RigCall<'_> {
 }
 
 pub struct TransceiverManager {
-    hamlib: Hamlib,
     rig: Mutex<Rig>,
     state: Mutex<TransceiverState>,
     caps: Mutex<RigCaps>,
@@ -184,7 +183,6 @@ impl TransceiverManager {
         })?;
 
         let manager = Arc::new(TransceiverManager {
-            hamlib,
             rig: Mutex::new(rig),
             state: Mutex::new(TransceiverState {
                 main_vfo_freq: 0,
