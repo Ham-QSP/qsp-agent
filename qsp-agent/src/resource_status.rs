@@ -160,4 +160,48 @@ mod tests {
         assert_eq!(resources[1].state, proto::ResourceState::Pending as i32);
         assert_eq!(ResourceStatuses::default().audio, ResourceStatus::Pending);
     }
+
+    #[test]
+    fn each_step_maps_to_its_proto_step() {
+        let steps = [
+            (
+                ResourceStep::TransceiverConnecting,
+                proto::ResourceStep::TransceiverConnecting,
+            ),
+            (
+                ResourceStep::TransceiverPoweringOn,
+                proto::ResourceStep::TransceiverPoweringOn,
+            ),
+            (
+                ResourceStep::AudioOpening,
+                proto::ResourceStep::AudioOpening,
+            ),
+            (
+                ResourceStep::AudioWaitingForTransceiver,
+                proto::ResourceStep::AudioWaitingForTransceiver,
+            ),
+        ];
+        for (step, expected) in steps {
+            let statuses = ResourceStatuses {
+                transceiver: ResourceStatus::InProgress(step.clone()),
+                audio: ResourceStatus::InProgress(step.clone()),
+            };
+            for resource in resources(&status_message(&statuses)) {
+                assert_eq!(resource.state, proto::ResourceState::InProgress as i32);
+                assert_eq!(resource.step, expected as i32, "{step:?}");
+                assert!(resource.error_message.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pending_has_no_step_nor_message() {
+        let resources = resources(&status_message(&ResourceStatuses::default()));
+
+        for resource in resources {
+            assert_eq!(resource.state, proto::ResourceState::Pending as i32);
+            assert_eq!(resource.step, proto::ResourceStep::Unspecified as i32);
+            assert!(resource.error_message.is_empty());
+        }
+    }
 }
