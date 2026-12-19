@@ -2221,8 +2221,8 @@ dependencies = [
 
 [[package]]
 name = "qsp-proto-files"
-version = "0.2.0"
-source = "git+https://github.com/ham-qsp/qsp-proto-files.git?tag=v0.2.0#b684a8058a7a0330381f275bdb5f861dbb601ca3"
+version = "0.3.0"
+source = "git+https://github.com/ham-qsp/qsp-proto-files.git?tag=v0.3.0#caabbb40d882c91f468a7054566ed93df6edc5f5"
 dependencies = [
  "prost",
  "prost-build",

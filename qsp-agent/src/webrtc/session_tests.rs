@@ -35,9 +35,7 @@ use qsp_proto_files::qsp::message::v1::agent_control_message::Message as AgentCo
 use qsp_proto_files::qsp::message::v1::agent_message::AgentMessage as AgentPayload;
 use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage as TransceiverPayload;
 use qsp_proto_files::qsp::message::v1::{
-    AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage, TrxFilterMessage,
-    TrxFrequencyMessage, TrxFunction, TrxFunctionMessage, TrxLevel, TrxLevelMessage,
-    TrxModeMessage, TrxPowerCapability, TrxPowerMessage, TrxPowerState, TrxVfoMode,
+    AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -225,7 +223,7 @@ fn is_capabilities(message: &AgentControlMessage) -> bool {
     matches!(
         &message.message,
         Some(AgentControlPayload::Transceiver(TransceiverMessage {
-            transceiver_message: Some(TransceiverPayload::TrxCapabilitiesMessage(_)),
+            transceiver_message: Some(TransceiverPayload::RigCapabilitiesMessage(_)),
         }))
     )
 }
@@ -244,18 +242,20 @@ fn hello() -> AgentControlMessage {
 fn frequency(frequency: u64) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
-            transceiver_message: Some(TransceiverPayload::FrequencyMessage(TrxFrequencyMessage {
-                vfo_id: 0,
-                frequency,
-            })),
+            transceiver_message: Some(TransceiverPayload::FrequencyMessage(
+                proto::RigFrequencyMessage {
+                    vfo_id: 0,
+                    frequency,
+                },
+            )),
         })),
     }
 }
 
-fn level(level: TrxLevel, value: f32) -> AgentControlMessage {
+fn level(level: proto::RigLevel, value: f32) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
-            transceiver_message: Some(TransceiverPayload::LevelMessage(TrxLevelMessage {
+            transceiver_message: Some(TransceiverPayload::LevelMessage(proto::RigLevelMessage {
                 vfo_id: 0,
                 level: level as i32,
                 value,
@@ -264,7 +264,7 @@ fn level(level: TrxLevel, value: f32) -> AgentControlMessage {
     }
 }
 
-fn as_level(message: &AgentControlMessage, wanted: TrxLevel) -> Option<f32> {
+fn as_level(message: &AgentControlMessage, wanted: proto::RigLevel) -> Option<f32> {
     match &message.message {
         Some(AgentControlPayload::Transceiver(TransceiverMessage {
             transceiver_message: Some(TransceiverPayload::LevelMessage(level)),
@@ -274,7 +274,7 @@ fn as_level(message: &AgentControlMessage, wanted: TrxLevel) -> Option<f32> {
 }
 
 /// Reads messages until a level update of `wanted` with this value arrives.
-async fn wait_for_level(client: &TestClient, wanted: TrxLevel, value: f32) {
+async fn wait_for_level(client: &TestClient, wanted: proto::RigLevel, value: f32) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -287,19 +287,21 @@ async fn wait_for_level(client: &TestClient, wanted: TrxLevel, value: f32) {
     }
 }
 
-fn function(function: TrxFunction, enabled: bool) -> AgentControlMessage {
+fn function(function: proto::RigFunction, enabled: bool) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
-            transceiver_message: Some(TransceiverPayload::FunctionMessage(TrxFunctionMessage {
-                vfo_id: 0,
-                function: function as i32,
-                enabled,
-            })),
+            transceiver_message: Some(TransceiverPayload::FunctionMessage(
+                proto::RigFunctionMessage {
+                    vfo_id: 0,
+                    function: function as i32,
+                    enabled,
+                },
+            )),
         })),
     }
 }
 
-fn as_function(message: &AgentControlMessage, wanted: TrxFunction) -> Option<bool> {
+fn as_function(message: &AgentControlMessage, wanted: proto::RigFunction) -> Option<bool> {
     match &message.message {
         Some(AgentControlPayload::Transceiver(TransceiverMessage {
             transceiver_message: Some(TransceiverPayload::FunctionMessage(function)),
@@ -309,7 +311,7 @@ fn as_function(message: &AgentControlMessage, wanted: TrxFunction) -> Option<boo
 }
 
 /// Reads messages until a function update of `wanted` with this state arrives.
-async fn wait_for_function(client: &TestClient, wanted: TrxFunction, enabled: bool) {
+async fn wait_for_function(client: &TestClient, wanted: proto::RigFunction, enabled: bool) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -325,7 +327,7 @@ async fn wait_for_function(client: &TestClient, wanted: TrxFunction, enabled: bo
 fn filter(width_hz: u32) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
-            transceiver_message: Some(TransceiverPayload::FilterMessage(TrxFilterMessage {
+            transceiver_message: Some(TransceiverPayload::FilterMessage(proto::RigFilterMessage {
                 vfo_id: 0,
                 width_hz,
             })),
@@ -333,10 +335,10 @@ fn filter(width_hz: u32) -> AgentControlMessage {
     }
 }
 
-fn power(state: TrxPowerState) -> AgentControlMessage {
+fn power(state: proto::RigPowerState) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
-            transceiver_message: Some(TransceiverPayload::PowerMessage(TrxPowerMessage {
+            transceiver_message: Some(TransceiverPayload::PowerMessage(proto::RigPowerMessage {
                 state: state as i32,
             })),
         })),
@@ -353,7 +355,7 @@ fn as_power(message: &AgentControlMessage) -> Option<i32> {
 }
 
 /// Reads messages until a power update with this state arrives.
-async fn wait_for_power(client: &TestClient, state: TrxPowerState) {
+async fn wait_for_power(client: &TestClient, state: proto::RigPowerState) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -366,10 +368,10 @@ async fn wait_for_power(client: &TestClient, state: TrxPowerState) {
     }
 }
 
-fn mode(mode: TrxVfoMode) -> AgentControlMessage {
+fn mode(mode: proto::RigVfoMode) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
-            transceiver_message: Some(TransceiverPayload::ModeMessage(TrxModeMessage {
+            transceiver_message: Some(TransceiverPayload::ModeMessage(proto::RigModeMessage {
                 vfo_id: 0,
                 mode: mode as i32,
             })),
@@ -429,7 +431,7 @@ async fn next_message(client: &TestClient, timeout: Duration) -> Option<AgentCon
 async fn read_until_capabilities(
     client: &TestClient,
 ) -> (
-    qsp_proto_files::qsp::message::v1::TrxCapabilitiesMessage,
+    qsp_proto_files::qsp::message::v1::RigCapabilitiesMessage,
     Vec<AgentControlMessage>,
 ) {
     let deadline = Instant::now() + TIMEOUT;
@@ -441,7 +443,7 @@ async fn read_until_capabilities(
             .expect("transceiver capabilities within TIMEOUT");
         match message.message {
             Some(AgentControlPayload::Transceiver(TransceiverMessage {
-                transceiver_message: Some(TransceiverPayload::TrxCapabilitiesMessage(caps)),
+                transceiver_message: Some(TransceiverPayload::RigCapabilitiesMessage(caps)),
             })) => return (caps, before),
             _ => before.push(message),
         }
@@ -544,7 +546,7 @@ async fn the_capabilities_list_the_squelch_of_the_rig() {
     let squelch = capabilities
         .levels
         .iter()
-        .find(|level| level.level == TrxLevel::Squelch as i32)
+        .find(|level| level.level == proto::RigLevel::Squelch as i32)
         .expect("the dummy rig has a squelch");
     assert!(squelch.readable && squelch.settable);
     assert_eq!((squelch.min, squelch.max), (0.0, 1.0));
@@ -557,9 +559,9 @@ async fn a_squelch_command_comes_back_as_a_level_update() {
     client.wait_data_channel_open().await;
 
     client.send(hello()).await;
-    client.send(level(TrxLevel::Squelch, 0.5)).await;
+    client.send(level(proto::RigLevel::Squelch, 0.5)).await;
 
-    wait_for_level(&client, TrxLevel::Squelch, 0.5).await;
+    wait_for_level(&client, proto::RigLevel::Squelch, 0.5).await;
     // The rig holds it: the next reading of the polling gives the same value
     assert_eq!(
         transceiver.current_level(hamlib::rig::RigLevel::Squelch),
@@ -574,9 +576,9 @@ async fn a_squelch_out_of_range_is_brought_back_into_it() {
     client.wait_data_channel_open().await;
 
     client.send(hello()).await;
-    client.send(level(TrxLevel::Squelch, 7.0)).await;
+    client.send(level(proto::RigLevel::Squelch, 7.0)).await;
 
-    wait_for_level(&client, TrxLevel::Squelch, 1.0).await;
+    wait_for_level(&client, proto::RigLevel::Squelch, 1.0).await;
 }
 
 #[tokio::test]
@@ -586,11 +588,11 @@ async fn a_level_the_agent_does_not_handle_changes_nothing() {
     client.wait_data_channel_open().await;
 
     client.send(hello()).await;
-    client.send(level(TrxLevel::Unspecified, 0.5)).await;
-    client.send(level(TrxLevel::Squelch, 0.25)).await;
+    client.send(level(proto::RigLevel::Unspecified, 0.5)).await;
+    client.send(level(proto::RigLevel::Squelch, 0.25)).await;
 
     // The unknown level is dropped, the commands that follow still work
-    wait_for_level(&client, TrxLevel::Squelch, 0.25).await;
+    wait_for_level(&client, proto::RigLevel::Squelch, 0.25).await;
 }
 
 #[tokio::test]
@@ -603,9 +605,9 @@ async fn the_capabilities_list_the_noise_functions_levels_and_preamp_of_the_rig(
     let (capabilities, _) = read_until_capabilities(&client).await;
 
     for wanted in [
-        TrxLevel::NoiseReduction,
-        TrxLevel::NoiseBlanker,
-        TrxLevel::Preamp,
+        proto::RigLevel::NoiseReduction,
+        proto::RigLevel::NoiseBlanker,
+        proto::RigLevel::Preamp,
     ] {
         assert!(
             capabilities
@@ -615,7 +617,10 @@ async fn the_capabilities_list_the_noise_functions_levels_and_preamp_of_the_rig(
             "{wanted:?} level"
         );
     }
-    for wanted in [TrxFunction::NoiseReduction, TrxFunction::NoiseBlanker] {
+    for wanted in [
+        proto::RigFunction::NoiseReduction,
+        proto::RigFunction::NoiseBlanker,
+    ] {
         assert!(
             capabilities
                 .functions
@@ -635,18 +640,18 @@ async fn a_function_command_comes_back_as_a_function_update() {
 
     client.send(hello()).await;
     client
-        .send(function(TrxFunction::NoiseReduction, true))
+        .send(function(proto::RigFunction::NoiseReduction, true))
         .await;
-    wait_for_function(&client, TrxFunction::NoiseReduction, true).await;
+    wait_for_function(&client, proto::RigFunction::NoiseReduction, true).await;
     assert_eq!(
         transceiver.current_function(hamlib::rig::RigFunction::NoiseReduction),
         Some(true)
     );
 
     client
-        .send(function(TrxFunction::NoiseReduction, false))
+        .send(function(proto::RigFunction::NoiseReduction, false))
         .await;
-    wait_for_function(&client, TrxFunction::NoiseReduction, false).await;
+    wait_for_function(&client, proto::RigFunction::NoiseReduction, false).await;
 }
 
 #[tokio::test]
@@ -656,13 +661,15 @@ async fn the_noise_levels_and_the_preamp_can_be_set() {
     client.wait_data_channel_open().await;
 
     client.send(hello()).await;
-    client.send(level(TrxLevel::NoiseReduction, 0.75)).await;
-    client.send(level(TrxLevel::NoiseBlanker, 0.5)).await;
-    client.send(level(TrxLevel::Preamp, 10.0)).await;
+    client
+        .send(level(proto::RigLevel::NoiseReduction, 0.75))
+        .await;
+    client.send(level(proto::RigLevel::NoiseBlanker, 0.5)).await;
+    client.send(level(proto::RigLevel::Preamp, 10.0)).await;
 
-    wait_for_level(&client, TrxLevel::NoiseReduction, 0.75).await;
-    wait_for_level(&client, TrxLevel::NoiseBlanker, 0.5).await;
-    wait_for_level(&client, TrxLevel::Preamp, 10.0).await;
+    wait_for_level(&client, proto::RigLevel::NoiseReduction, 0.75).await;
+    wait_for_level(&client, proto::RigLevel::NoiseBlanker, 0.5).await;
+    wait_for_level(&client, proto::RigLevel::Preamp, 10.0).await;
 }
 
 #[tokio::test]
@@ -679,8 +686,8 @@ async fn a_preamp_the_rig_does_not_list_is_refused() {
 
     // 0 (off) is always allowed
     client.send(hello()).await;
-    client.send(level(TrxLevel::Preamp, 0.0)).await;
-    wait_for_level(&client, TrxLevel::Preamp, 0.0).await;
+    client.send(level(proto::RigLevel::Preamp, 0.0)).await;
+    wait_for_level(&client, proto::RigLevel::Preamp, 0.0).await;
 }
 
 #[tokio::test]
@@ -695,7 +702,7 @@ async fn the_capabilities_list_the_filter_widths_of_each_mode() {
     let usb = capabilities
         .filters
         .iter()
-        .find(|filters| filters.mode == TrxVfoMode::Usb as i32)
+        .find(|filters| filters.mode == proto::RigVfoMode::Usb as i32)
         .expect("filters for USB");
     assert_eq!(usb.normal_width_hz, 2400);
     assert_eq!(usb.widths_hz, vec![1800, 2400, 3000]);
@@ -708,7 +715,7 @@ async fn a_filter_command_comes_back_as_a_filter_update() {
     client.wait_data_channel_open().await;
 
     client.send(hello()).await;
-    client.send(mode(TrxVfoMode::Usb)).await;
+    client.send(mode(proto::RigVfoMode::Usb)).await;
     // The mode takes its normal width first
     wait_for_filter(&client, 2400).await;
 
@@ -733,7 +740,7 @@ async fn the_capabilities_tell_whether_the_rig_can_be_powered_on_and_off() {
 
     assert_eq!(
         capabilities.power,
-        Some(TrxPowerCapability {
+        Some(proto::RigPowerCapability {
             readable: true,
             settable: true
         })
@@ -747,14 +754,14 @@ async fn a_client_powers_the_rig_off_and_on() {
     client.wait_data_channel_open().await;
     client.send(hello()).await;
     // The rig is on: the state a client gets with the others
-    wait_for_power(&client, TrxPowerState::On).await;
+    wait_for_power(&client, proto::RigPowerState::On).await;
 
-    client.send(power(TrxPowerState::Off)).await;
-    wait_for_power(&client, TrxPowerState::Off).await;
+    client.send(power(proto::RigPowerState::Off)).await;
+    wait_for_power(&client, proto::RigPowerState::Off).await;
     assert!(transceiver.is_off());
 
-    client.send(power(TrxPowerState::On)).await;
-    wait_for_power(&client, TrxPowerState::On).await;
+    client.send(power(proto::RigPowerState::On)).await;
+    wait_for_power(&client, proto::RigPowerState::On).await;
     assert!(!transceiver.is_off());
 }
 
@@ -765,9 +772,9 @@ async fn an_unspecified_power_state_is_no_command() {
     client.wait_data_channel_open().await;
     client.send(hello()).await;
 
-    client.send(power(TrxPowerState::Unspecified)).await;
-    client.send(power(TrxPowerState::Off)).await;
-    wait_for_power(&client, TrxPowerState::Off).await;
+    client.send(power(proto::RigPowerState::Unspecified)).await;
+    client.send(power(proto::RigPowerState::Off)).await;
+    wait_for_power(&client, proto::RigPowerState::Off).await;
     assert!(transceiver.is_off());
     transceiver.set_power(hamlib::rig::RigPower::On).unwrap();
 }
@@ -779,11 +786,11 @@ async fn a_new_mode_takes_the_normal_filter_width_of_the_mode() {
     client.wait_data_channel_open().await;
 
     client.send(hello()).await;
-    client.send(mode(TrxVfoMode::Usb)).await;
+    client.send(mode(proto::RigVfoMode::Usb)).await;
     client.send(filter(1800)).await;
     wait_for_filter(&client, 1800).await;
 
-    client.send(mode(TrxVfoMode::Cw)).await;
+    client.send(mode(proto::RigVfoMode::Cw)).await;
     wait_for_filter(&client, 500).await;
 }
 
@@ -794,18 +801,18 @@ async fn a_level_the_rig_refuses_is_dropped_and_the_next_commands_still_work() {
     client.wait_data_channel_open().await;
 
     client.send(hello()).await;
-    client.send(level(TrxLevel::Squelch, f32::NAN)).await;
+    client.send(level(proto::RigLevel::Squelch, f32::NAN)).await;
     client
-        .send(function(TrxFunction::NoiseReduction, true))
+        .send(function(proto::RigFunction::NoiseReduction, true))
         .await;
     client.send(filter(2400)).await;
-    client.send(level(TrxLevel::Squelch, 0.75)).await;
+    client.send(level(proto::RigLevel::Squelch, 0.75)).await;
 
-    wait_for_level(&client, TrxLevel::Squelch, 0.75).await;
+    wait_for_level(&client, proto::RigLevel::Squelch, 0.75).await;
     // The same value again is not sent again
-    client.send(level(TrxLevel::Squelch, 0.75)).await;
-    client.send(level(TrxLevel::Squelch, 0.5)).await;
-    wait_for_level(&client, TrxLevel::Squelch, 0.5).await;
+    client.send(level(proto::RigLevel::Squelch, 0.75)).await;
+    client.send(level(proto::RigLevel::Squelch, 0.5)).await;
+    wait_for_level(&client, proto::RigLevel::Squelch, 0.5).await;
 }
 
 #[tokio::test]
