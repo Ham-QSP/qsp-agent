@@ -16,6 +16,8 @@ use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::hardware::transceiver::transceiver_state::{
     TransceiverMode, TransceiverParameter, TransceiverSubsystem,
 };
+use crate::resource_status::{status_message, ResourceStatuses};
+use crate::webrtc::session_resources::SessionResourcesView;
 use crate::webrtc::transceiver_mapping::{
     band_to_transceiver_band, rig_function_to_trx_function, rig_level_to_trx_level,
     rig_power_to_trx_power_state, transceiver_mode_to_trx_vfo_mode, trx_function_to_rig_function,
@@ -42,6 +44,8 @@ use qsp_proto_files::qsp::message::v1::{
     TrxVfoMode, TrxVfoOperation, TrxVfoOperationMessage,
 };
 use std::sync::Arc;
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tracing::{debug, error, warn};
 use webrtc::data_channel::DataChannel;
 use webrtc::error::Error;
@@ -49,19 +53,32 @@ use webrtc::error::Error;
 pub struct CommandSession {
     hello_done: bool,
     data_channel: Arc<dyn DataChannel>,
-    transceiver_manager: Arc<TransceiverManager>,
+    resources: SessionResourcesView,
+    /// What the session sends to the client since the hello, stopped when the command session is dropped.
+    tasks: Vec<AbortHandle>,
+}
+
+impl Drop for CommandSession {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
 }
 
 impl CommandSession {
-    pub fn new(
-        data_channel: Arc<dyn DataChannel>,
-        transceiver_manager: Arc<TransceiverManager>,
-    ) -> Self {
+    pub fn new(data_channel: Arc<dyn DataChannel>, resources: SessionResourcesView) -> Self {
         Self {
             hello_done: false,
             data_channel,
-            transceiver_manager,
+            resources,
+            tasks: Vec::new(),
         }
+    }
+
+    /// The rig, once it is ready.
+    fn transceiver_manager(&self) -> Option<Arc<TransceiverManager>> {
+        self.resources.transceiver.borrow().clone()
     }
     pub fn command_received(&mut self, message: &AgentControlMessage) {
         let payload_type = CommandSession::agent_control_payload_type(message);
@@ -77,14 +94,11 @@ impl CommandSession {
                         if !self.hello_done {
                             debug!("Hello received from DataChannel");
                             self.hello_done = true;
-                            tokio::spawn(CommandSession::send_transceiver_caps(
+                            let task = tokio::spawn(CommandSession::serve_hello(
                                 self.data_channel.clone(),
-                                self.transceiver_manager.get_caps(),
+                                self.resources.clone(),
                             ));
-                            tokio::spawn(CommandSession::transceiver_event_loop(
-                                self.data_channel.clone(),
-                                self.transceiver_manager.clone(),
-                            ));
+                            self.tasks.push(task.abort_handle());
                         }
                     }
                     Some(AgentPayload::Status(_)) => {
@@ -115,14 +129,17 @@ impl CommandSession {
     }
 
     fn command_transceiver_received(&self, payload: &TransceiverPayload) {
+        let Some(transceiver_manager) = self.transceiver_manager() else {
+            warn!("Transceiver command ignored: the transceiver is not ready");
+            return;
+        };
         match payload {
             TransceiverPayload::FrequencyMessage(frequency) => {
                 debug!(
                     "Frequency command received for VFO {}: {}",
                     frequency.vfo_id, frequency.frequency
                 );
-                self.transceiver_manager
-                    .set_frequency(frequency.vfo_id, frequency.frequency);
+                transceiver_manager.set_frequency(frequency.vfo_id, frequency.frequency);
             }
             TransceiverPayload::ModeMessage(mode) => {
                 let Some(transceiver_mode) = TrxVfoMode::try_from(mode.mode)
@@ -137,10 +154,7 @@ impl CommandSession {
                     "Mode command received for VFO {}: {:?}",
                     mode.vfo_id, transceiver_mode
                 );
-                if let Err(error) = self
-                    .transceiver_manager
-                    .set_mode(mode.vfo_id, transceiver_mode)
-                {
+                if let Err(error) = transceiver_manager.set_mode(mode.vfo_id, transceiver_mode) {
                     error!(
                         "Failed to set VFO {} mode to {:?}: {}",
                         mode.vfo_id, transceiver_mode, error.message
@@ -160,7 +174,7 @@ impl CommandSession {
                     "Band command received for VFO {}: {:?}",
                     band.vfo_id, transceiver_band
                 );
-                if let Err(error) = self.transceiver_manager.set_band(transceiver_band) {
+                if let Err(error) = transceiver_manager.set_band(transceiver_band) {
                     error!(
                         "Failed to set transceiver band to {:?}: {}",
                         transceiver_band, error.message
@@ -184,8 +198,7 @@ impl CommandSession {
                     level.vfo_id, rig_level, level.value
                 );
                 if let Err(error) =
-                    self.transceiver_manager
-                        .set_level(level.vfo_id, rig_level, level.value)
+                    transceiver_manager.set_level(level.vfo_id, rig_level, level.value)
                 {
                     error!(
                         "Failed to set VFO {} level {:?}: {}",
@@ -209,7 +222,7 @@ impl CommandSession {
                     "Function command received for VFO {}: {:?} = {}",
                     function.vfo_id, rig_function, function.enabled
                 );
-                if let Err(error) = self.transceiver_manager.set_function(
+                if let Err(error) = transceiver_manager.set_function(
                     function.vfo_id,
                     rig_function,
                     function.enabled,
@@ -223,7 +236,7 @@ impl CommandSession {
             TransceiverPayload::FilterMessage(filter) => {
                 let (vfo_id, width_hz) = (filter.vfo_id, filter.width_hz);
                 debug!("Filter command received for VFO {vfo_id}: {width_hz} Hz");
-                if let Err(error) = self.transceiver_manager.set_filter_width(vfo_id, width_hz) {
+                if let Err(error) = transceiver_manager.set_filter_width(vfo_id, width_hz) {
                     let reason = error.message;
                     error!("Failed to set VFO {vfo_id} filter width to {width_hz} Hz: {reason}");
                 }
@@ -237,7 +250,7 @@ impl CommandSession {
                     return;
                 };
                 debug!("Power command received: {rig_power:?}");
-                if let Err(error) = self.transceiver_manager.set_power(rig_power) {
+                if let Err(error) = transceiver_manager.set_power(rig_power) {
                     error!("Failed to power the rig {rig_power:?}: {}", error.message);
                 }
             }
@@ -252,9 +265,8 @@ impl CommandSession {
                     "VFO operation command received for VFO {}: {:?}",
                     vfo_operation.vfo_id, operation
                 );
-                if let Err(error) = self
-                    .transceiver_manager
-                    .vfo_operation(vfo_operation.vfo_id, operation)
+                if let Err(error) =
+                    transceiver_manager.vfo_operation(vfo_operation.vfo_id, operation)
                 {
                     error!(
                         "Failed to run VFO {} operation {:?}: {}",
@@ -290,6 +302,55 @@ impl CommandSession {
             }
             None => "none",
         }
+    }
+
+    /// Answers the hello: the statuses of the resources at once and at each change, and the rig (capabilities,
+    /// then its state) as soon as it is ready.
+    async fn serve_hello(data_channel: Arc<dyn DataChannel>, resources: SessionResourcesView) {
+        let SessionResourcesView {
+            mut statuses,
+            transceiver,
+            ..
+        } = resources;
+        let status = status_message(&statuses.borrow_and_update());
+        if !send_update(data_channel.clone(), &status, "status").await {
+            return;
+        }
+        tokio::join!(
+            CommandSession::relay_statuses(data_channel.clone(), statuses),
+            CommandSession::serve_transceiver(data_channel, transceiver)
+        );
+    }
+
+    async fn relay_statuses(
+        data_channel: Arc<dyn DataChannel>,
+        mut statuses: watch::Receiver<ResourceStatuses>,
+    ) {
+        while statuses.changed().await.is_ok() {
+            let status = status_message(&statuses.borrow_and_update());
+            if !send_update(data_channel.clone(), &status, "status").await {
+                break;
+            }
+        }
+    }
+
+    async fn serve_transceiver(
+        data_channel: Arc<dyn DataChannel>,
+        mut transceiver: watch::Receiver<Option<Arc<TransceiverManager>>>,
+    ) {
+        let Ok(ready) = transceiver
+            .wait_for(Option::is_some)
+            .await
+            .map(|ready| ready.clone())
+        else {
+            return;
+        };
+        let Some(transceiver_manager) = ready else {
+            return;
+        };
+        CommandSession::send_transceiver_caps(data_channel.clone(), transceiver_manager.get_caps())
+            .await;
+        CommandSession::transceiver_event_loop(data_channel, transceiver_manager).await;
     }
 
     async fn send_transceiver_caps(data_channel: Arc<dyn DataChannel>, caps: RigCaps) {

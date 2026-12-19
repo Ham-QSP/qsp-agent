@@ -16,11 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use tokio::sync::watch;
 use tracing::info;
 
 use crate::audio::AudioSource;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
+use crate::resource_status::{ResourceStatus, ResourceStatuses};
+use crate::webrtc::session_resources::SessionResourcesView;
 use crate::webrtc::webrtc_session::WebrtcSession;
 
 const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
@@ -86,14 +89,22 @@ impl WebrtcSessionManager {
         })
         .await??;
 
-        let mut session = WebrtcSession::create_session(
-            client_sdp,
-            audio_lease.subscribe(),
-            transceiver_lease.resource().as_ref().clone(),
-            vec![STUN_SERVERS.to_owned()],
-        )
-        .await?;
-        session.keep((transceiver_lease, audio_lease));
+        // Both resources are already open: the session sees them ready from the start.
+        let statuses = watch::channel(ResourceStatuses {
+            transceiver: ResourceStatus::Ready,
+            audio: ResourceStatus::Ready,
+        })
+        .0;
+        let transceiver = watch::channel(Some(transceiver_lease.resource().as_ref().clone())).0;
+        let audio = watch::channel(Some(audio_lease.subscribe())).0;
+        let view = SessionResourcesView {
+            statuses: statuses.subscribe(),
+            transceiver: transceiver.subscribe(),
+            audio: audio.subscribe(),
+        };
+        let mut session =
+            WebrtcSession::create_session(client_sdp, view, vec![STUN_SERVERS.to_owned()]).await?;
+        session.keep((transceiver_lease, audio_lease, statuses, transceiver, audio));
         let mut sessions = self.sessions.lock().unwrap();
         let uuid = session.agent_rtc_uuid.clone();
         let agent_sdp = Box::new(session.agent_sdp.as_ref().clone());
