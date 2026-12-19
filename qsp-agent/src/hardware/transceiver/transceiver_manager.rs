@@ -78,6 +78,20 @@ fn rit_writes(caps: Option<RigRitCaps>, rit: RigRit) -> Result<(i32, Option<bool
     }
 }
 
+/// The RIT in force once written, as the next poll reads it back: without a switch of its own, the RIT is on
+/// when its offset is not 0, and turning it off writes an offset of 0.
+fn rit_in_force(rit: RigRit, switchable: bool) -> RigRit {
+    if switchable {
+        rit
+    } else {
+        let offset_hz = if rit.enabled { rit.offset_hz } else { 0 };
+        RigRit {
+            enabled: offset_hz != 0,
+            offset_hz,
+        }
+    }
+}
+
 /// How the agent follows the frequency and the mode of the rig.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UpdateSource {
@@ -759,26 +773,26 @@ impl TransceiverManager {
         self.ensure_on()?;
         let caps = self.caps.lock().unwrap().rit;
         let (offset_hz, switch) = rit_writes(caps, rit)?;
-        {
+        let written = {
             let rig = self.rig();
-            rig.set_rit(vfo_id, offset_hz).map_err(|e| IOError {
-                message: e.message.to_string(),
-            })?;
-            if let Some(enabled) = switch {
-                rig.set_rit_enabled(vfo_id, enabled).map_err(|e| IOError {
+            rig.set_rit(vfo_id, offset_hz)
+                .map_err(|e| IOError {
                     message: e.message.to_string(),
-                })?;
-            }
+                })
+                .and_then(|()| match switch {
+                    Some(enabled) => rig.set_rit_enabled(vfo_id, enabled).map_err(|e| IOError {
+                        message: e.message.to_string(),
+                    }),
+                    None => Ok(()),
+                })
+        };
+        if let Err(error) = written {
+            // The rig may have taken the offset and not the switch: the next poll reads the RIT again
+            self.read_everything.store(true, Ordering::SeqCst);
+            return Err(error);
         }
 
-        let in_force = RigRit {
-            enabled: rit.enabled,
-            offset_hz: if switch.is_some() || rit.enabled {
-                rit.offset_hz
-            } else {
-                0
-            },
-        };
+        let in_force = rit_in_force(rit, switch.is_some());
         let changed = self.state.lock().unwrap().rit.replace(in_force) != Some(in_force);
         if changed {
             self.send_state_update(TransceiverStateMessage {
@@ -1225,6 +1239,52 @@ mod tests {
             ..RIT
         };
         assert!(rit_writes(Some(read_only), rit).is_err());
+    }
+
+    #[test]
+    fn a_rit_without_a_switch_is_on_when_its_offset_is_not_zero() {
+        let on_at_zero = RigRit {
+            enabled: true,
+            offset_hz: 0,
+        };
+        // As the next poll reads it: no switch to tell, only the offset
+        assert_eq!(
+            rit_in_force(on_at_zero, false),
+            RigRit {
+                enabled: false,
+                offset_hz: 0
+            }
+        );
+        let off = RigRit {
+            enabled: false,
+            offset_hz: 500,
+        };
+        assert_eq!(
+            rit_in_force(off, false),
+            RigRit {
+                enabled: false,
+                offset_hz: 0
+            }
+        );
+        // With a switch, what was asked is in force, the offset kept
+        assert_eq!(rit_in_force(off, true), off);
+        assert_eq!(rit_in_force(on_at_zero, true), on_at_zero);
+    }
+
+    #[tokio::test]
+    async fn a_rit_the_rig_fails_to_write_is_read_again_at_the_next_poll() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        assert!(!transceiver.read_everything.load(Ordering::SeqCst));
+
+        // The rig has no such VFO: its write fails, and may have been half done
+        let rit = RigRit {
+            enabled: true,
+            offset_hz: 100,
+        };
+        assert!(transceiver.set_rit(0x1234_5678, rit).is_err());
+
+        assert!(transceiver.read_everything.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
