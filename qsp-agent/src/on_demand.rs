@@ -208,6 +208,7 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         self.availability.subscribe()
     }
 
+    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.state.lock().unwrap().resource.is_some()
     }
@@ -250,7 +251,8 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
 }
 
 impl<R: Send + Sync + 'static> Lease<R> {
-    /// The shared resource, for what has to hold it beyond the lease.
+    /// The shared resource, for the tests that check it is the same one.
+    #[cfg(test)]
     pub fn resource(&self) -> Arc<R> {
         self.resource.clone()
     }

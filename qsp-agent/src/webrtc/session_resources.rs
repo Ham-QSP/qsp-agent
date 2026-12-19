@@ -26,7 +26,7 @@ use tracing::{info, warn};
 
 use crate::audio::{AudioEncodedFrame, AudioSource};
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
-use crate::on_demand::{Lease, OnDemand};
+use crate::on_demand::{Availability, Lease, OnDemand};
 use crate::resource_status::{ResourceStatus, ResourceStatuses, ResourceStep};
 use crate::webrtc::webrtc_session_manager::{AudioResource, TransceiverResource};
 
@@ -120,7 +120,8 @@ impl Preparation {
         &self,
         transceiver: TransceiverResource,
     ) -> Option<TransceiverLease> {
-        if !transceiver.is_open() {
+        // The watch, not `is_open`: that one waits for the lock a closing holds while the rig powers off
+        if *transceiver.availability().borrow() != Availability::Open {
             self.set_transceiver(ResourceStatus::InProgress(
                 ResourceStep::TransceiverConnecting,
             ));
