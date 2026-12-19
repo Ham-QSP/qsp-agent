@@ -1775,8 +1775,10 @@ async fn an_audio_error_keeps_the_session() {
 async fn the_answer_does_not_wait_for_a_slow_rig() {
     use std::sync::atomic::Ordering;
     let _guard = hamlib_test_guard().await;
-    let resources = resources_with(true, || {
-        std::thread::sleep(Duration::from_secs(3));
+    // The gate is never released: the rig opens once the 3 s wait on it times out
+    let (_release, gate) = flume::unbounded::<()>();
+    let resources = resources_with(true, move || {
+        let _ = gate.recv_timeout(Duration::from_secs(3));
         Ok(dummy_transceiver())
     });
     let manager = manager_of(&resources, Duration::from_millis(300));
