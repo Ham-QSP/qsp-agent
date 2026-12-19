@@ -19,4 +19,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 #![allow(dead_code)]
 #![allow(unused_imports)]
 #![allow(unnecessary_transmutes)]
+#![allow(unknown_lints)]
+#![allow(suspicious_runtime_symbol_definitions)]
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
