@@ -14,19 +14,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
-use tokio::sync::watch;
-use tracing::info;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
 use crate::audio::AudioSource;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
-use crate::resource_status::{ResourceStatus, ResourceStatuses};
-use crate::webrtc::session_resources::SessionResourcesView;
+use crate::resource_status::ResourceStatus;
+use crate::webrtc::session_resources::{ResourcePreparation, AUDIO_RETRY_DELAYS};
 use crate::webrtc::webrtc_session::WebrtcSession;
 
 const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
+
+/// How long a client sees the error of a rig that does not open before its session is closed.
+pub const TRANSCEIVER_ERROR_CLOSE_DELAY: Duration = Duration::from_secs(5);
 
 /// The audio capture, open while a session needs it.
 pub type AudioResource = Arc<OnDemand<Box<dyn AudioSource>>>;
@@ -37,17 +41,50 @@ pub struct WebrtcSessionManager {
     sessions: Arc<Mutex<Vec<WebrtcSession>>>,
     audio: AudioResource,
     transceiver: TransceiverResource,
-    /// A client that joins finds the rig on: it is powered on if it was turned off meanwhile.
-    auto_power: bool,
+    preparation: ResourcePreparation,
+    /// The wait before a session whose rig is in error is closed.
+    error_close_delay: Duration,
+}
+
+/// The preparation of the resources of a session, stopped with the session: its leases are released.
+struct PreparationTask(JoinHandle<()>);
+
+impl Drop for PreparationTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl WebrtcSessionManager {
+    /// `auto_power`: a client that joins finds the rig on, it is powered on if it was turned off meanwhile.
     pub fn new(audio: AudioResource, transceiver: TransceiverResource, auto_power: bool) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(Vec::new())),
             audio,
             transceiver,
-            auto_power,
+            preparation: ResourcePreparation {
+                audio_retry_delays: AUDIO_RETRY_DELAYS.to_vec(),
+                auto_power,
+            },
+            error_close_delay: TRANSCEIVER_ERROR_CLOSE_DELAY,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_delays(
+        audio: AudioResource,
+        transceiver: TransceiverResource,
+        auto_power: bool,
+        audio_retry_delays: Vec<Duration>,
+        error_close_delay: Duration,
+    ) -> Self {
+        Self {
+            preparation: ResourcePreparation {
+                audio_retry_delays,
+                auto_power,
+            },
+            error_close_delay,
+            ..Self::new(audio, transceiver, auto_power)
         }
     }
 
@@ -57,7 +94,6 @@ impl WebrtcSessionManager {
         audio: crate::audio::AudioBroadcast,
         transceiver_manager: Arc<TransceiverManager>,
     ) -> Self {
-        use std::time::Duration;
         Self::new(
             OnDemand::new(
                 "Test audio",
@@ -73,45 +109,25 @@ impl WebrtcSessionManager {
         )
     }
 
+    /// Answers the client at once; the rig and the audio capture are prepared afterwards, the session following
+    /// where they stand. They open for the first client and stay open while a session holds them.
     pub async fn add_session(&self, client_sdp: String) -> Result<(Box<String>, Arc<String>)> {
-        // The rig and the audio capture open for the first client and stay open while a session holds them.
-        // Opening blocks, and the rig first: a rig that does not answer opens no capture.
-        let (audio, transceiver) = (self.audio.clone(), self.transceiver.clone());
-        let auto_power = self.auto_power;
-        let (transceiver_lease, audio_lease) = tokio::task::spawn_blocking(move || {
-            let transceiver_lease = transceiver.acquire()?;
-            // The rig a first client opens is powered on by its opening, one that was turned off since is not
-            if auto_power {
-                transceiver_lease.power_on_if_off();
-            }
-            let audio_lease = audio.acquire()?;
-            anyhow::Ok((transceiver_lease, audio_lease))
-        })
-        .await??;
-
-        // Both resources are already open: the session sees them ready from the start.
-        let statuses = watch::channel(ResourceStatuses {
-            transceiver: ResourceStatus::Ready,
-            audio: ResourceStatus::Ready,
-        })
-        .0;
-        let transceiver = watch::channel(Some(transceiver_lease.resource().as_ref().clone())).0;
-        let audio = watch::channel(Some(audio_lease.subscribe())).0;
-        let view = SessionResourcesView {
-            statuses: statuses.subscribe(),
-            transceiver: transceiver.subscribe(),
-            audio: audio.subscribe(),
-        };
+        let (view, preparation) = self
+            .preparation
+            .start(self.audio.clone(), self.transceiver.clone());
+        // Dropped with the session, or here if the session cannot be created
+        let preparation = PreparationTask(preparation);
+        let statuses = view.statuses.clone();
         let mut session =
             WebrtcSession::create_session(client_sdp, view, vec![STUN_SERVERS.to_owned()]).await?;
-        session.keep((transceiver_lease, audio_lease, statuses, transceiver, audio));
-        let mut sessions = self.sessions.lock().unwrap();
+        session.keep(preparation);
         let uuid = session.agent_rtc_uuid.clone();
         let agent_sdp = Box::new(session.agent_sdp.as_ref().clone());
+        let ended = session.ended();
+        self.sessions.lock().unwrap().push(session);
 
         // A session whose peer connection failed or closed (browser gone) is removed,
         // which closes the connection and frees its sockets and tasks.
-        let ended = session.ended();
         let all_sessions = self.sessions.clone();
         let ended_uuid = uuid.clone();
         tokio::spawn(async move {
@@ -121,7 +137,29 @@ impl WebrtcSessionManager {
             }
         });
 
-        sessions.push(session);
+        // A rig that does not open leaves the session useless: it is closed once the client had time to see why.
+        // The statuses end with the preparation, so with the session.
+        let mut statuses = statuses;
+        let all_sessions = self.sessions.clone();
+        let failed_uuid = uuid.clone();
+        let error_close_delay = self.error_close_delay;
+        tokio::spawn(async move {
+            let failed = statuses
+                .wait_for(|s| matches!(s.transceiver, ResourceStatus::Error(_)))
+                .await
+                .is_ok();
+            if !failed {
+                return;
+            }
+            tokio::time::sleep(error_close_delay).await;
+            if Self::remove(&all_sessions, &failed_uuid) {
+                warn!(
+                    "Session {} closed: the transceiver is in error",
+                    failed_uuid
+                );
+            }
+        });
+
         Ok((agent_sdp, uuid))
     }
 
