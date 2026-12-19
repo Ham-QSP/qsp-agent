@@ -87,6 +87,9 @@ impl CommandSession {
                             ));
                         }
                     }
+                    Some(AgentPayload::Status(_)) => {
+                        error!("AgentControlMessage status is agent to client only");
+                    }
                     None => {
                         error!("AgentControlMessage agent payload is empty");
                     }
@@ -267,6 +270,7 @@ impl CommandSession {
             Some(AgentControlPayload::Agent(agent_message)) => {
                 match agent_message.agent_message.as_ref() {
                     Some(AgentPayload::Hello(_)) => "hello",
+                    Some(AgentPayload::Status(_)) => "status",
                     None => "agent_empty",
                 }
             }
