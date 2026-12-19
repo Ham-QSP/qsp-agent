@@ -15,17 +15,28 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 //! A resource that is open only while someone uses it.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::ops::Deref;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+use tokio::sync::watch;
 use tracing::info;
 
 /// Opens a resource for the first lease, shares it between the leases, and closes it (drops it) once no lease
 /// has been held for the idle delay.
 /// What is done with the resource before it is dropped.
 type Stop<R> = Box<dyn Fn(&R) + Send + Sync>;
+
+/// Where a resource stands, as published to those who watch it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Closed,
+    Opening,
+    Open,
+    /// The last opening failed, with its error.
+    Failed(String),
+}
 
 pub struct OnDemand<R> {
     name: &'static str,
@@ -34,6 +45,9 @@ pub struct OnDemand<R> {
     stop: Option<Stop<R>>,
     idle_delay: Duration,
     state: Mutex<State<R>>,
+    /// Woken when an opening ends, for the callers that wait for it.
+    opened: Condvar,
+    availability: watch::Sender<Availability>,
 }
 
 struct State<R> {
@@ -41,6 +55,34 @@ struct State<R> {
     leases: usize,
     /// Changes at each acquire and each last release: a pending close only counts if it is still the latest.
     generation: u64,
+    /// An opening is running (outside the lock).
+    opening: bool,
+    /// Number of the latest opening started.
+    opening_id: u64,
+    /// The error of the opening with that number, if it failed.
+    failure: Option<(u64, String)>,
+}
+
+/// Ends an opening whatever happens, even if `start` panics: waiters are never left hanging.
+struct OpeningGuard<'a, R> {
+    owner: &'a OnDemand<R>,
+    done: bool,
+}
+
+impl<R> Drop for OpeningGuard<'_, R> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut state = self.owner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let message = "opening panicked".to_string();
+        state.opening = false;
+        state.failure = Some((state.opening_id, message.clone()));
+        self.owner
+            .availability
+            .send_replace(Availability::Failed(message));
+        self.owner.opened.notify_all();
+    }
 }
 
 /// A use of the resource: it stays open at least as long as the lease lives.
@@ -84,32 +126,88 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
                 resource: None,
                 leases: 0,
                 generation: 0,
+                opening: false,
+                opening_id: 0,
+                failure: None,
             }),
+            opened: Condvar::new(),
+            availability: watch::channel(Availability::Closed).0,
         })
     }
 
     /// A lease on the resource, opened first if it is not. It blocks while the resource opens, and callers that
-    /// come meanwhile wait for that same opening. A failed opening is not kept: the next call tries again.
+    /// come meanwhile wait for that same opening and share its outcome (the resource, or the same error). A failed
+    /// opening is not kept: a call made after it tries again.
     pub fn acquire(self: &Arc<Self>) -> Result<Lease<R>> {
         let mut state = self.state.lock().unwrap();
-        let resource = match &state.resource {
-            Some(resource) => resource.clone(),
-            None => {
-                let resource = Arc::new((self.start)()?);
+        loop {
+            if let Some(resource) = state.resource.clone() {
+                return Ok(self.lease(&mut state, resource));
+            }
+            if !state.opening {
+                break;
+            }
+            let waited = state.opening_id;
+            while state.opening {
+                state = self.opened.wait(state).unwrap();
+            }
+            match &state.failure {
+                Some((id, message)) if *id == waited => return Err(anyhow!("{message}")),
+                _ => {}
+            }
+        }
+
+        // The opening runs outside the lock: the state stays readable, and a close cannot start meanwhile as there
+        // is no resource to close.
+        state.opening = true;
+        state.opening_id += 1;
+        let id = state.opening_id;
+        state.failure = None;
+        self.availability.send_replace(Availability::Opening);
+        drop(state);
+
+        let mut guard = OpeningGuard {
+            owner: self,
+            done: false,
+        };
+        let result = (self.start)();
+        guard.done = true;
+
+        let mut state = self.state.lock().unwrap();
+        state.opening = false;
+        let outcome = match result {
+            Ok(resource) => {
                 info!("{} opened", self.name);
+                let resource = Arc::new(resource);
                 state.resource = Some(resource.clone());
-                resource
+                self.availability.send_replace(Availability::Open);
+                Ok(self.lease(&mut state, resource))
+            }
+            Err(error) => {
+                state.failure = Some((id, error.to_string()));
+                self.availability
+                    .send_replace(Availability::Failed(error.to_string()));
+                Err(error)
             }
         };
-        state.leases += 1;
-        state.generation += 1;
-        Ok(Lease {
-            owner: self.clone(),
-            resource,
-        })
+        self.opened.notify_all();
+        outcome
     }
 
-    #[cfg(test)]
+    fn lease(self: &Arc<Self>, state: &mut State<R>, resource: Arc<R>) -> Lease<R> {
+        state.leases += 1;
+        state.generation += 1;
+        Lease {
+            owner: self.clone(),
+            resource,
+        }
+    }
+
+    /// Follows the resource: `Opening` while it opens, `Open`, `Failed` with the error, `Closed`.
+    pub fn availability(&self) -> watch::Receiver<Availability> {
+        self.availability.subscribe()
+    }
+
     pub fn is_open(&self) -> bool {
         self.state.lock().unwrap().resource.is_some()
     }
@@ -146,6 +244,7 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
             }
             drop(resource);
             info!("{} closed", self.name);
+            self.availability.send_replace(Availability::Closed);
         }
     }
 }
@@ -173,7 +272,6 @@ impl<R: Send + Sync + 'static> Drop for Lease<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::anyhow;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const DELAY: Duration = Duration::from_millis(60);
@@ -415,5 +513,98 @@ mod tests {
         let _lease = resource.acquire().unwrap();
 
         assert_eq!(*events.lock().unwrap(), ["start", "stop", "drop", "start"]);
+    }
+
+    fn availability_of<R: Send + Sync + 'static>(resource: &Arc<OnDemand<R>>) -> Availability {
+        resource.availability().borrow().clone()
+    }
+
+    #[test]
+    fn availability_follows_opening_and_closing() {
+        let (resource, _, _) = counting(DELAY);
+        assert_eq!(availability_of(&resource), Availability::Closed);
+
+        let lease = resource.acquire().unwrap();
+        assert_eq!(availability_of(&resource), Availability::Open);
+
+        drop(lease);
+        assert_eq!(availability_of(&resource), Availability::Open);
+        thread::sleep(LONG_ENOUGH);
+        assert_eq!(availability_of(&resource), Availability::Closed);
+    }
+
+    #[test]
+    fn a_failed_opening_is_published() {
+        let resource = OnDemand::new(
+            "Test resource",
+            || -> Result<()> { Err(anyhow!("boom")) },
+            DELAY,
+        );
+
+        let error = resource.acquire().err().unwrap();
+
+        assert_eq!(error.to_string(), "boom");
+        assert_eq!(
+            availability_of(&resource),
+            Availability::Failed("boom".to_string())
+        );
+    }
+
+    /// A resource whose opening takes 200 ms, then succeeds or fails, counting its calls.
+    fn slow(fails: bool) -> (Arc<OnDemand<()>>, Arc<AtomicUsize>) {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counted = starts.clone();
+        let resource = OnDemand::new(
+            "Test resource",
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(LONG_ENOUGH);
+                if fails {
+                    Err(anyhow!("boom"))
+                } else {
+                    Ok(())
+                }
+            },
+            DELAY,
+        );
+        (resource, starts)
+    }
+
+    #[test]
+    fn concurrent_callers_share_one_opening() {
+        let (resource, starts) = slow(false);
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let resource = resource.clone();
+                thread::spawn(move || resource.acquire().unwrap())
+            })
+            .collect();
+        thread::sleep(LONG_ENOUGH / 4);
+        assert_eq!(availability_of(&resource), Availability::Opening);
+
+        let leases: Vec<_> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&leases[0].resource(), &leases[1].resource()));
+        assert_eq!(availability_of(&resource), Availability::Open);
+    }
+
+    #[test]
+    fn concurrent_callers_share_a_failed_opening() {
+        let (resource, starts) = slow(true);
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let resource = resource.clone();
+                thread::spawn(move || resource.acquire().err().unwrap().to_string())
+            })
+            .collect();
+
+        for caller in callers {
+            assert_eq!(caller.join().unwrap(), "boom");
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        assert!(resource.acquire().is_err());
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
     }
 }
