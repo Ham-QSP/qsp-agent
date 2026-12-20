@@ -14,7 +14,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::hardware::transceiver::transceiver_state::{
-    TransceiverMode, TransceiverParameter, TransceiverSubsystem,
+    RigRit, TransceiverMode, TransceiverParameter, TransceiverSubsystem,
 };
 use crate::subsystem_status::{status_message, SubsystemStatuses};
 use crate::webrtc::session_resources::SessionResourcesView;
@@ -239,6 +239,19 @@ impl CommandSession {
                     error!("Failed to set VFO {vfo_id} filter width to {width_hz} Hz: {reason}");
                 }
             }
+            TransceiverPayload::RitMessage(rit) => {
+                debug!(
+                    "RIT command received for VFO {}: enabled {}, offset {} Hz",
+                    rit.vfo_id, rit.enabled, rit.offset_hz
+                );
+                let requested = RigRit {
+                    enabled: rit.enabled,
+                    offset_hz: rit.offset_hz,
+                };
+                if let Err(error) = transceiver_manager.set_rit(rit.vfo_id, requested) {
+                    error!("Failed to set VFO {} RIT: {}", rit.vfo_id, error.message);
+                }
+            }
             TransceiverPayload::PowerMessage(power) => {
                 let Some(rig_power) = proto::RigPowerState::try_from(power.state)
                     .ok()
@@ -296,6 +309,7 @@ impl CommandSession {
                     Some(TransceiverPayload::FunctionMessage(_)) => "function",
                     Some(TransceiverPayload::FilterMessage(_)) => "filter",
                     Some(TransceiverPayload::PowerMessage(_)) => "power",
+                    Some(TransceiverPayload::RitMessage(_)) => "rit",
                 }
             }
             None => "none",
@@ -400,6 +414,9 @@ impl CommandSession {
                     )
                     .await
                 }
+                TransceiverParameter::Rit { rit } => {
+                    evt_rit_updated(rit, message.subsystem, Arc::clone(&data_channel)).await
+                }
                 TransceiverParameter::Power { power } => {
                     evt_power_updated(power, Arc::clone(&data_channel)).await
                 }
@@ -440,12 +457,19 @@ fn proto_capabilities_from_rig_caps(caps: RigCaps) -> proto::RigCapabilitiesMess
             .map(proto_function_capability_from_rig_function_caps)
             .collect(),
         preamp_db: caps.preamp_db,
+        attenuator_db: caps.attenuator_db,
         filters: caps
             .filters
             .into_iter()
             .map(proto_mode_filters_from_rig_mode_filters)
             .collect(),
         power: proto_power_capability_from_rig_power_caps(caps.power),
+        rit: caps.rit.map(|rit| proto::RigRitCapability {
+            max_offset_hz: rit.max_offset_hz,
+            switchable: rit.switchable,
+            readable: rit.readable,
+            settable: rit.settable,
+        }),
         ..Default::default()
     }
 }
@@ -755,6 +779,32 @@ async fn evt_power_updated(power: RigPower, data_channel: Arc<dyn DataChannel>) 
     };
 
     send_update(data_channel, &message, "power").await
+}
+
+async fn evt_rit_updated(
+    rit: RigRit,
+    transceiver_subsystem: TransceiverSubsystem,
+    data_channel: Arc<dyn DataChannel>,
+) -> bool {
+    match transceiver_subsystem {
+        TransceiverSubsystem::Vfo { id } => {
+            let message = AgentControlMessage {
+                message: Some(Transceiver(
+                    qsp_proto_files::qsp::message::v1::TransceiverMessage {
+                        transceiver_message: Some(TransceiverPayload::RitMessage(
+                            proto::RigRitMessage {
+                                vfo_id: id as u32,
+                                enabled: rit.enabled,
+                                offset_hz: rit.offset_hz,
+                            },
+                        )),
+                    },
+                )),
+            };
+
+            send_update(data_channel, &message, "rit").await
+        }
+    }
 }
 
 async fn evt_filter_updated(

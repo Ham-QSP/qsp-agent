@@ -129,7 +129,14 @@ pub enum RigLevel {
     NoiseBlanker,
     /// The gain of the preamplifier, in dB (0: off).
     Preamp,
+    /// The attenuation of the attenuator, in dB (0: off).
+    Attenuator,
+    /// The gain of the receiver (RF gain), from 0.0 to 1.0.
+    RfGain,
 }
+
+/// The hamlib bit of the RIT function (RIG_FUNC_RIT): not a `RigFunction`, the RIT has its own methods.
+pub(crate) const RIG_FUNC_RIT: setting_t = 1u64 << 24;
 
 /// A function of the rig that is on or off.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -159,6 +166,8 @@ impl RigLevel {
             Self::NoiseReduction,
             Self::NoiseBlanker,
             Self::Preamp,
+            Self::Attenuator,
+            Self::RfGain,
         ]
     }
 
@@ -166,6 +175,8 @@ impl RigLevel {
     pub(crate) fn index(self) -> usize {
         match self {
             Self::Preamp => 0,
+            Self::Attenuator => 1,
+            Self::RfGain => 4,
             Self::Squelch => 5,
             Self::NoiseReduction => 8,
             Self::NoiseBlanker => 38,
@@ -178,7 +189,7 @@ impl RigLevel {
 
     /// Hamlib gives this level as an integer instead of a float.
     pub(crate) fn is_integer(self) -> bool {
-        matches!(self, Self::Preamp)
+        matches!(self, Self::Preamp | Self::Attenuator)
     }
 }
 
@@ -375,6 +386,64 @@ impl Rig {
             };
             let ret =
                 hamlib_raw::rig_set_level(self.rig, level_vfo(vfo), level.setting(), value) as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(())
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
+    /// The offset of the RIT, in Hz.
+    pub fn get_rit(&self, vfo: u32) -> Result<i32, HamLibError<'_>> {
+        unsafe {
+            let mut offset: hamlib_raw::shortfreq_t = 0;
+            let ret = hamlib_raw::rig_get_rit(self.rig, level_vfo(vfo), &mut offset) as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(offset as i32)
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
+    pub fn set_rit(&self, vfo: u32, offset_hz: i32) -> Result<(), HamLibError<'_>> {
+        unsafe {
+            let ret = hamlib_raw::rig_set_rit(
+                self.rig,
+                level_vfo(vfo),
+                hamlib_raw::shortfreq_t::from(offset_hz),
+            ) as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(())
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
+    /// Whether the RIT is on, for a rig that has a switch of it apart from the offset.
+    pub fn get_rit_enabled(&self, vfo: u32) -> Result<bool, HamLibError<'_>> {
+        unsafe {
+            let mut status: c_int = 0;
+            let ret = hamlib_raw::rig_get_func(self.rig, level_vfo(vfo), RIG_FUNC_RIT, &mut status)
+                as u32;
+            if ret == rig_errcode_e_RIG_OK {
+                Ok(status != 0)
+            } else {
+                Err(HamLibError::from_hamlib_error_code(ret))
+            }
+        }
+    }
+
+    pub fn set_rit_enabled(&self, vfo: u32, enabled: bool) -> Result<(), HamLibError<'_>> {
+        unsafe {
+            let ret = hamlib_raw::rig_set_func(
+                self.rig,
+                level_vfo(vfo),
+                RIG_FUNC_RIT,
+                c_int::from(enabled),
+            ) as u32;
             if ret == rig_errcode_e_RIG_OK {
                 Ok(())
             } else {

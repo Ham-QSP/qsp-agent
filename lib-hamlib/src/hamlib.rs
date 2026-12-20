@@ -7,7 +7,7 @@ use crate::hamlib_raw::{
     rig_debug_level_e_RIG_DEBUG_VERBOSE, rig_debug_level_e_RIG_DEBUG_WARN, rig_errcode_e_RIG_OK,
     rig_load_all_backends, rmode_t, vfo_op_t, RIG_CONF_END, RIG_MODE_NONE,
 };
-use crate::rig::{Rig, RigFunction, RigLevel, RigVfoOperation, RIG_PARM_BANDSELECT};
+use crate::rig::{Rig, RigFunction, RigLevel, RigVfoOperation, RIG_FUNC_RIT, RIG_PARM_BANDSELECT};
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_int, c_long};
@@ -30,11 +30,15 @@ pub struct RigCaps {
     pub functions: Vec<RigFunctionCaps>,
     /// The gains of the preamplifier the rig offers, in dB (without 0, which is off).
     pub preamp_db: Vec<u32>,
+    /// The attenuations of the attenuator the rig offers, in dB (without 0, which is off).
+    pub attenuator_db: Vec<u32>,
     /// The receive filter widths of each mode that has a choice.
     pub filters: Vec<RigModeFilters>,
     /// Whether the rig has a clock hamlib can read and set.
     pub clock: RigClockCaps,
     pub power: RigPowerCaps,
+    /// The RIT of the rig, `None` when it has none.
+    pub rit: Option<RigRitCaps>,
     /// Whether hamlib can select a band on the rig (the BANDSELECT parameter).
     pub band_select: bool,
 }
@@ -42,6 +46,17 @@ pub struct RigCaps {
 /// Whether the rig can tell whether it is on, and be powered on or off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RigPowerCaps {
+    pub readable: bool,
+    pub settable: bool,
+}
+
+/// What the rig offers of the RIT.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RigRitCaps {
+    /// The largest offset in either direction, in Hz.
+    pub max_offset_hz: i32,
+    /// The rig has a switch of the RIT apart from the offset (RIG_FUNC_RIT).
+    pub switchable: bool,
     pub readable: bool,
     pub settable: bool,
 }
@@ -360,6 +375,7 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
         levels: levels_mapper(caps),
         functions: functions_mapper(caps),
         preamp_db: preamp_mapper(caps),
+        attenuator_db: attenuator_mapper(caps),
         filters: filters_mapper(caps),
         clock: unsafe {
             RigClockCaps {
@@ -373,9 +389,31 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
                 settable: (*caps).set_powerstat.is_some(),
             }
         },
+        rit: rit_mapper(caps),
         band_select: unsafe { (*caps).has_set_parm & RIG_PARM_BANDSELECT != 0 },
     };
     rig
+}
+
+fn rit_mapper(caps: *const rig_caps) -> Option<RigRitCaps> {
+    let (max_rit, readable, settable, has_get, has_set) = unsafe {
+        (
+            (*caps).max_rit,
+            (*caps).get_rit.is_some(),
+            (*caps).set_rit.is_some(),
+            (*caps).has_get_func,
+            (*caps).has_set_func,
+        )
+    };
+    if max_rit <= 0 || (!readable && !settable) {
+        return None;
+    }
+    Some(RigRitCaps {
+        max_offset_hz: max_rit as i32,
+        switchable: has_get & RIG_FUNC_RIT != 0 && has_set & RIG_FUNC_RIT != 0,
+        readable,
+        settable,
+    })
 }
 
 fn functions_mapper(caps: *const rig_caps) -> Vec<RigFunctionCaps> {
@@ -435,6 +473,15 @@ fn preamp_mapper(caps: *const rig_caps) -> Vec<u32> {
         .collect()
 }
 
+/// The list of the attenuations ends with a 0.
+fn attenuator_mapper(caps: *const rig_caps) -> Vec<u32> {
+    unsafe { (*caps).attenuator }
+        .iter()
+        .take_while(|db| **db > 0)
+        .map(|db| *db as u32)
+        .collect()
+}
+
 fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
     RigLevel::all()
         .iter()
@@ -460,9 +507,15 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
                 }
             };
             let (min, max) = level_range(*level, min, max);
-            // The preamplifier gives its gains as a list: its range runs to the largest
-            let max = if *level == RigLevel::Preamp && max == 0.0 {
+            // The preamplifier and the attenuator give their values as a list: the range runs to the largest
+            let max = if max == 0.0 && *level == RigLevel::Preamp {
                 unsafe { (*caps).preamp }.iter().copied().max().unwrap_or(0) as f32
+            } else if max == 0.0 && *level == RigLevel::Attenuator {
+                unsafe { (*caps).attenuator }
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0) as f32
             } else {
                 max
             };

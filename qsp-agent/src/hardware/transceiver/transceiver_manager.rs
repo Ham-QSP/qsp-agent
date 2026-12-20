@@ -24,11 +24,11 @@ use crate::hardware::transceiver::clock_sync::{
     ClockSync,
 };
 use crate::hardware::transceiver::transceiver_state::{
-    TransceiverBand, TransceiverMode, TransceiverParameter, TransceiverState,
+    RigRit, TransceiverBand, TransceiverMode, TransceiverParameter, TransceiverState,
     TransceiverStateMessage, TransceiverSubsystem,
 };
 use chrono::{DateTime, FixedOffset, Local};
-use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel};
+use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel, RigRitCaps};
 use hamlib::rig::{Rig, RigEvent, RigFunction, RigLevel, RigPower, RigVfoOperation};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -56,6 +56,41 @@ const RESYNC_EVERY: u32 = 10;
 /// Hamlib reports at most one frequency change every 250 ms and drops the others, the last one of a quick turn of
 /// the dial too: after a change, the frequency and the mode are read until a read starts this long after it.
 const HAMLIB_DROPS_EVENTS_FOR_MS: u64 = 300;
+
+/// What to write to the rig to set the RIT: the offset, and the state of the switch when the rig has one. A rig
+/// without a switch is turned off with an offset of 0. The offset must be within the range the rig offers.
+fn rit_writes(caps: Option<RigRitCaps>, rit: RigRit) -> Result<(i32, Option<bool>), IOError> {
+    let caps = caps.filter(|caps| caps.settable).ok_or(IOError {
+        message: "the transceiver cannot set the RIT".to_string(),
+    })?;
+    if rit.offset_hz.unsigned_abs() > caps.max_offset_hz.unsigned_abs() {
+        return Err(IOError {
+            message: format!(
+                "RIT offset {} Hz beyond ±{} Hz",
+                rit.offset_hz, caps.max_offset_hz
+            ),
+        });
+    }
+    if caps.switchable {
+        Ok((rit.offset_hz, Some(rit.enabled)))
+    } else {
+        Ok((if rit.enabled { rit.offset_hz } else { 0 }, None))
+    }
+}
+
+/// The RIT in force once written, as the next poll reads it back: without a switch of its own, the RIT is on
+/// when its offset is not 0, and turning it off writes an offset of 0.
+fn rit_in_force(rit: RigRit, switchable: bool) -> RigRit {
+    if switchable {
+        rit
+    } else {
+        let offset_hz = if rit.enabled { rit.offset_hz } else { 0 };
+        RigRit {
+            enabled: offset_hz != 0,
+            offset_hz,
+        }
+    }
+}
 
 /// How the agent follows the frequency and the mode of the rig.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -193,6 +228,7 @@ impl TransceiverManager {
                 main_vfo_filter_width_hz: None,
                 levels: BTreeMap::new(),
                 functions: BTreeMap::new(),
+                rit: None,
                 power: None,
             }),
             caps: Mutex::new(caps),
@@ -308,10 +344,14 @@ impl TransceiverManager {
         } else {
             None
         };
-        let (levels, functions) = if read_everything || poll.is_multiple_of(LEVEL_POLL_EVERY) {
-            (self.read_levels(&rig), self.read_functions(&rig))
+        let (levels, functions, rit) = if read_everything || poll.is_multiple_of(LEVEL_POLL_EVERY) {
+            (
+                self.read_levels(&rig),
+                self.read_functions(&rig),
+                self.read_rit(&rig),
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), None)
         };
         drop(rig);
 
@@ -332,6 +372,11 @@ impl TransceiverManager {
         }
         for (function, enabled) in functions {
             if state.functions.insert(function, enabled) != Some(enabled) {
+                updated = true;
+            }
+        }
+        if let Some(rit) = rit {
+            if state.rit.replace(rit) != Some(rit) {
                 updated = true;
             }
         }
@@ -573,6 +618,31 @@ impl TransceiverManager {
         }
     }
 
+    /// The RIT as the rig gives it now, `None` when the rig has none or fails to give it. Without a switch of its
+    /// own, the RIT is on when its offset is not 0.
+    fn read_rit(&self, rig: &Rig) -> Option<RigRit> {
+        let caps = self.caps.lock().unwrap().rit.filter(|caps| caps.readable)?;
+        let offset_hz = match rig.get_rit(0) {
+            Ok(offset_hz) => offset_hz,
+            Err(error) => {
+                debug!("Unable to read the RIT: {}", error.message);
+                return None;
+            }
+        };
+        let enabled = if caps.switchable {
+            match rig.get_rit_enabled(0) {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    debug!("Unable to read the switch of the RIT: {}", error.message);
+                    return None;
+                }
+            }
+        } else {
+            offset_hz != 0
+        };
+        Some(RigRit { enabled, offset_hz })
+    }
+
     /// The functions the rig can read, as it gives them now; one it fails to give is left out.
     fn read_functions(&self, rig: &Rig) -> Vec<(RigFunction, bool)> {
         let readable: Vec<RigFunction> = self
@@ -662,19 +732,21 @@ impl TransceiverManager {
             });
         }
         let value = value.clamp(caps.min, caps.max);
-        // The preamplifier has the gains the rig lists, or none (0)
-        if level == RigLevel::Preamp
-            && value.round() != 0.0
-            && !self
-                .caps
-                .lock()
-                .unwrap()
-                .preamp_db
-                .contains(&(value.round() as u32))
-        {
-            return Err(IOError {
-                message: format!("the transceiver has no preamplifier of {value} dB"),
-            });
+        // The preamplifier and the attenuator have the values the rig lists, or none (0)
+        let listed = {
+            let caps = self.caps.lock().unwrap();
+            match level {
+                RigLevel::Preamp => Some(("preamplifier", caps.preamp_db.clone())),
+                RigLevel::Attenuator => Some(("attenuator", caps.attenuator_db.clone())),
+                _ => None,
+            }
+        };
+        if let Some((name, db)) = listed {
+            if value.round() != 0.0 && !db.contains(&(value.round() as u32)) {
+                return Err(IOError {
+                    message: format!("the transceiver has no {name} of {value} dB"),
+                });
+            }
         }
 
         self.rig
@@ -693,6 +765,48 @@ impl TransceiverManager {
             });
         }
         Ok(())
+    }
+
+    /// Sets the RIT of the rig and tells the clients the state now in force. A rig with a switch of the RIT keeps
+    /// its offset while the RIT is off.
+    pub fn set_rit(&self, vfo_id: u32, rit: RigRit) -> Result<(), IOError> {
+        self.ensure_on()?;
+        let caps = self.caps.lock().unwrap().rit;
+        let (offset_hz, switch) = rit_writes(caps, rit)?;
+        let written = {
+            let rig = self.rig();
+            rig.set_rit(vfo_id, offset_hz)
+                .map_err(|e| IOError {
+                    message: e.message.to_string(),
+                })
+                .and_then(|()| match switch {
+                    Some(enabled) => rig.set_rit_enabled(vfo_id, enabled).map_err(|e| IOError {
+                        message: e.message.to_string(),
+                    }),
+                    None => Ok(()),
+                })
+        };
+        if let Err(error) = written {
+            // The rig may have taken the offset and not the switch: the next poll reads the RIT again
+            self.read_everything.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+
+        let in_force = rit_in_force(rit, switch.is_some());
+        let changed = self.state.lock().unwrap().rit.replace(in_force) != Some(in_force);
+        if changed {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::Rit { rit: in_force },
+            });
+        }
+        Ok(())
+    }
+
+    /// The last known RIT, `None` when the rig does not give it.
+    #[cfg(test)]
+    pub fn current_rit(&self) -> Option<RigRit> {
+        self.state.lock().unwrap().rit
     }
 
     /// Sets the width of the receive filter in the mode of the rig, to one of the widths the rig lists for it.
@@ -894,6 +1008,12 @@ impl TransceiverManager {
                 parameter: TransceiverParameter::Function { function, enabled },
             });
         }
+        if let Some(rit) = state.rit {
+            self.send_state_update(TransceiverStateMessage {
+                subsystem: TransceiverSubsystem::Vfo { id: 0 },
+                parameter: TransceiverParameter::Rit { rit },
+            });
+        }
     }
 
     fn send_state_update(&self, update: TransceiverStateMessage) {
@@ -1061,6 +1181,185 @@ mod tests {
         parameters
     }
 
+    const RIT: RigRitCaps = RigRitCaps {
+        max_offset_hz: 9990,
+        switchable: true,
+        readable: true,
+        settable: true,
+    };
+
+    #[test]
+    fn rit_writes_with_a_switch_keep_the_offset() {
+        let rit = RigRit {
+            enabled: false,
+            offset_hz: 500,
+        };
+        assert_eq!(rit_writes(Some(RIT), rit).unwrap(), (500, Some(false)));
+    }
+
+    #[test]
+    fn rit_writes_without_a_switch_turn_off_as_a_zero_offset() {
+        let caps = RigRitCaps {
+            switchable: false,
+            ..RIT
+        };
+        let off = RigRit {
+            enabled: false,
+            offset_hz: 500,
+        };
+        let on = RigRit {
+            enabled: true,
+            offset_hz: -500,
+        };
+        assert_eq!(rit_writes(Some(caps), off).unwrap(), (0, None));
+        assert_eq!(rit_writes(Some(caps), on).unwrap(), (-500, None));
+    }
+
+    #[test]
+    fn rit_writes_refuses_an_offset_beyond_the_maximum() {
+        let rit = |offset_hz| RigRit {
+            enabled: true,
+            offset_hz,
+        };
+        assert!(rit_writes(Some(RIT), rit(9991)).is_err());
+        assert!(rit_writes(Some(RIT), rit(-9991)).is_err());
+        assert!(rit_writes(Some(RIT), rit(-9990)).is_ok());
+        assert!(rit_writes(Some(RIT), rit(i32::MIN)).is_err());
+    }
+
+    #[test]
+    fn rit_writes_refuses_a_rig_without_rit() {
+        let rit = RigRit {
+            enabled: true,
+            offset_hz: 0,
+        };
+        assert!(rit_writes(None, rit).is_err());
+        let read_only = RigRitCaps {
+            settable: false,
+            ..RIT
+        };
+        assert!(rit_writes(Some(read_only), rit).is_err());
+    }
+
+    #[test]
+    fn a_rit_without_a_switch_is_on_when_its_offset_is_not_zero() {
+        let on_at_zero = RigRit {
+            enabled: true,
+            offset_hz: 0,
+        };
+        // As the next poll reads it: no switch to tell, only the offset
+        assert_eq!(
+            rit_in_force(on_at_zero, false),
+            RigRit {
+                enabled: false,
+                offset_hz: 0
+            }
+        );
+        let off = RigRit {
+            enabled: false,
+            offset_hz: 500,
+        };
+        assert_eq!(
+            rit_in_force(off, false),
+            RigRit {
+                enabled: false,
+                offset_hz: 0
+            }
+        );
+        // With a switch, what was asked is in force, the offset kept
+        assert_eq!(rit_in_force(off, true), off);
+        assert_eq!(rit_in_force(on_at_zero, true), on_at_zero);
+    }
+
+    #[tokio::test]
+    async fn a_rit_the_rig_fails_to_write_is_read_again_at_the_next_poll() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        assert!(!transceiver.read_everything.load(Ordering::SeqCst));
+
+        // The rig has no such VFO: its write fails, and may have been half done
+        let rit = RigRit {
+            enabled: true,
+            offset_hz: 100,
+        };
+        assert!(transceiver.set_rit(0x1234_5678, rit).is_err());
+
+        assert!(transceiver.read_everything.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn switching_the_rit_off_keeps_its_offset() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        let mut updates = transceiver.add_state_update_receiver();
+
+        let on = RigRit {
+            enabled: true,
+            offset_hz: 500,
+        };
+        let off = RigRit {
+            enabled: false,
+            offset_hz: 500,
+        };
+        transceiver.set_rit(0, on).unwrap();
+        transceiver.set_rit(0, off).unwrap();
+
+        assert_eq!(transceiver.rig().get_rit(0).unwrap(), 500);
+        assert!(!transceiver.rig().get_rit_enabled(0).unwrap());
+        assert_eq!(transceiver.current_rit(), Some(off));
+        let sent = sent(&mut updates);
+        assert!(sent.contains(&TransceiverParameter::Rit { rit: on }));
+        assert!(sent.contains(&TransceiverParameter::Rit { rit: off }));
+    }
+
+    #[tokio::test]
+    async fn a_rit_offset_beyond_the_maximum_leaves_the_rig_alone() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+
+        transceiver
+            .set_rit(
+                0,
+                RigRit {
+                    enabled: true,
+                    offset_hz: 300,
+                },
+            )
+            .unwrap();
+        let error = transceiver
+            .set_rit(
+                0,
+                RigRit {
+                    enabled: true,
+                    offset_hz: 10_000,
+                },
+            )
+            .expect_err("10 kHz is beyond the maximum of the dummy rig");
+
+        assert!(error.message.contains("RIT"), "{}", error.message);
+        assert_eq!(transceiver.rig().get_rit(0).unwrap(), 300);
+        assert_eq!(transceiver.current_rit().unwrap().offset_hz, 300);
+    }
+
+    #[tokio::test]
+    async fn the_rit_is_read_with_the_levels() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+        transceiver.rig().set_rit(0, -200).unwrap();
+        transceiver.rig().set_rit_enabled(0, true).unwrap();
+
+        transceiver.read_everything.store(true, Ordering::SeqCst);
+        assert!(transceiver.full_state_update().unwrap());
+
+        assert_eq!(
+            transceiver.current_rit(),
+            Some(RigRit {
+                enabled: true,
+                offset_hz: -200
+            })
+        );
+    }
+
     #[tokio::test]
     async fn power_updates_follow_the_power_of_the_rig() {
         let _guard = hamlib_test_guard().await;
@@ -1104,6 +1403,9 @@ mod tests {
         assert_eq!(transceiver.rig().get_freq(0).unwrap(), frequency);
         assert!(transceiver.set_mode(0, RigMode::Usb).is_err());
         assert!(transceiver.set_level(0, RigLevel::Squelch, 0.5).is_err());
+        assert!(transceiver
+            .set_level(0, RigLevel::Attenuator, 10.0)
+            .is_err());
         assert!(transceiver
             .set_function(0, RigFunction::NoiseBlanker, true)
             .is_err());

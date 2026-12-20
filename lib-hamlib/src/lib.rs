@@ -135,6 +135,60 @@ mod tests {
     }
 
     #[test]
+    fn dummy_rig_attenuator_and_rf_gain() {
+        use crate::rig::RigLevel;
+
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+        let caps = rig.caps().unwrap();
+
+        assert_eq!(caps.attenuator_db, vec![10, 20, 30]);
+        let attenuator = caps
+            .levels
+            .iter()
+            .find(|level| level.level == RigLevel::Attenuator)
+            .expect("the dummy rig has an attenuator");
+        assert!(attenuator.readable && attenuator.settable);
+        assert_eq!((attenuator.min, attenuator.max), (0.0, 30.0));
+        let rf_gain = caps
+            .levels
+            .iter()
+            .find(|level| level.level == RigLevel::RfGain)
+            .expect("the dummy rig has an RF gain");
+        assert_eq!((rf_gain.min, rf_gain.max), (0.0, 1.0));
+
+        rig.set_level(0, RigLevel::Attenuator, 20.0).unwrap();
+        assert_eq!(rig.get_level(0, RigLevel::Attenuator).unwrap(), 20.0);
+        rig.set_level(0, RigLevel::RfGain, 0.5).unwrap();
+        assert!((rig.get_level(0, RigLevel::RfGain).unwrap() - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn dummy_rig_rit() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        assert_eq!(
+            rig.caps().unwrap().rit,
+            Some(hamlib::RigRitCaps {
+                max_offset_hz: 9990,
+                switchable: true,
+                readable: true,
+                settable: true
+            })
+        );
+        rig.set_rit(0, -500).unwrap();
+        assert_eq!(rig.get_rit(0).unwrap(), -500);
+        rig.set_rit_enabled(0, true).unwrap();
+        assert!(rig.get_rit_enabled(0).unwrap());
+        rig.set_rit_enabled(0, false).unwrap();
+        assert!(!rig.get_rit_enabled(0).unwrap());
+        assert_eq!(rig.get_rit(0).unwrap(), -500);
+    }
+
+    #[test]
     fn the_dummy_rig_clock_is_written_and_read_back() {
         use crate::rig::RigClock;
 
