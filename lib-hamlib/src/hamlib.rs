@@ -507,17 +507,12 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
                 }
             };
             let (min, max) = level_range(*level, min, max);
-            // The preamplifier and the attenuator give their values as a list: the range runs to the largest
-            let max = if max == 0.0 && *level == RigLevel::Preamp {
-                unsafe { (*caps).preamp }.iter().copied().max().unwrap_or(0) as f32
-            } else if max == 0.0 && *level == RigLevel::Attenuator {
-                unsafe { (*caps).attenuator }
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or(0) as f32
-            } else {
-                max
+            // The preamplifier and the attenuator give their values as a list: the range runs to the largest, whatever
+            // the range of the rig says (the IC-7300 gives its attenuator 0 to 12 dB, and the single value 20 dB)
+            let max = match level {
+                RigLevel::Preamp => listed_level_max(max, unsafe { &(*caps).preamp }),
+                RigLevel::Attenuator => listed_level_max(max, unsafe { &(*caps).attenuator }),
+                _ => max,
             };
             Some(RigLevelCaps {
                 level: *level,
@@ -529,6 +524,18 @@ fn levels_mapper(caps: *const rig_caps) -> Vec<RigLevelCaps> {
             })
         })
         .collect()
+}
+
+/// The largest value of a level given as a list of values (0 ends the list): the range of the rig when it goes
+/// further, otherwise this value.
+fn listed_level_max(max: f32, list: &[i32]) -> f32 {
+    let largest = list
+        .iter()
+        .copied()
+        .take_while(|db| *db > 0)
+        .max()
+        .unwrap_or(0) as f32;
+    max.max(largest)
 }
 
 /// Hamlib leaves the range of a level undefined (all zero), and gives a float level only a step: its
@@ -824,9 +831,19 @@ pub(crate) unsafe fn rig_set_conf<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::vfo_ops_mapper;
+    use super::{listed_level_max, vfo_ops_mapper};
     use crate::hamlib_raw::{vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_TUNE};
     use crate::rig::RigVfoOperation;
+
+    #[test]
+    fn a_listed_level_reaches_the_largest_value_of_its_list() {
+        // The IC-7300 gives its attenuator a range of 0 to 12 dB and a single value of 20 dB
+        assert_eq!(listed_level_max(12.0, &[20, 0, 0]), 20.0);
+        assert_eq!(listed_level_max(0.0, &[10, 20, 0]), 20.0);
+        // A range that already goes further is kept, and so is the range of a rig without a list
+        assert_eq!(listed_level_max(30.0, &[10, 20, 0]), 30.0);
+        assert_eq!(listed_level_max(12.0, &[0, 0]), 12.0);
+    }
 
     #[test]
     fn maps_vfo_ops_bitfield_to_enum_list() {
