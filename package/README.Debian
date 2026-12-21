@@ -5,8 +5,13 @@ Installed paths:
 
 - Binary: /usr/bin/qspd
 - Configuration: /etc/qsp-agent/config.toml
+- Example configuration: /usr/share/doc/qsp-agent/examples/config.toml
 - Systemd unit: /lib/systemd/system/qsp-agent.service
 - Man page: /usr/share/man/man1/qspd.1.gz
+
+The configuration is created from the example when the package is installed and there is none. It is not a
+conffile: an upgrade never replaces nor asks about it. Read the example of the new version to find its new options
+(`diff /etc/qsp-agent/config.toml /usr/share/doc/qsp-agent/examples/config.toml`). Purging the package removes it.
 
 The package installs a dedicated `qsp-agent` system user and group.
 

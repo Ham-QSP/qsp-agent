@@ -67,13 +67,16 @@ rm -rf "${build_root}"
 mkdir -p \
     "${debian_dir}" \
     "${package_root}/usr/bin" \
-    "${package_root}/etc/qsp-agent" \
     "${package_root}/lib/systemd/system" \
     "${package_root}/usr/share/man/man1" \
-    "${package_root}/usr/share/doc/${package_name}"
+    "${package_root}/usr/share/doc/${package_name}/examples"
 
 install -m 0755 "${binary_path}" "${package_root}/usr/bin/${binary_name}"
-install -m 0644 "${repo_root}/package/config.toml" "${package_root}/etc/qsp-agent/config.toml"
+# The configuration is not a conffile: the user always edits it (agent Id and secret), so each release that changed it
+# made dpkg ask which version to keep. The package ships an example, and postinst creates /etc/qsp-agent/config.toml
+# from it when there is none; an upgrade never touches that file.
+install -m 0644 "${repo_root}/package/config.toml" \
+    "${package_root}/usr/share/doc/${package_name}/examples/config.toml"
 install -m 0644 "${repo_root}/package/systemd/qsp-agent.service" \
     "${package_root}/lib/systemd/system/qsp-agent.service"
 install -m 0644 "${repo_root}/package/man/${binary_name}.1" \
@@ -88,8 +91,6 @@ install -m 0644 "${repo_root}/package/README.Debian" \
 install -m 0755 "${repo_root}/package/debian/postinst" "${debian_dir}/postinst"
 install -m 0755 "${repo_root}/package/debian/prerm" "${debian_dir}/prerm"
 install -m 0755 "${repo_root}/package/debian/postrm" "${debian_dir}/postrm"
-
-printf '/etc/qsp-agent/config.toml\n' > "${debian_dir}/conffiles"
 
 glibc_version="$(minimum_glibc_version "${package_root}/usr/bin/${binary_name}")"
 if [[ -z "${glibc_version}" ]]; then
