@@ -16,6 +16,13 @@ if ! getent passwd qsp-agent >/dev/null 2>&1; then
 fi
 
 install -d -m 0750 -o qsp-agent -g qsp-agent /var/lib/qsp-agent
+# The configuration holds the agent secret. It is the example the first time; after that it is the user's, and
+# is never replaced (it was a conffile up to version 0.7.0: dpkg keeps it as such).
+install -d -m 0755 /etc/qsp-agent
+if [ ! -e /etc/qsp-agent/config.toml ]; then
+    install -m 0640 -o root -g qsp-agent \
+        /usr/share/doc/qsp-agent/examples/config.toml /etc/qsp-agent/config.toml
+fi
 chown root:qsp-agent /etc/qsp-agent/config.toml
 chmod 0640 /etc/qsp-agent/config.toml
 

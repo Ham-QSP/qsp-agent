@@ -252,7 +252,7 @@ The repository includes Debian packaging assets under `package/`.
 The generated package installs:
 
 - binary: `/usr/bin/qspd`
-- configuration: `/etc/qsp-agent/config.toml`
+- configuration: `/etc/qsp-agent/config.toml`, created from the example `/usr/share/doc/qsp-agent/examples/config.toml` when there is none; it is not a conffile, so an upgrade never asks about it nor replaces it
 - systemd unit: `/lib/systemd/system/qsp-agent.service`
 - man page: `/usr/share/man/man1/qspd.1.gz`
 
@@ -288,6 +288,12 @@ package/build-deb.sh
 ```
 
 Generated packages are written to `dist/`.
+
+To check that an upgrade neither asks about the configuration nor changes it (needs docker, builds nothing in Rust):
+
+```bash
+package/test-upgrade.sh v0.7.0   # the tag of the package to upgrade from
+```
 
 ## Systemd Usage
 

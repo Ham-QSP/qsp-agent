@@ -5,4 +5,10 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null || true
 fi
 
+# purge removes the configuration, which dpkg does not know since it is not a conffile any more
+if [ "$1" = "purge" ]; then
+    rm -f /etc/qsp-agent/config.toml
+    rmdir --ignore-fail-on-non-empty /etc/qsp-agent 2>/dev/null || true
+fi
+
 exit 0
