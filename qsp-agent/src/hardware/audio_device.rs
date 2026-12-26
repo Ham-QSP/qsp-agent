@@ -151,6 +151,6 @@ pub(super) fn input_device(host: &Host, name: Option<&str>) -> Option<Device> {
 }
 
 /// The name ALSA gives the device, e.g. `plughw:CARD=CODEC,DEV=0`.
-fn device_id(device: &Device) -> Option<String> {
+pub(super) fn device_id(device: &Device) -> Option<String> {
     device.id().ok().map(|id| id.id().to_string())
 }

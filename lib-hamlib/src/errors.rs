@@ -12,21 +12,28 @@ General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
+use std::borrow::Cow;
 use std::ffi::{c_int, CStr};
+use std::sync::{Mutex, PoisonError};
 
 #[derive(Debug)]
 pub struct HamLibError<'a> {
     pub error_code: u32,
-    pub message: &'a str,
+    pub message: Cow<'a, str>,
 }
 
 impl<'a> HamLibError<'a> {
+    /// With the description of the error only: `rigerror` adds the last debug messages of hamlib to it.
     pub(crate) fn from_hamlib_error_code(error_code: u32) -> HamLibError<'a> {
-        let char_ptr = unsafe { crate::hamlib_raw::rigerror(error_code as c_int) };
-        let str = unsafe { CStr::from_ptr(char_ptr) }.to_str().unwrap();
+        // Hamlib writes every description in the same buffer
+        static DESCRIPTION: Mutex<()> = Mutex::new(());
+        let _description = DESCRIPTION.lock().unwrap_or_else(PoisonError::into_inner);
+        let description = unsafe {
+            CStr::from_ptr(crate::hamlib_raw::rigerror2(error_code as c_int)).to_string_lossy()
+        };
         HamLibError {
             error_code,
-            message: str,
+            message: Cow::Owned(description.trim().to_string()),
         }
     }
 }

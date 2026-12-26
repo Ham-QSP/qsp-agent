@@ -13,6 +13,7 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverMode};
+use crate::hardware::transceiver::transmit::{Activity, TransmitEnd};
 use hamlib::rig::{RigFunction, RigLevel, RigPower};
 use qsp_proto_files::qsp::message::v1 as proto;
 use qsp_proto_files::qsp::message::v1::Band;
@@ -26,6 +27,8 @@ pub(super) fn proto_level_to_rig_level(level: proto::RigLevel) -> Option<RigLeve
         proto::RigLevel::Preamp => Some(RigLevel::Preamp),
         proto::RigLevel::Attenuator => Some(RigLevel::Attenuator),
         proto::RigLevel::RfGain => Some(RigLevel::RfGain),
+        proto::RigLevel::RfPower => Some(RigLevel::RfPower),
+        proto::RigLevel::Compressor => Some(RigLevel::Compressor),
     }
 }
 
@@ -34,6 +37,8 @@ pub(super) fn proto_function_to_rig_function(function: proto::RigFunction) -> Op
         proto::RigFunction::Unspecified => None,
         proto::RigFunction::NoiseReduction => Some(RigFunction::NoiseReduction),
         proto::RigFunction::NoiseBlanker => Some(RigFunction::NoiseBlanker),
+        proto::RigFunction::Compressor => Some(RigFunction::Compressor),
+        proto::RigFunction::Tuner => Some(RigFunction::Tuner),
     }
 }
 
@@ -41,6 +46,8 @@ pub(super) fn rig_function_to_proto_function(function: RigFunction) -> proto::Ri
     match function {
         RigFunction::NoiseReduction => proto::RigFunction::NoiseReduction,
         RigFunction::NoiseBlanker => proto::RigFunction::NoiseBlanker,
+        RigFunction::Compressor => proto::RigFunction::Compressor,
+        RigFunction::Tuner => proto::RigFunction::Tuner,
     }
 }
 
@@ -52,6 +59,8 @@ pub(super) fn rig_level_to_proto_level(level: RigLevel) -> proto::RigLevel {
         RigLevel::Preamp => proto::RigLevel::Preamp,
         RigLevel::Attenuator => proto::RigLevel::Attenuator,
         RigLevel::RfGain => proto::RigLevel::RfGain,
+        RigLevel::RfPower => proto::RigLevel::RfPower,
+        RigLevel::Compressor => proto::RigLevel::Compressor,
     }
 }
 
@@ -165,6 +174,36 @@ pub(super) fn band_to_transceiver_band(band: Band) -> Option<TransceiverBand> {
         Band::Band12mm => Some(TransceiverBand::Band12mm),
     }
 }
+
+pub(super) fn activity_to_proto_transmit_state(
+    activity: Option<Activity>,
+) -> proto::RigTransmitState {
+    match activity {
+        None => proto::RigTransmitState::Receive,
+        Some(Activity::Transmit) => proto::RigTransmitState::Transmit,
+        Some(Activity::Tune) => proto::RigTransmitState::Tune,
+    }
+}
+
+pub(super) fn transmit_end_to_proto_transmit_end(
+    end: Option<TransmitEnd>,
+) -> proto::RigTransmitEnd {
+    match end {
+        None => proto::RigTransmitEnd::Unspecified,
+        Some(TransmitEnd::Released) => proto::RigTransmitEnd::Released,
+        Some(TransmitEnd::TimeLimit) => proto::RigTransmitEnd::TimeLimit,
+        Some(TransmitEnd::KeepAliveLost) => proto::RigTransmitEnd::KeepAliveLost,
+        Some(TransmitEnd::ClientGone) => proto::RigTransmitEnd::ClientGone,
+        Some(TransmitEnd::RigClosing) => proto::RigTransmitEnd::RigClosing,
+        Some(TransmitEnd::RigError) => proto::RigTransmitEnd::RigError,
+        Some(TransmitEnd::NotAllowed) => proto::RigTransmitEnd::RefusedNotAllowed,
+        Some(TransmitEnd::Busy) => proto::RigTransmitEnd::RefusedBusy,
+        Some(TransmitEnd::Frequency) => proto::RigTransmitEnd::RefusedFrequency,
+        Some(TransmitEnd::NoAudio) => proto::RigTransmitEnd::RefusedNoAudio,
+        Some(TransmitEnd::RigOff) => proto::RigTransmitEnd::RefusedRigOff,
+    }
+}
+
 /// The power a client asks, `None` when it asks nothing.
 pub fn proto_power_state_to_rig_power(state: proto::RigPowerState) -> Option<RigPower> {
     match state {
@@ -278,6 +317,10 @@ mod tests {
             (proto::RigLevel::NoiseReduction, RigLevel::NoiseReduction),
             (proto::RigLevel::NoiseBlanker, RigLevel::NoiseBlanker),
             (proto::RigLevel::Preamp, RigLevel::Preamp),
+            (proto::RigLevel::Attenuator, RigLevel::Attenuator),
+            (proto::RigLevel::RfGain, RigLevel::RfGain),
+            (proto::RigLevel::RfPower, RigLevel::RfPower),
+            (proto::RigLevel::Compressor, RigLevel::Compressor),
         ];
         for (proto_level, level) in table {
             assert_eq!(proto_level_to_rig_level(proto_level), Some(level));
@@ -294,6 +337,8 @@ mod tests {
                 RigFunction::NoiseReduction,
             ),
             (proto::RigFunction::NoiseBlanker, RigFunction::NoiseBlanker),
+            (proto::RigFunction::Compressor, RigFunction::Compressor),
+            (proto::RigFunction::Tuner, RigFunction::Tuner),
         ];
         for (proto_function, function) in table {
             assert_eq!(
@@ -306,6 +351,28 @@ mod tests {
             proto_function_to_rig_function(proto::RigFunction::Unspecified),
             None
         );
+    }
+
+    #[test]
+    fn the_ends_of_a_transmission_map_to_exact_values() {
+        // As the web client knows them
+        let table = [
+            (None, 0),
+            (Some(TransmitEnd::Released), 1),
+            (Some(TransmitEnd::TimeLimit), 2),
+            (Some(TransmitEnd::KeepAliveLost), 3),
+            (Some(TransmitEnd::ClientGone), 4),
+            (Some(TransmitEnd::RigClosing), 5),
+            (Some(TransmitEnd::RigError), 6),
+            (Some(TransmitEnd::NotAllowed), 7),
+            (Some(TransmitEnd::Busy), 8),
+            (Some(TransmitEnd::Frequency), 9),
+            (Some(TransmitEnd::NoAudio), 10),
+            (Some(TransmitEnd::RigOff), 11),
+        ];
+        for (end, expected) in table {
+            assert_eq!(transmit_end_to_proto_transmit_end(end) as i32, expected);
+        }
     }
 
     #[test]

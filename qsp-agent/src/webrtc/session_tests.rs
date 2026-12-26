@@ -38,11 +38,17 @@ use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, AgentMessage, HelloCommand, TransceiverMessage,
 };
 use rtc::peer_connection::configuration::media_engine::MIME_TYPE_OPUS;
-use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
+};
 use tokio::sync::{watch, Mutex, MutexGuard};
 use tokio::time::Instant;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::MediaStreamTrack;
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
     PeerConnectionEventHandler, RTCConfiguration, RTCIceGatheringState, RTCPeerConnectionState,
@@ -50,13 +56,17 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 
-use crate::audio::AudioEncodedFrame;
+use crate::audio::test_voice::TestSink;
+use crate::audio::{AudioEncodedFrame, AudioSink};
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::subsystem_status::{SubsystemStatus, SubsystemStatuses, SubsystemStep};
-use crate::webrtc::session_resources::SessionResourcesView;
+use crate::webrtc::session_resources::{ClientAccess, SessionResourcesView};
 use crate::webrtc::webrtc_session::WebrtcSession;
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
+
+mod transmit;
+mod voice;
 
 /// Upper bound of every wait of a test.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,6 +96,32 @@ pub(crate) async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
         .await
 }
 
+/// A state directory of a test, removed with it.
+pub(crate) struct TemporaryState(std::path::PathBuf);
+
+impl TemporaryState {
+    pub(crate) fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("qspd-state-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// The file that exists while the rig is on the air.
+    pub(crate) fn marker(&self) -> std::path::PathBuf {
+        self.0.join("transmitting")
+    }
+}
+
+impl Drop for TemporaryState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) fn dummy_transceiver() -> Arc<TransceiverManager> {
     dummy_transceiver_configured(100, "")
 }
@@ -95,10 +131,27 @@ pub(crate) fn dummy_transceiver_configured(
     polling_interval_ms: u64,
     transceiver_configuration: &str,
 ) -> Arc<TransceiverManager> {
+    dummy_transceiver_on("RIG", polling_interval_ms, transceiver_configuration)
+}
+
+pub(crate) fn dummy_transceiver_without_a_ptt() -> Arc<TransceiverManager> {
+    dummy_transceiver_on("None", 100, "")
+}
+
+fn dummy_transceiver_on(
+    ptt_type: &str,
+    polling_interval_ms: u64,
+    transceiver_configuration: &str,
+) -> Arc<TransceiverManager> {
+    // Not the current folder, which is in the sources: the marker of the rig on the air goes there
+    let state = std::env::temp_dir().join(format!("qspd-dummy-rig-{}", std::process::id()));
+    std::fs::create_dir_all(&state).unwrap();
+    let state = state.display();
     let configuration: Configuration = toml::from_str(&format!(
         r#"
         name = "test agent"
         description = "session test"
+        stateDirectory = "{state}"
 
         [signaling_server]
         serverUrl = "http://localhost:1"
@@ -108,6 +161,7 @@ pub(crate) fn dummy_transceiver_configured(
         [transceiver]
         model = {DUMMY_RIG_MODEL}
         statePollingInterval = {polling_interval_ms}
+        port = {{ ptt_type = "{ptt_type}" }}
         {transceiver_configuration}
         "#
     ))
@@ -116,21 +170,30 @@ pub(crate) fn dummy_transceiver_configured(
     TransceiverManager::new(
         configuration,
         Arc::new(crate::hardware::transceiver::band::BandMemory::in_memory()),
+        None,
     )
     .expect("dummy transceiver")
 }
 
 /// The resources of a session as the test publishes them.
 struct TestResources {
+    client: ClientAccess,
     statuses: watch::Sender<SubsystemStatuses>,
     transceiver: watch::Sender<Option<Arc<TransceiverManager>>>,
     audio: watch::Sender<Option<Receiver<AudioEncodedFrame>>>,
+    voice: watch::Sender<Option<Arc<dyn AudioSink>>>,
+    /// What `voice` gives once it is ready.
+    output: Arc<TestSink>,
 }
 
 impl TestResources {
     /// Nothing is ready yet: the rig connects and the audio opens.
     fn preparing() -> Self {
         Self {
+            client: ClientAccess {
+                id: uuid::Uuid::new_v4(),
+                can_transmit: false,
+            },
             statuses: watch::channel(SubsystemStatuses {
                 transceiver: SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting),
                 audio: SubsystemStatus::Initialization(SubsystemStep::AudioOpening),
@@ -138,6 +201,8 @@ impl TestResources {
             .0,
             transceiver: watch::channel(None).0,
             audio: watch::channel(None).0,
+            voice: watch::channel(None).0,
+            output: Arc::default(),
         }
     }
 
@@ -146,6 +211,7 @@ impl TestResources {
         let resources = Self::preparing();
         resources.publish_transceiver(transceiver);
         resources.publish_audio(frames);
+        resources.voice.send_replace(Some(resources.output.clone()));
         resources
     }
 
@@ -163,9 +229,12 @@ impl TestResources {
 
     fn view(&self) -> SessionResourcesView {
         SessionResourcesView {
+            client: self.client,
             statuses: self.statuses.subscribe(),
             transceiver: self.transceiver.subscribe(),
             audio: self.audio.subscribe(),
+            voice: self.voice.subscribe(),
+            output_wanted: Arc::default(),
         }
     }
 }
@@ -189,9 +258,33 @@ async fn start_session() -> (
     Sender<AudioEncodedFrame>,
     Arc<TransceiverManager>,
 ) {
-    let transceiver = dummy_transceiver();
+    start_session_on(dummy_transceiver()).await
+}
+
+async fn start_session_on(
+    transceiver: Arc<TransceiverManager>,
+) -> (
+    WebrtcSession,
+    TestClient,
+    Sender<AudioEncodedFrame>,
+    Arc<TransceiverManager>,
+) {
+    start_session_of(transceiver, false).await
+}
+
+/// The session of a client that may transmit, or not.
+async fn start_session_of(
+    transceiver: Arc<TransceiverManager>,
+    can_transmit: bool,
+) -> (
+    WebrtcSession,
+    TestClient,
+    Sender<AudioEncodedFrame>,
+    Arc<TransceiverManager>,
+) {
     let (frame_sender, frame_receiver) = flume::unbounded();
-    let resources = TestResources::ready(transceiver.clone(), frame_receiver);
+    let mut resources = TestResources::ready(transceiver.clone(), frame_receiver);
+    resources.client.can_transmit = can_transmit;
 
     let (mut session, client) = start_session_with(&resources).await;
     // The session keeps its resources published as long as it lives
@@ -228,7 +321,7 @@ fn is_capabilities(message: &AgentControlMessage) -> bool {
     )
 }
 
-fn hello() -> AgentControlMessage {
+pub(crate) fn hello() -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Agent(AgentMessage {
             agent_message: Some(AgentPayload::Hello(HelloCommand {
@@ -462,7 +555,7 @@ async fn next_message(client: &TestClient, timeout: Duration) -> Option<AgentCon
 
 /// Reads messages until the transceiver capabilities arrive and returns them
 /// together with the messages received before.
-async fn read_until_capabilities(
+pub(crate) async fn read_until_capabilities(
     client: &TestClient,
 ) -> (
     qsp_proto_files::qsp::message::v1::RigCapabilitiesMessage,
@@ -601,6 +694,37 @@ async fn a_squelch_command_comes_back_as_a_level_update() {
         transceiver.current_level(hamlib::rig::RigLevel::Squelch),
         Some(0.5)
     );
+}
+
+/// With one worker, a command that waits for the rig on it would stop everything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_command_that_waits_for_the_rig_leaves_the_runtime_to_the_others() {
+    let _guard = hamlib_test_guard().await;
+    // Without any poll: only a command can wait for the rig
+    let rig = dummy_transceiver_configured(3_600_000, "");
+    let (_session, client, _frames, transceiver) = start_session_on(rig).await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    read_until_capabilities(&client).await;
+    let held = transceiver.hold_the_rig();
+    assert_eq!(transceiver.rig_waiters(), 0);
+
+    client.send(level(proto::RigLevel::Squelch, 0.2)).await;
+    client.send(level(proto::RigLevel::Squelch, 0.6)).await;
+    // On this thread, which is not the worker
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while transceiver.rig_waiters() == 0 {
+        assert!(Instant::now() < deadline, "the command never got there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before = std::time::Instant::now();
+    tokio::spawn(async {}).await.unwrap();
+    let waited = before.elapsed();
+    drop(held);
+
+    assert!(waited < Duration::from_secs(1), "the runtime is blocked");
+    // In the order they were sent
+    wait_for_level(&client, proto::RigLevel::Squelch, 0.6).await;
 }
 
 #[tokio::test]
@@ -1315,7 +1439,7 @@ async fn the_session_manager_returns_an_error_for_an_invalid_offer() {
     let _guard = hamlib_test_guard().await;
     let manager = WebrtcSessionManager::with_audio(Default::default(), dummy_transceiver());
 
-    let result = manager.add_session("not an sdp".into()).await;
+    let result = manager.add_session("not an sdp".into(), false).await;
 
     assert!(result.is_err());
 }
@@ -1365,7 +1489,7 @@ async fn a_session_whose_client_leaves_is_removed_from_the_manager() {
     let references_before = Arc::strong_count(&transceiver);
     let agent_manager = manager.clone();
     let (client, _) = TestClient::connect(|offer| async move {
-        let (agent_sdp, _uuid) = agent_manager.add_session(offer).await?;
+        let (agent_sdp, _uuid) = agent_manager.add_session(offer, false).await?;
         Ok(((), *agent_sdp))
     })
     .await;
@@ -1390,7 +1514,7 @@ async fn a_session_whose_client_leaves_is_removed_from_the_manager() {
 }
 
 /// The browser side of the session: a WebRTC client peer exposing channels.
-struct TestClient {
+pub(crate) struct TestClient {
     peer_connection: Arc<dyn PeerConnection>,
     data_channel: Arc<dyn DataChannel>,
     data_channel_open: tokio::sync::watch::Receiver<bool>,
@@ -1401,8 +1525,16 @@ struct TestClient {
     last_audio_payload_type: Arc<std::sync::Mutex<Option<u8>>>,
     /// Answer SDP of the agent.
     answer_sdp: String,
+    /// The microphones of the client: none when it only listens.
+    microphones: Vec<Microphone>,
     /// Decoded messages received on the data channel.
     messages: Receiver<AgentControlMessage>,
+}
+
+/// The audio track a client sends.
+struct Microphone {
+    track: Arc<TrackLocalStaticSample>,
+    ssrc: u32,
 }
 
 /// Events of the client peer connection.
@@ -1441,20 +1573,68 @@ impl PeerConnectionEventHandler for TestClientHandler {
     }
 }
 
+impl Microphone {
+    /// Adds a microphone to what the client offers.
+    async fn of(peer_connection: &Arc<dyn PeerConnection>) -> Self {
+        let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
+        let track = TrackLocalStaticSample::new(
+            std::time::Instant::now(),
+            MediaStreamTrack::new(
+                "client".to_owned(),
+                format!("microphone-{ssrc}"),
+                "microphone".to_owned(),
+                RtpCodecKind::Audio,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(ssrc),
+                        ..Default::default()
+                    },
+                    codec: RTCRtpCodec {
+                        mime_type: MIME_TYPE_OPUS.to_owned(),
+                        clock_rate: 48000,
+                        channels: 2,
+                        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                        rtcp_feedback: vec![],
+                    },
+                    ..Default::default()
+                }],
+            ),
+        )
+        .unwrap();
+        let track = Arc::new(track);
+        peer_connection
+            .add_track(track.clone() as Arc<dyn TrackLocal>)
+            .await
+            .unwrap();
+        Self { track, ssrc }
+    }
+}
+
 impl TestClient {
     /// Creates the client offer, hands it to `agent` which returns whatever it
     /// created together with its answer SDP, and applies this answer.
-    async fn connect<T, Fut>(agent: impl FnOnce(String) -> Fut) -> (TestClient, T)
+    pub(crate) async fn connect<T, Fut>(agent: impl FnOnce(String) -> Fut) -> (TestClient, T)
     where
         Fut: Future<Output = Result<(T, String)>>,
     {
-        Self::connect_with_opus_payload_type(None, agent).await
+        Self::connect_with(None, 1, agent).await
     }
 
     /// `connect`, with the client offering only Opus under `opus_payload_type`
-    /// when given (default codecs otherwise).
+    /// when given, and without a microphone (default codecs otherwise).
     async fn connect_with_opus_payload_type<T, Fut>(
         opus_payload_type: Option<u8>,
+        agent: impl FnOnce(String) -> Fut,
+    ) -> (TestClient, T)
+    where
+        Fut: Future<Output = Result<(T, String)>>,
+    {
+        Self::connect_with(opus_payload_type, 0, agent).await
+    }
+
+    async fn connect_with<T, Fut>(
+        opus_payload_type: Option<u8>,
+        microphone_count: usize,
         agent: impl FnOnce(String) -> Fut,
     ) -> (TestClient, T)
     where
@@ -1505,16 +1685,22 @@ impl TestClient {
                 .unwrap(),
         );
 
-        peer_connection
-            .add_transceiver_from_kind(
-                RtpCodecKind::Audio,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Recvonly,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap();
+        let mut microphones = Vec::new();
+        for _ in 0..microphone_count {
+            microphones.push(Microphone::of(&peer_connection).await);
+        }
+        if microphones.is_empty() {
+            peer_connection
+                .add_transceiver_from_kind(
+                    RtpCodecKind::Audio,
+                    Some(RTCRtpTransceiverInit {
+                        direction: RTCRtpTransceiverDirection::Recvonly,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+        }
 
         let data_channel = peer_connection
             .create_data_channel("qsp-control", None)
@@ -1560,18 +1746,39 @@ impl TestClient {
                 audio_payloads,
                 last_audio_payload_type,
                 answer_sdp: agent_sdp,
+                microphones,
                 messages,
             },
             agent_value,
         )
     }
 
-    async fn send(&self, message: AgentControlMessage) {
+    pub(crate) async fn send(&self, message: AgentControlMessage) {
         let bytes = BytesMut::from(message.encode_to_vec().as_slice());
         self.data_channel.send(bytes).await.unwrap();
     }
 
-    async fn wait_data_channel_open(&self) {
+    /// Sends a packet of 20 ms of its voice.
+    async fn speak(&self, packet: &[u8]) {
+        self.speak_into(0, packet).await;
+    }
+
+    async fn speak_into(&self, microphone: usize, packet: &[u8]) {
+        let microphone = &self.microphones[microphone];
+        let sample = rtc::media::Sample {
+            data: Bytes::copy_from_slice(packet),
+            duration: Duration::from_millis(20),
+            ..rtc::media::Sample::new(std::time::Instant::now())
+        };
+        let payload_type = self.answer_opus_payload_type().expect("Opus is accepted");
+        microphone
+            .track
+            .write_sample(microphone.ssrc, payload_type, &sample, &[])
+            .await
+            .unwrap();
+    }
+
+    pub(crate) async fn wait_data_channel_open(&self) {
         let mut open = self.data_channel_open.clone();
         tokio::time::timeout(TIMEOUT, open.wait_for(|open| *open))
             .await
@@ -1627,11 +1834,22 @@ impl Drop for TestClient {
 /// The audio and the rig of a manager that opens them for its sessions, and what happened to them.
 struct Resources {
     audio: Arc<crate::on_demand::OnDemand<Box<dyn crate::audio::AudioSource>>>,
+    output: crate::webrtc::webrtc_session_manager::AudioOutputResource,
     transceiver: Arc<crate::on_demand::OnDemand<Arc<TransceiverManager>>>,
     audio_starts: Arc<std::sync::atomic::AtomicUsize>,
+    output_starts: Arc<std::sync::atomic::AtomicUsize>,
     transceiver_starts: Arc<std::sync::atomic::AtomicUsize>,
     /// The closings of the rig.
     transceiver_stops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// An audio output nobody looks at.
+fn any_output() -> crate::webrtc::webrtc_session_manager::AudioOutputResource {
+    crate::on_demand::OnDemand::new(
+        "Test audio output",
+        || Ok(Box::new(TestSink::default()) as Box<dyn AudioSink>),
+        Duration::ZERO,
+    )
 }
 
 const IDLE_DELAY: Duration = Duration::from_millis(150);
@@ -1676,6 +1894,16 @@ fn resources_with(
         },
         IDLE_DELAY,
     );
+    let output_starts = Arc::new(AtomicUsize::new(0));
+    let output_counter = output_starts.clone();
+    let output = OnDemand::new(
+        "Test audio output",
+        move || {
+            output_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TestSink::default()) as Box<dyn AudioSink>)
+        },
+        Duration::ZERO,
+    );
     let transceiver = OnDemand::with_stop(
         "Test transceiver",
         move || {
@@ -1689,8 +1917,10 @@ fn resources_with(
     );
     Resources {
         audio,
+        output,
         transceiver,
         audio_starts,
+        output_starts,
         transceiver_starts,
         transceiver_stops,
     }
@@ -1714,6 +1944,7 @@ fn gated_rig(
 fn manager_of(resources: &Resources, error_close_delay: Duration) -> Arc<WebrtcSessionManager> {
     Arc::new(WebrtcSessionManager::with_delays(
         resources.audio.clone(),
+        resources.output.clone(),
         resources.transceiver.clone(),
         false,
         vec![Duration::from_millis(50)],
@@ -1735,9 +1966,17 @@ async fn until_within(limit: Duration, condition: impl Fn() -> bool) -> bool {
 
 /// A client that connects to the manager.
 async fn connect_client(manager: &Arc<WebrtcSessionManager>) -> (TestClient, String) {
+    connect_client_that(manager, false).await
+}
+
+/// A client that may transmit, or not, connected to the manager.
+async fn connect_client_that(
+    manager: &Arc<WebrtcSessionManager>,
+    can_transmit: bool,
+) -> (TestClient, String) {
     let manager = manager.clone();
     let (client, uuid) = TestClient::connect(|offer| async move {
-        let (agent_sdp, uuid) = manager.add_session(offer).await?;
+        let (agent_sdp, uuid) = manager.add_session(offer, can_transmit).await?;
         Ok((uuid.to_string(), *agent_sdp))
     })
     .await;
@@ -1787,6 +2026,7 @@ async fn the_resources_open_with_the_first_session_and_close_after_the_last_one(
     let _guard = hamlib_test_guard().await;
     let Resources {
         audio,
+        output,
         transceiver,
         audio_starts,
         transceiver_starts,
@@ -1794,6 +2034,7 @@ async fn the_resources_open_with_the_first_session_and_close_after_the_last_one(
     } = resources(true, true);
     let manager = Arc::new(WebrtcSessionManager::new(
         audio.clone(),
+        output.clone(),
         transceiver.clone(),
         false,
     ));
@@ -1820,6 +2061,7 @@ async fn a_second_session_inside_the_delay_reuses_the_open_resources() {
     let _guard = hamlib_test_guard().await;
     let Resources {
         audio,
+        output,
         transceiver,
         audio_starts,
         transceiver_starts,
@@ -1827,6 +2069,7 @@ async fn a_second_session_inside_the_delay_reuses_the_open_resources() {
     } = resources(true, true);
     let manager = Arc::new(WebrtcSessionManager::new(
         audio.clone(),
+        output.clone(),
         transceiver.clone(),
         false,
     ));
@@ -2030,6 +2273,7 @@ fn powered_rig(
         [transceiver]
         model = {DUMMY_RIG_MODEL}
         autoPower = {auto_power}
+        port = {{ ptt_type = "RIG" }}
         "#
     ))
     .unwrap();
@@ -2037,6 +2281,7 @@ fn powered_rig(
         &configuration,
         IDLE_DELAY,
         Arc::new(crate::hardware::transceiver::band::BandMemory::in_memory()),
+        Arc::default(),
     );
     let audio = OnDemand::new(
         "Test audio",
@@ -2046,6 +2291,7 @@ fn powered_rig(
     (
         Arc::new(WebrtcSessionManager::new(
             audio,
+            any_output(),
             transceiver.clone(),
             auto_power,
         )),

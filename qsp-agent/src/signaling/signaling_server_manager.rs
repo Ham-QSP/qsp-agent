@@ -490,7 +490,10 @@ impl SignalingServerManager {
                 // The signaling protocol has no error reply to a client init (the server
                 // closes the agent connection on any agent error message): log and send
                 // nothing, the server times the exchange out.
-                let (agent_sdp, uuid) = match webrtc_session_manager.add_session(data.sdp).await {
+                let (agent_sdp, uuid) = match webrtc_session_manager
+                    .add_session(data.sdp, data.can_transmit)
+                    .await
+                {
                     Ok(session) => session,
                     Err(error) => {
                         error!("Failed to start the WebRTC session: {error}");
@@ -749,10 +752,12 @@ mod irrecoverable_tests {
 /// WebSocket server that plays the signaling server.
 #[cfg(test)]
 mod server_tests {
-    use super::{IrrecoverableError, SignalingServerManager};
+    use super::{AgentSocketMessage, IrrecoverableError, SignalingServerManager};
     use crate::configuration::Configuration;
     use crate::server_config::test_http::{start_http, start_http_with};
-    use crate::webrtc::session_tests::{dummy_transceiver, hamlib_test_guard};
+    use crate::webrtc::session_tests::{
+        dummy_transceiver, hamlib_test_guard, hello, read_until_capabilities, TestClient,
+    };
     use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
@@ -764,6 +769,51 @@ mod server_tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
     use tokio_tungstenite::WebSocketStream;
+
+    /// The right to transmit goes from the CLIENT_INIT to the capabilities of the client.
+    #[tokio::test]
+    async fn a_client_has_the_right_to_transmit_only_when_the_server_gives_it() {
+        let _guard = hamlib_test_guard().await;
+        let sessions = Arc::new(WebrtcSessionManager::with_audio(
+            Default::default(),
+            dummy_transceiver(),
+        ));
+        for (given, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let sessions = sessions.clone();
+            let (client, ()) = TestClient::connect(|offer| async move {
+                let mut init =
+                    json!({"command": "CLIENT_INIT", "exchangeId": 1, "data": {"sdp": offer}});
+                if let Some(given) = given {
+                    init["data"]["canTransmit"] = json!(given);
+                }
+                let session =
+                    SignalingServerManager::create_session(Arc::new(serde_json::from_value(
+                        json!({"agentType": "test", "version": "0", "protocolMajorVersion": 0,
+                        "protocolMinorVersion": 1, "agentName": "test", "description": "",
+                        "agentId": "test", "agentSecret": "test"}),
+                    )?));
+                let answer = SignalingServerManager::process_message(
+                    sessions,
+                    Arc::new(session),
+                    serde_json::from_value(init)?,
+                )
+                .await;
+                let Ok(Some(AgentSocketMessage::ClientInitResponseMessage { data, .. })) = answer
+                else {
+                    panic!("an answer to the client init");
+                };
+                Ok(((), data.sdp))
+            })
+            .await;
+            client.wait_data_channel_open().await;
+            client.send(hello()).await;
+
+            let (capabilities, _) = read_until_capabilities(&client).await;
+
+            let transmit = capabilities.transmit.expect("the dummy rig has a PTT");
+            assert_eq!(transmit.allowed, expected, "{given:?}");
+        }
+    }
 
     /// What the fake server does after the hello of the agent.
     #[derive(Clone)]

@@ -19,6 +19,10 @@ use bytes::Bytes;
 use flume::{Receiver, Sender, TrySendError};
 use tokio::time::Duration;
 
+pub mod playout;
+#[cfg(test)]
+pub(crate) mod test_voice;
+
 /// The encoded frames a subscriber may be late by before its next ones are dropped: 100 ms.
 const SUBSCRIBER_FRAMES: usize = 5;
 
@@ -51,6 +55,39 @@ pub trait AudioSource: Send + Sync {
 impl AudioSource for AudioBroadcast {
     fn subscribe(&self) -> Receiver<AudioEncodedFrame> {
         AudioBroadcast::subscribe(self)
+    }
+}
+
+/// The two periods of 1024 frames a sound card holds, and a margin.
+pub const SHORTEST_TAIL: Duration = Duration::from_millis(60);
+
+/// Where the voice of the client on the air goes: the audio input of the rig. Mono samples at 48 kHz.
+pub trait AudioSink: Send + Sync {
+    /// Never waits.
+    fn push(&self, samples: &[f32]);
+
+    /// Forgets what is not played yet.
+    fn clear(&self);
+
+    /// How long the sound card may still play what it holds after a `clear`.
+    fn tail(&self) -> Duration {
+        SHORTEST_TAIL
+    }
+
+    /// The sound card starts again after an error, with some of the voice it was given before: nobody knows yet when it
+    /// is played, nor whether it is. `tail` tells nothing until this is over.
+    fn starts_again(&self) -> bool {
+        false
+    }
+
+    /// Nothing is played anymore: it must be opened again.
+    fn is_lost(&self) -> bool {
+        false
+    }
+
+    /// It has proved that it plays: one just opened may still turn out to be lost.
+    fn plays(&self) -> bool {
+        !self.is_lost()
     }
 }
 

@@ -13,10 +13,12 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
+use crate::hardware::transceiver::transmit::{Activity, TransmitEnd};
 use hamlib::hamlib::RigMode;
 use hamlib::rig::{RigFunction, RigLevel, RigPower};
 use std::collections::BTreeMap;
 use std::fmt;
+use uuid::Uuid;
 
 pub type TransceiverMode = RigMode;
 
@@ -86,6 +88,14 @@ pub enum TransceiverParameter {
     },
     Rit {
         rit: RigRit,
+    },
+    /// Who is on the air. `activity` is `None` when nobody is; `client` and `end` then tell who was cut, or refused, and
+    /// why, when it has just happened. While somebody is on the air, `client` is that one, and `end` a refusal told to
+    /// another client.
+    Transmit {
+        activity: Option<Activity>,
+        client: Option<Uuid>,
+        end: Option<TransmitEnd>,
     },
 }
 

@@ -121,7 +121,8 @@ serial_speed = "115200"
 - `pidFile`: optional PID file path. Default: `qsp-agent.pid`
 - `lockFile`: optional lock file path. Default: `qsp-agent.lock`
 - `stateDirectory`: optional folder where the agent keeps what it remembers between two runs, the band memory
-  (`band-memory.json`) for now. Default: the working directory, `/var/lib/qsp-agent` with the packaged systemd service
+  (`band-memory.json`), and the file `transmitting`, which exists only while the rig is on the air: found at the start,
+  after a crash, it makes the agent open the rig and release it, again every 5 seconds until the rig confirms. Default: the working directory, `/var/lib/qsp-agent` with the packaged systemd service
 
 #### `[signaling_server]`
 
@@ -163,6 +164,12 @@ default, with a warning in the log):
   client then gets an error. `0` closes it as soon as the last client leaves. Default: `180`
 - `autoPower`: powers the rig on when the first client connects and off, just before the connection closes, once the
   last client has been gone for `idleDelaySeconds`. `false` leaves the power of the rig alone. Default: `true`
+- `transmitTimeLimitSeconds`: seconds after which the agent ends any transmission, from `10` to `900`. Default: `180`.
+  A tuning is cut after 20 seconds, or after this limit if it is shorter. It ends by itself when the antenna tuner has
+  finished, if Hamlib tells a tuner that tunes from one in line, as it does for the Icom rigs; otherwise the client stops
+  it.
+  Only the clients the signaling server says may transmit (`canTransmit` of `CLIENT_INIT`) can put the rig on the air
+  or change its power, its compressor and its antenna tuner; without this field, nobody can
 - `bandControl`: who changes the band when a client chooses one, or asks for the band up or down. `auto`: the rig,
   through Hamlib, when Hamlib can do it with the model (the `BANDSELECT` parameter, the `BAND_UP` and `BAND_DOWN`
   operations), otherwise the agent. `rig`: always the rig. `soft`: always the agent, which sets the last frequency,
@@ -179,6 +186,9 @@ depend on your rig and connection type, for example:
 - `rig_pathname`
 - `serial_speed`
 - network transport settings for TCP-connected radios
+- `ptt_type`: how the transmitter is keyed, when the default of Hamlib for the rig is not right. The agent offers the
+  transmission and the tuning only with `RIG` or `RIGMICDATA`, the PTT switched by CAT. The dummy rig of Hamlib
+  (`model = 1`) has no PTT by default in some versions: `ptt_type = "RIG"` gives it one.
 
 Use the appropriate Hamlib parameters for your hardware.
 
@@ -186,6 +196,14 @@ Use the appropriate Hamlib parameters for your hardware.
 
 - `inputDevice`: optional ALSA name of the capture device, as listed by `arecord -L`, e.g.
   `plughw:CARD=CODEC,DEV=0`. Default: the default input device of the system.
+- `outputDevice`: optional ALSA name of the device that plays the voice of the client that transmits into the rig, as
+  listed by `aplay -L`, e.g. `plughw:CARD=CODEC,DEV=0`. It may be the sound card of the capture. Default: the default
+  output device of the system. It is open only while a client allowed to transmit is connected, once the rig is open and
+  if the agent can put it on the air; without any audio output, the agent still receives, and refuses to transmit. So
+  it does until the device has started to play, which takes about 2 seconds on PulseAudio, and a moment with a `plughw`
+  device. A device that does not open is tried again after 1, 2, 4, 8 and 15 seconds, then less and less often, up to
+  every 5 minutes, and at once when the rig is powered on or when a client is refused for that reason. When it starts
+  again after an underrun, the next transmission waits up to 2 seconds for the end of the previous voice.
 - `idleDelaySeconds`: seconds the audio capture stays open once the last client has gone. `0` closes it as soon as
   the last client leaves. Default: `30`
 

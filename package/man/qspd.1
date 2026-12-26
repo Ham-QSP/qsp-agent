@@ -35,6 +35,9 @@ PID file path used by the packaged configuration.
 .TP
 .B /run/qsp-agent/qsp-agent.lock
 Lock file path used by the packaged configuration.
+.TP
+.B /var/lib/qsp-agent/transmitting
+Exists while the rig may be on the air. When the agent finds it as it starts, it takes the rig off the air first.
 .SH SYSTEMD
 Enable and start the service with:
 .PP
@@ -48,6 +51,10 @@ Logs are written to journald and can be viewed with:
 journalctl -u qsp-agent.service
 .EE
 .SH EXIT STATUS
+.TP
+.B 70
+A call to the rig never returned while the rig had to be taken off the air.
+The systemd service starts the agent again, which releases the rig.
 .TP
 .B 78
 The signaling server reported an error that retrying cannot fix, for instance a wrong agent identifier or secret.

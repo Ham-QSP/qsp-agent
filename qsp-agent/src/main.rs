@@ -23,15 +23,18 @@ mod signaling;
 mod subsystem_status;
 mod webrtc;
 
-use crate::audio::AudioSource;
+use crate::audio::{AudioSink, AudioSource};
 use crate::configuration::{Configuration, TracingLogLevel};
 use crate::hardware::audio_device::AudioSession;
+use crate::hardware::audio_output::AudioOutput;
 use crate::hardware::transceiver::band::BandMemory;
-use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
+use crate::hardware::transceiver::transceiver_manager::{
+    Recovery, RigPort, TransceiverManager, PORT_WAIT, RELEASE_WAIT,
+};
 use crate::on_demand::OnDemand;
 use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
 use crate::webrtc::webrtc_session_manager::{
-    AudioResource, TransceiverResource, WebrtcSessionManager,
+    AudioOutputResource, AudioResource, TransceiverResource, WebrtcSessionManager,
 };
 use anyhow::anyhow;
 use clap::Parser;
@@ -39,6 +42,7 @@ use nix::fcntl::{open, Flock, FlockArg, OFlag};
 use nix::sys::stat::Mode;
 use nix::unistd::{dup2_stderr, dup2_stdin, dup2_stdout, fork, setsid, ForkResult};
 use std::fs::{self, File, OpenOptions};
+use std::future::Future;
 use std::io;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
@@ -56,6 +60,16 @@ const AGENT_TYPE_NAME: &str = "QSP Agent";
 /// EX_CONFIG of sysexits.h. The systemd service lists it in RestartPreventExitStatus, so that systemd does
 /// not start the daemon again either.
 const EXIT_STATUS_IRRECOVERABLE: u8 = 78;
+
+/// Exit status when a call to the rig never returns while a release is due (EX_SOFTWARE of sysexits.h): systemd
+/// starts the agent again.
+const EXIT_STATUS_RIG_STUCK: u8 = 70;
+
+/// How long the agent waits, before it stops, for a rig on the air to be released: nobody tries again after it.
+const STOP_RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the start waits, before the signaling, for the first attempt to release a rig left on the air.
+const FIRST_RELEASE_WAIT: Duration = Duration::from_secs(10);
 
 fn main() {
     let cli = command_line::Cli::parse();
@@ -134,7 +148,7 @@ enum Stop {
 
 /// Listens to SIGTERM and SIGINT from the call on, and resolves with the name of the first one that comes; never
 /// resolves when they cannot be listened to.
-fn stop_signal() -> impl std::future::Future<Output = &'static str> {
+fn stop_signal() -> impl Future<Output = &'static str> {
     use tokio::signal::unix::{signal, SignalKind};
     let signals = (
         signal(SignalKind::terminate()),
@@ -142,7 +156,7 @@ fn stop_signal() -> impl std::future::Future<Output = &'static str> {
     );
     async move {
         let (Ok(mut terminate), Ok(mut interrupt)) = signals else {
-            error!("Failed to listen to SIGTERM and SIGINT: the band memory is saved only when the rig closes");
+            error!("Failed to listen to SIGTERM and SIGINT: the band memory is saved, and a rig on the air released, only when the rig closes");
             return std::future::pending().await;
         };
         tokio::select! {
@@ -310,30 +324,43 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
     Ok(file)
 }
 
-/// The audio capture and the rig, which open for the first client and close a while after the last one has gone.
+/// The audio capture and the rig, which open for the first client and close a while after the last one has gone, and the
+/// audio output, which is open while a client allowed to transmit is there.
 fn on_demand_resources(
     config: &Configuration,
     band_memory: Arc<BandMemory>,
-) -> (AudioResource, TransceiverResource) {
+    port: Arc<RigPort>,
+) -> (AudioResource, AudioOutputResource, TransceiverResource) {
     let rig_idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
     let audio_idle_delay = Duration::from_secs(config.transceiver.audio.idle_delay_seconds);
-    let transceiver = rig_resource(config, rig_idle_delay, band_memory);
+    let transceiver = rig_resource(config, rig_idle_delay, band_memory, port);
     let audio_configuration = config.transceiver.audio.clone();
     let audio = OnDemand::new(
         "Audio capture",
         move || Ok(Box::new(AudioSession::new(&audio_configuration)?) as Box<dyn AudioSource>),
         audio_idle_delay,
     );
-    (audio, transceiver)
+    let output_configuration = config.transceiver.audio.clone();
+    let output = OnDemand::new(
+        "Audio output",
+        move || Ok(Box::new(AudioOutput::new(&output_configuration)?) as Box<dyn AudioSink>),
+        Duration::ZERO,
+    );
+    (audio, output, transceiver)
 }
 
 /// The rig: connected, and powered on with `autoPower`, for the first client; powered off, with `autoPower`, then
-/// disconnected `idle_delay` after the last one has gone. Connection and power follow one cycle. The band memory
-/// is saved when the rig closes, the end of a session on the air, so that a crash or a power cut loses little.
+/// disconnected `idle_delay` after the last one has gone. Connection and power follow one cycle. Whoever is on the
+/// air is cut before anything else, whatever `autoPower` says. The band memory is saved when the rig closes, the end
+/// of a session on the air, so that a crash or a power cut loses little.
+///
+/// An opening waits for the end of the former use of `port`: the last closing, or the release of a rig left on the
+/// air.
 pub(crate) fn rig_resource(
     config: &Configuration,
     idle_delay: Duration,
     band_memory: Arc<BandMemory>,
+    port: Arc<RigPort>,
 ) -> TransceiverResource {
     let rig_configuration = config.clone();
     let auto_power = config.transceiver.auto_power;
@@ -341,10 +368,17 @@ pub(crate) fn rig_resource(
     OnDemand::with_stop(
         "Transceiver",
         move || {
-            TransceiverManager::new(rig_configuration.clone(), rig_band_memory.clone())
+            port.open_for_a_client(PORT_WAIT, |port| {
+                TransceiverManager::new(
+                    rig_configuration.clone(),
+                    rig_band_memory.clone(),
+                    Some(port),
+                )
                 .map_err(|e| anyhow!(e.message))
+            })
         },
         move |manager: &Arc<TransceiverManager>| {
+            manager.close_transmitter("the connection is closed", RELEASE_WAIT);
             band_memory.save_and_log("the rig closes");
             if !auto_power {
                 return;
@@ -362,21 +396,82 @@ pub(crate) fn rig_resource(
     )
 }
 
+/// Waits for the first attempt to release a rig that the last run left on the air, `wait` at most: the attempts go on
+/// afterwards, with the agent reachable. Gives the signal that came meanwhile, if any.
+async fn wait_for_the_first_release(
+    recovery: &Recovery,
+    wait: Duration,
+    signal: impl Future<Output = &'static str>,
+) -> Option<&'static str> {
+    tokio::select! {
+        done = tokio::time::timeout(wait, recovery.first_attempt()) => {
+            if done.is_err() {
+                error!("The rig may still be on the air: it does not answer after {wait:?}. The agent starts anyway");
+            }
+            None
+        }
+        name = signal => {
+            // The marker stays if it is not done by then
+            let _ = tokio::time::timeout(STOP_RELEASE_WAIT, recovery.first_attempt()).await;
+            Some(name)
+        }
+    }
+}
+
+/// Runs the agent until an irrecoverable error or a signal, then cuts whoever is on the air before it returns: the
+/// process ends without destructors, and the sessions still hold the rig.
+async fn run_until_stopped(
+    transceiver: TransceiverResource,
+    agent: impl Future<Output = IrrecoverableError>,
+    signal: impl Future<Output = &'static str>,
+) -> Stop {
+    let stop = tokio::select! {
+        error = agent => Stop::Irrecoverable(error),
+        name = signal => Stop::Signal(name),
+    };
+    let release = tokio::task::spawn_blocking(move || {
+        // Nobody opens the rig, then nobody goes on the air
+        if let Some(manager) = transceiver.retire() {
+            manager.close_transmitter("the agent stops", STOP_RELEASE_WAIT);
+        }
+    });
+    // Longer than the release: a closing in progress is waited for too
+    if !matches!(
+        tokio::time::timeout(STOP_RELEASE_WAIT * 2, release).await,
+        Ok(Ok(()))
+    ) {
+        error!("The agent stops without knowing whether the rig is still on the air");
+    }
+    stop
+}
+
 async fn start_server(config: Configuration, band_memory: Arc<BandMemory>) -> Stop {
-    let (audio, transceiver) = on_demand_resources(&config, band_memory);
+    let mut signal = std::pin::pin!(stop_signal());
+    let port = Arc::new(RigPort::default());
+    // Goes on until the agent stops
+    let recovery = Recovery::start(&config, port.clone());
+    let stop = wait_for_the_first_release(&recovery, FIRST_RELEASE_WAIT, &mut signal).await;
+    if let Some(name) = stop {
+        return Stop::Signal(name);
+    }
+
+    let (audio, output, transceiver) = on_demand_resources(&config, band_memory, port);
     let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
         audio,
-        transceiver,
+        output,
+        transceiver.clone(),
         config.transceiver.auto_power,
     ));
 
     let signal_server_session =
         SignalingServerManager::new(config.clone(), webrtc_session_manager.clone());
 
-    tokio::select! {
-        error = signal_server_session.run(config.signaling_server.server_url.clone()) => Stop::Irrecoverable(error),
-        name = stop_signal() => Stop::Signal(name),
-    }
+    run_until_stopped(
+        transceiver,
+        signal_server_session.run(config.signaling_server.server_url.clone()),
+        signal,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -404,7 +499,23 @@ mod tests {
 
 #[cfg(test)]
 mod exit_status_tests {
-    use super::{irrecoverable_exit_status, IrrecoverableError};
+    use super::{irrecoverable_exit_status, IrrecoverableError, EXIT_STATUS_RIG_STUCK};
+
+    #[test]
+    fn systemd_starts_the_agent_again_after_a_call_to_the_rig_that_never_returns() {
+        let unit = include_str!("../../package/systemd/qsp-agent.service");
+        let value = |key: &str| {
+            let mut values = unit.lines().filter_map(|line| line.strip_prefix(key));
+            values.next().expect(key).to_string()
+        };
+        assert_eq!(value("Restart="), "on-failure");
+        // on-failure: any status but 0 and those listed here
+        assert_ne!(EXIT_STATUS_RIG_STUCK, 0);
+        assert!(value("RestartPreventExitStatus=")
+            .split_whitespace()
+            .all(|status| status != EXIT_STATUS_RIG_STUCK.to_string()));
+        assert!(!unit.contains("SuccessExitStatus="));
+    }
 
     #[test]
     fn an_irrecoverable_error_gives_the_status_that_systemd_does_not_restart() {
@@ -420,9 +531,16 @@ mod exit_status_tests {
 
 #[cfg(test)]
 mod resources_tests {
-    use super::{on_demand_resources, Arc, BandMemory};
+    use super::{
+        on_demand_resources, rig_resource, run_until_stopped, wait_for_the_first_release, Arc,
+        BandMemory, Duration, IrrecoverableError, Recovery, Stop, TransceiverManager,
+        TransceiverResource, FIRST_RELEASE_WAIT,
+    };
     use crate::configuration::Configuration;
-    use crate::webrtc::session_tests::hamlib_test_guard;
+    use crate::hardware::transceiver::transmit::{Activity, TransmitEnd};
+    use crate::on_demand::Lease;
+    use crate::webrtc::session_tests::{hamlib_test_guard, TemporaryState};
+    use uuid::Uuid;
 
     fn configuration(transceiver: &str) -> Configuration {
         toml::from_str(&format!(
@@ -436,6 +554,7 @@ mod resources_tests {
             agentSecret = "test"
 
             [transceiver]
+            port = {{ ptt_type = "RIG" }}
             {transceiver}
             "#
         ))
@@ -445,11 +564,12 @@ mod resources_tests {
     #[tokio::test]
     async fn nothing_is_open_until_a_client_needs_it_and_the_rig_opens_from_the_configuration() {
         let _guard = hamlib_test_guard().await;
-        let (audio, transceiver) = on_demand_resources(
+        let (audio, output, transceiver) = on_demand_resources(
             &configuration("model = 1\nidleDelaySeconds = 0"),
             Arc::new(BandMemory::in_memory()),
+            Arc::default(),
         );
-        assert!(!audio.is_open() && !transceiver.is_open());
+        assert!(!audio.is_open() && !output.is_open() && !transceiver.is_open());
 
         let lease = transceiver.acquire().expect("the dummy rig opens");
         assert!(transceiver.is_open());
@@ -461,11 +581,118 @@ mod resources_tests {
         );
     }
 
+    /// A client on the air on the dummy rig, with a session that still holds the rig.
+    fn on_the_air(
+        state: &TemporaryState,
+        auto_power: bool,
+    ) -> (
+        TransceiverResource,
+        Lease<Arc<TransceiverManager>>,
+        Arc<TransceiverManager>,
+    ) {
+        let mut configuration = configuration(&format!(
+            "model = 1\nidleDelaySeconds = 0\nautoPower = {auto_power}"
+        ));
+        configuration.state_directory = Some(state.path().to_path_buf());
+        let transceiver = rig_resource(
+            &configuration,
+            Duration::ZERO,
+            Arc::new(BandMemory::in_memory()),
+            Arc::default(),
+        );
+        let lease = transceiver.acquire().expect("the dummy rig opens");
+        let manager: Arc<TransceiverManager> = (*lease).clone();
+        manager
+            .transmit(Uuid::new_v4(), Activity::Transmit)
+            .expect("the dummy rig transmits");
+        assert!(manager.ptt() && state.marker().exists());
+        (transceiver, lease, manager)
+    }
+
+    #[tokio::test]
+    async fn closing_the_rig_cuts_whoever_transmits_with_or_without_auto_power() {
+        let _guard = hamlib_test_guard().await;
+        for auto_power in [true, false] {
+            let state = TemporaryState::new();
+            let (transceiver, lease, manager) = on_the_air(&state, auto_power);
+
+            drop(lease);
+
+            assert!(!transceiver.is_open());
+            assert!(!manager.ptt() && !state.marker().exists());
+            let again = manager.transmit(Uuid::new_v4(), Activity::Transmit);
+            assert!(again.is_err(), "a closed rig does not go on the air");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signal_or_an_irrecoverable_error_cuts_whoever_transmits_before_the_end() {
+        let _guard = hamlib_test_guard().await;
+        for by_signal in [true, false] {
+            let state = TemporaryState::new();
+            let (transceiver, _lease, manager) = on_the_air(&state, true);
+            let error = async move {
+                if by_signal {
+                    std::future::pending::<()>().await;
+                }
+                IrrecoverableError {
+                    code: 104,
+                    message: "test".to_string(),
+                }
+            };
+            let signal = async move {
+                if !by_signal {
+                    std::future::pending::<()>().await;
+                }
+                "SIGTERM"
+            };
+
+            let stop = run_until_stopped(transceiver.clone(), error, signal).await;
+
+            assert_eq!(matches!(stop, Stop::Signal("SIGTERM")), by_signal);
+            assert!(!manager.ptt() && !state.marker().exists());
+            let again = manager.transmit(Uuid::new_v4(), Activity::Transmit);
+            assert_eq!(again, Err(TransmitEnd::RigClosing));
+            assert!(transceiver.acquire().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_marker_left_by_a_crash_releases_the_rig_at_the_start() {
+        let _guard = hamlib_test_guard().await;
+        let state = TemporaryState::new();
+        std::fs::write(state.marker(), "transmit").unwrap();
+        let mut configuration = configuration("model = 1");
+        configuration.state_directory = Some(state.path().to_path_buf());
+
+        let recovery = Recovery::start(&configuration, Arc::default());
+        let signal =
+            wait_for_the_first_release(&recovery, FIRST_RELEASE_WAIT, std::future::pending()).await;
+
+        assert_eq!(signal, None);
+        assert!(!state.marker().exists());
+    }
+
+    #[tokio::test]
+    async fn the_marker_stays_when_the_rig_does_not_open_at_the_start() {
+        let _guard = hamlib_test_guard().await;
+        let state = TemporaryState::new();
+        std::fs::write(state.marker(), "transmit").unwrap();
+        let mut configuration = configuration("model = 99999");
+        configuration.state_directory = Some(state.path().to_path_buf());
+
+        let recovery = Recovery::start(&configuration, Arc::default());
+        recovery.first_attempt().await;
+
+        assert!(state.marker().exists());
+    }
+
     #[tokio::test]
     async fn a_rig_that_does_not_open_is_an_error_not_a_panic() {
-        let (_, transceiver) = on_demand_resources(
+        let (_, _, transceiver) = on_demand_resources(
             &configuration("model = 99999"),
             Arc::new(BandMemory::in_memory()),
+            Arc::default(),
         );
         assert!(transceiver.acquire().is_err());
     }
