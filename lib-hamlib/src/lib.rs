@@ -410,4 +410,104 @@ mod tests {
             .unwrap();
         assert!(rig.get_freq(0).is_ok());
     }
+
+    #[test]
+    fn the_ptt_is_set_and_read() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        rig.set_ptt(0, true).unwrap();
+        assert!(rig.get_ptt(0).unwrap());
+        rig.set_ptt(0, false).unwrap();
+        assert!(!rig.get_ptt(0).unwrap());
+    }
+
+    #[test]
+    fn the_power_and_the_compressor_are_set_and_read() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        rig.set_level(0, crate::rig::RigLevel::RfPower, 0.5)
+            .unwrap();
+        rig.set_level(0, crate::rig::RigLevel::Compressor, 0.3)
+            .unwrap();
+        let power = rig.get_level(0, crate::rig::RigLevel::RfPower).unwrap();
+        let compressor = rig.get_level(0, crate::rig::RigLevel::Compressor).unwrap();
+        assert!((power - 0.5).abs() < 0.01, "{power}");
+        assert!((compressor - 0.3).abs() < 0.01, "{compressor}");
+
+        let caps = rig.caps().unwrap();
+        for level in [
+            crate::rig::RigLevel::RfPower,
+            crate::rig::RigLevel::Compressor,
+        ] {
+            let level_caps = caps.levels.iter().find(|caps| caps.level == level);
+            assert!(level_caps.is_some_and(|caps| caps.readable && caps.settable));
+        }
+    }
+
+    #[test]
+    fn the_tuner_is_switched() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        rig.set_function(0, crate::rig::RigFunction::Tuner, true)
+            .unwrap();
+        assert!(rig.get_function(0, crate::rig::RigFunction::Tuner).unwrap());
+        assert_ne!(rig.tuner_status(0).unwrap(), 0);
+        rig.set_function(0, crate::rig::RigFunction::Tuner, false)
+            .unwrap();
+        assert_eq!(rig.tuner_status(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_compressor_function_is_switched() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        rig.set_function(0, crate::rig::RigFunction::Compressor, true)
+            .unwrap();
+        assert!(rig
+            .get_function(0, crate::rig::RigFunction::Compressor)
+            .unwrap());
+        rig.set_function(0, crate::rig::RigFunction::Compressor, false)
+            .unwrap();
+        assert!(!rig
+            .get_function(0, crate::rig::RigFunction::Compressor)
+            .unwrap());
+    }
+
+    #[test]
+    fn the_caps_tell_the_ptt_and_the_tuning() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        let transmit = rig.caps().unwrap().transmit;
+        assert!(transmit.ptt);
+        assert!(transmit.tune);
+    }
+
+    #[test]
+    fn closing_a_transmitting_rig_releases_it_first() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+
+        assert!(!rig.release_if_transmitting());
+        rig.set_ptt(0, true).unwrap();
+        assert!(rig.release_if_transmitting());
+        assert!(!rig.get_ptt(0).unwrap());
+        assert!(!rig.release_if_transmitting());
+
+        // Dropping a transmitting rig goes through the release (the dummy rig keeps no PTT state to observe it)
+        rig.set_ptt(0, true).unwrap();
+        drop(rig);
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+        assert!(!rig.get_ptt(0).unwrap());
+    }
 }

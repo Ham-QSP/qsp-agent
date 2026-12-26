@@ -41,6 +41,8 @@ pub(super) fn rig_function_to_proto_function(function: RigFunction) -> proto::Ri
     match function {
         RigFunction::NoiseReduction => proto::RigFunction::NoiseReduction,
         RigFunction::NoiseBlanker => proto::RigFunction::NoiseBlanker,
+        // The proto in use has no transmit settings: they are never given to a client
+        RigFunction::Compressor | RigFunction::Tuner => proto::RigFunction::Unspecified,
     }
 }
 
@@ -52,6 +54,8 @@ pub(super) fn rig_level_to_proto_level(level: RigLevel) -> proto::RigLevel {
         RigLevel::Preamp => proto::RigLevel::Preamp,
         RigLevel::Attenuator => proto::RigLevel::Attenuator,
         RigLevel::RfGain => proto::RigLevel::RfGain,
+        // The proto in use has no transmit settings: they are never given to a client
+        RigLevel::RfPower | RigLevel::Compressor => proto::RigLevel::Unspecified,
     }
 }
 

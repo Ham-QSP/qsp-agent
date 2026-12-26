@@ -5,7 +5,7 @@ use crate::hamlib_raw::{
     rig_debug_level_e_RIG_DEBUG_CACHE, rig_debug_level_e_RIG_DEBUG_ERR,
     rig_debug_level_e_RIG_DEBUG_NONE, rig_debug_level_e_RIG_DEBUG_TRACE,
     rig_debug_level_e_RIG_DEBUG_VERBOSE, rig_debug_level_e_RIG_DEBUG_WARN, rig_errcode_e_RIG_OK,
-    rig_load_all_backends, rmode_t, vfo_op_t, RIG_CONF_END, RIG_MODE_NONE,
+    rig_load_all_backends, rmode_t, vfo_op_t, vfo_op_t_RIG_OP_TUNE, RIG_CONF_END, RIG_MODE_NONE,
 };
 use crate::rig::{Rig, RigFunction, RigLevel, RigVfoOperation, RIG_FUNC_RIT, RIG_PARM_BANDSELECT};
 use std::collections::HashMap;
@@ -41,6 +41,16 @@ pub struct RigCaps {
     pub rit: Option<RigRitCaps>,
     /// Whether hamlib can select a band on the rig (the BANDSELECT parameter).
     pub band_select: bool,
+    pub transmit: RigTransmitCaps,
+}
+
+/// What the rig offers to transmit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RigTransmitCaps {
+    /// Hamlib can switch the PTT of the rig.
+    pub ptt: bool,
+    /// The rig can start its antenna tuner cycle (RIG_OP_TUNE).
+    pub tune: bool,
 }
 
 /// Whether the rig can tell whether it is on, and be powered on or off.
@@ -391,6 +401,12 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
         },
         rit: rit_mapper(caps),
         band_select: unsafe { (*caps).has_set_parm & RIG_PARM_BANDSELECT != 0 },
+        transmit: unsafe {
+            RigTransmitCaps {
+                ptt: (*caps).set_ptt.is_some(),
+                tune: (*caps).vfo_ops & vfo_op_t_RIG_OP_TUNE != 0,
+            }
+        },
     };
     rig
 }

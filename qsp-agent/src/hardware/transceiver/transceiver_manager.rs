@@ -67,6 +67,16 @@ const NO_COMMAND: u64 = u64::MAX;
 
 /// What to write to the rig to set the RIT: the offset, and the state of the switch when the rig has one. A rig
 /// without a switch is turned off with an offset of 0. The offset must be within the range the rig offers.
+/// The transmit levels and functions are left out of the caps: the manager never reads, sets or reports them, so
+/// that no client sees or commands them until the right to transmit is checked.
+fn without_transmit_settings(mut caps: RigCaps) -> RigCaps {
+    caps.levels
+        .retain(|caps| !matches!(caps.level, RigLevel::RfPower | RigLevel::Compressor));
+    caps.functions
+        .retain(|caps| !matches!(caps.function, RigFunction::Compressor | RigFunction::Tuner));
+    caps
+}
+
 fn rit_writes(caps: Option<RigRitCaps>, rit: RigRit) -> Result<(i32, Option<bool>), IOError> {
     let caps = caps.filter(|caps| caps.settable).ok_or(IOError {
         message: "the transceiver cannot set the RIT".to_string(),
@@ -226,7 +236,7 @@ impl TransceiverManager {
             message: e.message.to_string(),
         })?;
         let source = update_source(force_polling, rig.supports_async_data(), hamlib_async_data);
-        let caps = rig.caps().ok_or(IOError {
+        let caps = rig.caps().map(without_transmit_settings).ok_or(IOError {
             message: "hamlib rig caps unavailable".to_string(),
         })?;
 
@@ -1427,6 +1437,28 @@ mod tests {
             power: RigPower::On
         }));
         assert!(!transceiver.is_off());
+    }
+
+    #[tokio::test]
+    async fn the_transmit_settings_stay_hidden_and_refused() {
+        let _guard = hamlib_test_guard().await;
+        let transceiver = transceiver_polled_once().await;
+
+        let caps = transceiver.get_caps();
+        assert!(caps
+            .levels
+            .iter()
+            .all(|caps| !matches!(caps.level, RigLevel::RfPower | RigLevel::Compressor)));
+        assert!(caps
+            .functions
+            .iter()
+            .all(|caps| !matches!(caps.function, RigFunction::Compressor | RigFunction::Tuner)));
+        assert!(transceiver.set_level(0, RigLevel::RfPower, 0.5).is_err());
+        assert!(transceiver
+            .set_function(0, RigFunction::Tuner, true)
+            .is_err());
+        assert_eq!(transceiver.current_level(RigLevel::RfPower), None);
+        assert_eq!(transceiver.current_function(RigFunction::Tuner), None);
     }
 
     #[tokio::test]

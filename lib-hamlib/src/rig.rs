@@ -17,14 +17,16 @@ use crate::hamlib;
 use crate::hamlib::{rigcaps_mapper, RigCaps};
 use crate::hamlib_raw;
 use crate::hamlib_raw::{
-    freq_t, pbwidth_t, powerstat_t, rig_errcode_e_RIG_EINVAL, rig_errcode_e_RIG_OK, rmode_t,
-    setting_t, value_t, vfo_op_t, vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP,
-    vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN, vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT,
-    vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT, vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO,
-    vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP, vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
+    freq_t, pbwidth_t, powerstat_t, ptt_t, ptt_t_RIG_PTT_OFF, ptt_t_RIG_PTT_ON,
+    rig_errcode_e_RIG_EINVAL, rig_errcode_e_RIG_OK, rmode_t, setting_t, value_t, vfo_op_t,
+    vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN,
+    vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT, vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT,
+    vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO, vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP,
+    vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
 };
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// RIG_VFO_CURR: the VFO in use. The levels and the VFO operations of hamlib refuse "no VFO" (0), which the frequency
 /// and the mode accept.
@@ -57,6 +59,8 @@ pub struct Rig {
     pub(crate) rig: *mut RIG,
     /// Boxed twice so that hamlib holds a thin pointer to it, which stays put while the rig lives.
     event_handler: Option<Box<RigEventHandler>>,
+    /// The rig may be on the air: set before the PTT is asked on, and cleared only when the rig took the PTT off.
+    transmitting: AtomicBool,
 }
 
 /// A change the rig reports by itself, or that hamlib reports after a change asked of it.
@@ -133,6 +137,10 @@ pub enum RigLevel {
     Attenuator,
     /// The gain of the receiver (RF gain), from 0.0 to 1.0.
     RfGain,
+    /// The transmit power, from 0.0 to 1.0.
+    RfPower,
+    /// The level of the speech compressor, from 0.0 to 1.0.
+    Compressor,
 }
 
 /// The hamlib bit of the RIT function (RIG_FUNC_RIT): not a `RigFunction`, the RIT has its own methods.
@@ -143,11 +151,20 @@ pub(crate) const RIG_FUNC_RIT: setting_t = 1u64 << 24;
 pub enum RigFunction {
     NoiseBlanker,
     NoiseReduction,
+    /// The speech compressor (RIG_FUNC_COMP).
+    Compressor,
+    /// The antenna tuner (RIG_FUNC_TUNER).
+    Tuner,
 }
 
 impl RigFunction {
     pub fn all() -> &'static [Self] {
-        &[Self::NoiseBlanker, Self::NoiseReduction]
+        &[
+            Self::NoiseBlanker,
+            Self::NoiseReduction,
+            Self::Compressor,
+            Self::Tuner,
+        ]
     }
 
     /// The hamlib bit of the function (RIG_FUNC_NB is bit 1, RIG_FUNC_NR bit 9).
@@ -155,6 +172,8 @@ impl RigFunction {
         match self {
             Self::NoiseBlanker => 1u64 << 1,
             Self::NoiseReduction => 1u64 << 9,
+            Self::Compressor => 1u64 << 2,
+            Self::Tuner => 1u64 << 30,
         }
     }
 }
@@ -168,6 +187,8 @@ impl RigLevel {
             Self::Preamp,
             Self::Attenuator,
             Self::RfGain,
+            Self::RfPower,
+            Self::Compressor,
         ]
     }
 
@@ -177,6 +198,8 @@ impl RigLevel {
             Self::Preamp => 0,
             Self::Attenuator => 1,
             Self::RfGain => 4,
+            Self::RfPower => 12,
+            Self::Compressor => 16,
             Self::Squelch => 5,
             Self::NoiseReduction => 8,
             Self::NoiseBlanker => 38,
@@ -253,6 +276,7 @@ impl Rig {
         Rig {
             rig,
             event_handler: None,
+            transmitting: AtomicBool::new(false),
         }
     }
 }
@@ -265,6 +289,8 @@ impl Drop for Rig {
                 hamlib_raw::rig_set_mode_callback(self.rig, None, std::ptr::null_mut());
             }
         }
+        // A rig that is closed while it transmits stays on the air: it is released first
+        self.release_if_transmitting();
         // Frees the port, so that the rig can be connected again
         unsafe {
             hamlib_raw::rig_close(self.rig);
@@ -485,6 +511,67 @@ impl Rig {
                 Err(HamLibError::from_hamlib_error_code(ret))
             }
         }
+    }
+
+    /// Switches the PTT of the rig. The rig is taken for transmitting from the moment the PTT is asked on, even
+    /// when the call fails: it may have heard the order. A failed PTT off leaves it so.
+    pub fn set_ptt(&self, vfo: u32, on: bool) -> Result<(), HamLibError<'_>> {
+        if on {
+            self.transmitting.store(true, Ordering::SeqCst);
+        }
+        let ptt: ptt_t = if on {
+            ptt_t_RIG_PTT_ON
+        } else {
+            ptt_t_RIG_PTT_OFF
+        };
+        let ret = unsafe { hamlib_raw::rig_set_ptt(self.rig, level_vfo(vfo), ptt) } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            if !on {
+                self.transmitting.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
+    pub fn get_ptt(&self, vfo: u32) -> Result<bool, HamLibError<'_>> {
+        let mut ptt: ptt_t = ptt_t_RIG_PTT_OFF;
+        let ret = unsafe { hamlib_raw::rig_get_ptt(self.rig, level_vfo(vfo), &mut ptt) } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            Ok(ptt != ptt_t_RIG_PTT_OFF)
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
+    /// The raw value of the tuner function (RIG_FUNC_TUNER): 0 is off, and some rigs give other values while
+    /// they tune.
+    pub fn tuner_status(&self, vfo: u32) -> Result<i32, HamLibError<'_>> {
+        let mut status: c_int = 0;
+        let ret = unsafe {
+            hamlib_raw::rig_get_func(
+                self.rig,
+                level_vfo(vfo),
+                RigFunction::Tuner.setting(),
+                &mut status,
+            )
+        } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            Ok(status)
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
+    /// Takes the PTT off when the rig may be transmitting. Gives `true` when it did and the rig took it; `false`
+    /// when the rig was not transmitting, or did not take the order (it is then still taken for transmitting, and
+    /// the next call tries again).
+    pub fn release_if_transmitting(&self) -> bool {
+        if !self.transmitting.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.set_ptt(0, false).is_ok()
     }
 
     /// Selects a band on the rig by its hamlib name (BAND20M). BANDSELECT is a parameter of the string list of
