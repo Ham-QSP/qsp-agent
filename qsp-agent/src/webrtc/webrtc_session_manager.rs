@@ -19,12 +19,13 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::audio::AudioSource;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
 use crate::subsystem_status::SubsystemStatus;
-use crate::webrtc::session_resources::{ResourcePreparation, AUDIO_RETRY_DELAYS};
+use crate::webrtc::session_resources::{ClientAccess, ResourcePreparation, AUDIO_RETRY_DELAYS};
 use crate::webrtc::webrtc_session::WebrtcSession;
 
 const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
@@ -111,10 +112,19 @@ impl WebrtcSessionManager {
 
     /// Answers the client at once; the rig and the audio capture are prepared afterwards, the session following
     /// where they stand. They open for the first client and stay open while a session holds them.
-    pub async fn add_session(&self, client_sdp: String) -> Result<(Box<String>, Arc<String>)> {
-        let (view, preparation) = self
-            .preparation
-            .start(self.audio.clone(), self.transceiver.clone());
+    /// `can_transmit` is the right the signaling server gives to this client.
+    pub async fn add_session(
+        &self,
+        client_sdp: String,
+        can_transmit: bool,
+    ) -> Result<(Box<String>, Arc<String>)> {
+        let client = ClientAccess {
+            id: Uuid::new_v4(),
+            can_transmit,
+        };
+        let (view, preparation) =
+            self.preparation
+                .start(self.audio.clone(), self.transceiver.clone(), client);
         // Dropped with the session, or here if the session cannot be created
         let preparation = PreparationTask(preparation);
         let statuses = view.statuses.clone();

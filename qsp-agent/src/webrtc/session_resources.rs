@@ -23,6 +23,7 @@ use anyhow::{anyhow, Result};
 use hamlib::rig::RigPower;
 use tokio::sync::watch;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 use crate::audio::{AudioEncodedFrame, AudioSource};
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
@@ -39,9 +40,19 @@ pub const AUDIO_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(8),
 ];
 
+/// Who the client of a session is for the agent, and what it may do.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientAccess {
+    /// One per session: an old session of a user can neither stop nor keep alive the transmission of the new one.
+    pub id: Uuid,
+    /// The right to transmit, as the signaling server gave it when the client connected.
+    pub can_transmit: bool,
+}
+
 /// What a session sees of its resources, cloned by its parts (command session, audio sender, manager).
 #[derive(Clone)]
 pub struct SessionResourcesView {
+    pub client: ClientAccess,
     pub statuses: watch::Receiver<SubsystemStatuses>,
     pub transceiver: watch::Receiver<Option<Arc<TransceiverManager>>>,
     /// The encoded audio of the capture; replaced when the capture is opened again.
@@ -60,6 +71,7 @@ impl ResourcePreparation {
         &self,
         audio: AudioResource,
         transceiver: TransceiverResource,
+        client: ClientAccess,
     ) -> (SessionResourcesView, tokio::task::JoinHandle<()>) {
         let preparation = Preparation {
             statuses: watch::channel(SubsystemStatuses::default()).0,
@@ -69,6 +81,7 @@ impl ResourcePreparation {
             auto_power: self.auto_power,
         };
         let view = SessionResourcesView {
+            client,
             statuses: preparation.statuses.subscribe(),
             transceiver: preparation.transceiver.subscribe(),
             audio: preparation.audio.subscribe(),
@@ -257,6 +270,13 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
+    fn client() -> ClientAccess {
+        ClientAccess {
+            id: Uuid::new_v4(),
+            can_transmit: false,
+        }
+    }
+
     fn preparation() -> ResourcePreparation {
         ResourcePreparation {
             audio_retry_delays: vec![Duration::from_millis(50), Duration::from_millis(50)],
@@ -334,7 +354,7 @@ mod tests {
         let _guard = hamlib_test_guard().await;
         let (audio, _) = audio(|| true);
 
-        let (view, task) = preparation().start(audio, dummy_rig());
+        let (view, task) = preparation().start(audio, dummy_rig(), client());
 
         statuses_when(&view, |s| {
             s.transceiver == SubsystemStatus::Ready && s.audio == SubsystemStatus::Ready
@@ -351,7 +371,7 @@ mod tests {
         let (audio, _) = audio(|| false);
         let transceiver = rig(|| Err(anyhow!("the rig does not answer")));
 
-        let (view, task) = preparation().start(audio, transceiver);
+        let (view, task) = preparation().start(audio, transceiver, client());
 
         let statuses = statuses_when(&view, |s| settled(&s.transceiver) && settled(&s.audio)).await;
         assert_eq!(
@@ -379,7 +399,7 @@ mod tests {
             Ok(dummy_transceiver())
         });
 
-        let (view, task) = preparation().start(audio, transceiver);
+        let (view, task) = preparation().start(audio, transceiver, client());
 
         statuses_when(&view, |s| {
             s.audio == SubsystemStatus::Initialization(SubsystemStep::AudioWaitingForTransceiver)
@@ -399,7 +419,7 @@ mod tests {
             Ok(dummy_transceiver())
         });
 
-        let (view, task) = preparation().start(audio, transceiver);
+        let (view, task) = preparation().start(audio, transceiver, client());
 
         let statuses = statuses_when(&view, |s| s.audio == SubsystemStatus::Ready).await;
         assert_eq!(
@@ -416,7 +436,7 @@ mod tests {
         let (audio, audio_starts) = audio(|| false);
         let preparation = preparation();
 
-        let (view, task) = preparation.start(audio, dummy_rig());
+        let (view, task) = preparation.start(audio, dummy_rig(), client());
 
         let statuses = statuses_when(&view, |s| settled(&s.audio)).await;
         assert_eq!(
@@ -438,7 +458,7 @@ mod tests {
         let present = sound_card.clone();
         let (audio, _) = audio(move || present.load(Ordering::SeqCst));
 
-        let (view, task) = preparation().start(audio, dummy_rig());
+        let (view, task) = preparation().start(audio, dummy_rig(), client());
         statuses_when(&view, |s| matches!(s.audio, SubsystemStatus::Error(_))).await;
         assert!(view.audio.borrow().is_none());
         let manager = view.transceiver.borrow().clone().expect("the rig is ready");
@@ -458,7 +478,7 @@ mod tests {
         let _guard = hamlib_test_guard().await;
         let (audio, _) = audio(|| true);
         let transceiver = dummy_rig();
-        let (view, task) = preparation().start(audio.clone(), transceiver.clone());
+        let (view, task) = preparation().start(audio.clone(), transceiver.clone(), client());
         statuses_when(&view, |s| {
             s.transceiver == SubsystemStatus::Ready && s.audio == SubsystemStatus::Ready
         })
@@ -486,7 +506,7 @@ mod tests {
             move |_| stopped.store(true, Ordering::SeqCst),
             Duration::ZERO,
         );
-        let (view, task) = preparation().start(audio, transceiver.clone());
+        let (view, task) = preparation().start(audio, transceiver.clone(), client());
         statuses_when(&view, |s| {
             s.transceiver == SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting)
         })

@@ -20,7 +20,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! They are always taken in this order, and any of them can be skipped:
 //!
 //! 1. the rig (`TransceiverManager::rig`): held during each call to hamlib, which can last seconds;
-//! 2. one of the receivers of the updates (`state_update_senders`), the state of the rig (`state`) and its caps;
+//! 2. the receivers of the updates (`update_receivers`), then the state of the rig (`state`), or its caps;
 //! 3. the state of the transmitter (`Shared::state`): held for a few instructions only. Nothing blocks, calls hamlib
 //!    or takes another lock while it is held.
 //!
@@ -39,6 +39,18 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //!   (`LockedState`), whoever makes it.
 //! - An update tells the state read with the receivers locked: the last one sent is never older than the state.
 //!
+//! # What a client is told
+//!
+//! Everything goes through its updates, in one order. Each start has one answer, sent here and nowhere else:
+//!
+//! - refused, or cancelled before its acceptance: one update to this client only, with the state as it is;
+//! - already on the air: the state, to this client only;
+//! - otherwise the transmission, to everyone, then one end, to everyone who was told of it. A start accepted whose rig
+//!   was not keyed only has the end, for its client.
+//!
+//! The next start of the client waits until that is told (`start_transmitting`). The release is noted and
+//! the end sent with the receivers locked: no client gets the receive state before the end.
+//!
 //! # A cut that does not reach the rig
 //!
 //! A call to hamlib that never returns keeps the rig locked, and the thread that cuts waits. Another thread, which
@@ -47,12 +59,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! answers and refuses is not concerned: it is asked again. Nor is a slow rig: the time is the one of a single call, and
 //! starts again each time one returns to the thread that cuts.
 
+use super::{send_parameter, UpdateReceiver};
 use super::{IOError, RigCall, TransceiverManager};
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::band::mode_offered_at;
-use crate::hardware::transceiver::transceiver_state::{
-    TransceiverMode, TransceiverParameter, TransceiverStateMessage, TransceiverSubsystem,
-};
+use crate::hardware::transceiver::transceiver_state::{TransceiverMode, TransceiverParameter};
 use crate::hardware::transceiver::transmit::{Activity, TransmitArbiter, TransmitEnd};
 use hamlib::hamlib::RigCaps;
 use hamlib::rig::{Rig, RigFunction, RigVfoOperation};
@@ -201,7 +212,7 @@ impl From<&Configuration> for TransmitSetup {
     }
 }
 
-/// What the rig can do, read before the caps lose the transmit settings.
+/// What the rig can do.
 #[derive(Clone, Copy)]
 pub(super) struct Abilities {
     pub ptt: bool,
@@ -352,6 +363,14 @@ impl State {
             transmissions: self.transmissions,
             ended: self.ended,
         }
+    }
+
+    /// Why this start is cancelled, if it is.
+    fn cancelled(&self, start: &StartRequest) -> Option<TransmitEnd> {
+        self.starting
+            .iter()
+            .find(|starting| starting.id == start.id)
+            .and_then(|starting| starting.cancelled)
     }
 
     fn may_be_on_the_air(&self) -> bool {
@@ -520,13 +539,11 @@ impl Shared {
                     Some(at) => Some(at - now),
                     None => return Some(Work::Release),
                 }
-            } else if let Some((client, _)) = state.arbiter.active() {
+            } else if state.arbiter.active().is_some() {
                 let call_lasts = state
                     .tune_call_since
                     .is_some_and(|since| now - since >= self.tune_call_patience);
                 if call_lasts && !state.on_the_air {
-                    state.on_the_air = true;
-                    state.arbiter.keyed(client, now);
                     return Some(Work::TellTuning);
                 }
                 if state.tuner_read_at.is_some_and(|at| at <= now) {
@@ -579,6 +596,18 @@ impl Shared {
         }
     }
 
+    /// Waits until the clients know what became of a start of this client that failed once accepted: its end, or
+    /// that the rig may be on the air when it does not take the release.
+    fn wait_until_told(&self, client: Uuid) {
+        let mut state = self.lock();
+        while state.release_due()
+            && !state.on_the_air
+            && matches!(state.arbiter.active(), Some((active, _)) if active == client)
+        {
+            state = self.wait(state, Some(CHECK_EVERY));
+        }
+    }
+
     fn wait_for_the_release(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut state = self.lock();
@@ -600,18 +629,21 @@ pub(super) struct Transmitter {
     keying: Box<dyn Keying>,
     marker: Marker,
     abilities: Abilities,
+    time_limit: Duration,
     /// Until the thread that supervises takes it.
     supervision: Mutex<Option<Supervision>>,
 }
 
-/// A start in progress, forgotten when it ends.
-struct Start<'a> {
-    shared: &'a Shared,
+/// A start a client asked for, forgotten when it is dropped. A stop of the client that comes after it ends it,
+/// wherever it is.
+pub struct StartRequest {
+    shared: Arc<Shared>,
     id: u64,
     client: Uuid,
+    activity: Activity,
 }
 
-impl Drop for Start<'_> {
+impl Drop for StartRequest {
     fn drop(&mut self) {
         let id = self.id;
         self.shared.lock().starting.retain(|start| start.id != id);
@@ -665,6 +697,7 @@ impl Transmitter {
             keying: setup.keying,
             marker: Marker::new(marker),
             abilities: caps.into(),
+            time_limit: setup.time_limit,
             supervision: Mutex::new(Some(setup.supervision)),
         }
     }
@@ -700,8 +733,8 @@ impl Transmitter {
         NoStart(self.shared.clone())
     }
 
-    /// Registers a start before it waits for the rig, so that a stop finds it.
-    fn begin(&self, client: Uuid) -> Start<'_> {
+    /// Registers a start before anything else, so that a stop finds it.
+    fn begin(&self, client: Uuid, activity: Activity) -> StartRequest {
         let mut state = self.shared.lock();
         let id = state.next_id;
         state.next_id += 1;
@@ -710,25 +743,25 @@ impl Transmitter {
             client,
             cancelled: None,
         });
-        Start {
-            shared: &self.shared,
+        StartRequest {
+            shared: self.shared.clone(),
             id,
             client,
+            activity,
         }
     }
 
-    /// The answer to a start when somebody is on the air already, or when the rig is not released yet. The client
-    /// on the air that starts again is on the air; one whose rig is not keyed yet has no answer yet.
-    fn answer_on_the_air(
-        &self,
-        client: Uuid,
-        activity: Activity,
-    ) -> Option<Result<(), TransmitEnd>> {
+    /// The answer to a start when somebody is on the air already, when the rig is not released yet, or when a stop came
+    /// first. The client on the air that starts again is on the air; one whose rig is not keyed yet has no answer yet.
+    fn answer_without_the_rig(&self, start: &StartRequest) -> Option<Result<(), TransmitEnd>> {
+        let (client, activity) = (start.client, start.activity);
         let mut state = self.shared.lock();
         if state.release_due() {
             return Some(Err(TransmitEnd::Busy));
         }
-        let active = state.arbiter.active()?;
+        let Some(active) = state.arbiter.active() else {
+            return state.cancelled(start).map(Err);
+        };
         if active == (client, activity) && !state.on_the_air {
             return None;
         }
@@ -736,7 +769,7 @@ impl Transmitter {
     }
 
     /// Puts the client on the air for the arbiter, unless a stop or a closing came first. The rig is locked.
-    fn accept(&self, start: &Start<'_>, activity: Activity) -> Result<(), TransmitEnd> {
+    fn accept(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
         let mut state = self.shared.lock();
         if state.closed {
             return Err(TransmitEnd::RigClosing);
@@ -744,17 +777,12 @@ impl Transmitter {
         if state.power_offs > 0 {
             return Err(TransmitEnd::RigOff);
         }
-        let cancelled = state
-            .starting
-            .iter()
-            .find(|starting| starting.id == start.id)
-            .and_then(|starting| starting.cancelled);
-        if let Some(end) = cancelled {
+        if let Some(end) = state.cancelled(start) {
             return Err(end);
         }
         state
             .arbiter
-            .start(start.client, activity, Instant::now())?;
+            .start(start.client, start.activity, Instant::now())?;
         state.transmissions += 1;
         Ok(())
     }
@@ -804,14 +832,14 @@ impl Transmitter {
         }
     }
 
-    /// Who is on the air, or, when nobody is, who has just been cut.
-    fn status(&self, ended: Option<(Uuid, TransmitEnd)>) -> TransceiverParameter {
+    /// Who is on the air, with the end or the refusal to tell, if any, and whose it is.
+    pub fn status(&self, ended: Option<(Uuid, TransmitEnd)>) -> TransceiverParameter {
         let state = self.shared.lock();
         match state.arbiter.active() {
             Some((client, activity)) if state.on_the_air => TransceiverParameter::Transmit {
                 activity: Some(activity),
                 client: Some(client),
-                end: None,
+                end: ended.map(|(_, end)| end),
             },
             _ => TransceiverParameter::Transmit {
                 activity: None,
@@ -865,41 +893,65 @@ pub(super) enum TunerRelease {
 }
 
 impl TransceiverManager {
-    /// Puts the client on the air, or starts a tuning. It waits for the rig: not to be called from an async task.
-    /// `Ok` means that the rig took the order; the client is then cut without `keep_transmitting`, at the time
-    /// limit, or by `stop_transmitting`, even when that one comes before this call returns.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the transmit commands of the clients")
-    )]
+    /// Notes that a client asks to transmit, or to tune, without waiting for the rig. From now on a stop of the client
+    /// ends this start, whether `start_transmitting` has been called or not.
+    pub fn ask_to_transmit(&self, client: Uuid, activity: Activity) -> StartRequest {
+        self.transmitter.begin(client, activity)
+    }
+
+    /// Puts the client on the air, or starts a tuning, and tells it the outcome through its updates: see the module.
+    /// It waits for the rig: not to be called from an async task. `Ok` means that the rig took the order; the client is
+    /// then cut without `keep_transmitting`, at the time limit, or by `stop_transmitting`, even when that one comes
+    /// before this call returns. After an error, it returns once the client knows it: the starts of a client called one
+    /// after the other are answered in their order.
+    pub fn start_transmitting(&self, start: StartRequest) -> Result<(), TransmitEnd> {
+        let client = start.client;
+        let started = self.key(&start);
+        drop(start);
+        if started.is_err() {
+            self.transmitter.shared.wait_until_told(client);
+        }
+        started
+    }
+
+    /// A start asked and made at once, which does not wait for the release when it fails.
+    #[cfg(test)]
     pub fn transmit(&self, client: Uuid, activity: Activity) -> Result<(), TransmitEnd> {
-        let start = self.transmitter.begin(client);
+        self.key(&self.ask_to_transmit(client, activity))
+    }
+
+    fn key(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
+        let (client, activity) = (start.client, start.activity);
+        // Without waiting for the rig, when the answer does not depend on it
+        if let Some(answer) = self.answer_without_the_rig(start) {
+            return answer;
+        }
         if self.is_off() {
-            return Err(TransmitEnd::RigOff);
+            return self.refuse(client, TransmitEnd::RigOff);
+        }
+
+        // Held until the rig has answered: see the orderings of the module
+        let rig = self.rig();
+        if let Some(answer) = self.answer_without_the_rig(start) {
+            return answer;
+        }
+        // Nobody is on the air, nor goes there while the rig is locked: a refusal tells the receive state
+        if self.is_off() {
+            return self.refuse(client, TransmitEnd::RigOff);
         }
         let abilities = self.transmitter.abilities;
         // The PTT ends a tuning too
         if !abilities.ptt || (activity == Activity::Tune && !abilities.tune) {
             warn!("{activity:?} refused: hamlib cannot do it with this rig");
-            return Err(TransmitEnd::RigError);
-        }
-        // Without waiting for the rig, when the answer does not depend on it
-        if let Some(answer) = self.transmitter.answer_on_the_air(client, activity) {
-            return answer;
-        }
-
-        // Held until the rig has answered: see the orderings of the module
-        let rig = self.rig();
-        if let Some(answer) = self.transmitter.answer_on_the_air(client, activity) {
-            return answer;
-        }
-        if self.is_off() {
-            return Err(TransmitEnd::RigOff);
+            return self.refuse(client, TransmitEnd::RigError);
         }
         if !self.may_transmit_here(&rig) {
-            return Err(TransmitEnd::Frequency);
+            return self.refuse(client, TransmitEnd::Frequency);
         }
-        self.transmitter.accept(&start, activity)?;
+        if let Err(end) = self.transmitter.accept(start) {
+            return self.refuse(client, end);
+        }
+        // From here on, the thread that cuts tells the end, whatever it is
         self.transmitter.marker.write();
         // A stop that came since the acceptance: the thread that cuts waits for the rig, and removes the marker
         self.transmitter.about_to_key(activity)?;
@@ -912,28 +964,54 @@ impl TransceiverManager {
         if let Err(error) = &ordered {
             error!("{activity:?} refused by the rig: {error}");
         }
-        if self.transmitter.keyed(client, activity, ordered.is_ok())? {
-            self.tell_who_transmits();
+        {
+            let mut receivers = self.update_receivers();
+            if self.transmitter.keyed(client, activity, ordered.is_ok())? {
+                send_parameter(&mut receivers, None, self.transmitter.status(None));
+            }
         }
         info!("{activity:?} of the client {client} started");
         Ok(())
     }
 
+    /// Answers a start that does not depend on the rig, if it can be.
+    fn answer_without_the_rig(&self, start: &StartRequest) -> Option<Result<(), TransmitEnd>> {
+        // Locked from the decision to the answer: the end of the transmission does not come between them
+        let mut receivers = self.update_receivers();
+        let answer = self.transmitter.answer_without_the_rig(start)?;
+        self.tell_client(&mut receivers, start.client, answer.err());
+        Some(answer)
+    }
+
+    /// Refuses a start: only its client is told, with the state as it is.
+    pub fn refuse(&self, client: Uuid, end: TransmitEnd) -> Result<(), TransmitEnd> {
+        info!("The client {client} does not transmit: {end:?}");
+        self.tell_client(&mut self.update_receivers(), client, Some(end));
+        Err(end)
+    }
+
+    fn tell_client(
+        &self,
+        receivers: &mut Vec<UpdateReceiver>,
+        client: Uuid,
+        end: Option<TransmitEnd>,
+    ) {
+        let status = self.transmitter.status(end.map(|end| (client, end)));
+        send_parameter(receivers, Some(client), status);
+    }
+
+    /// How long a client transmits at most.
+    pub fn transmit_time_limit(&self) -> Duration {
+        self.transmitter.time_limit
+    }
+
     /// A sign of life of the client on the air. Never waits for the rig.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the transmit commands of the clients")
-    )]
     pub fn keep_transmitting(&self, client: Uuid) {
         let mut state = self.transmitter.shared.lock();
         state.arbiter.keep_alive(client, Instant::now());
     }
 
     /// Cuts the client if it is on the air or about to be. Never waits for the rig: the thread that cuts does it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the transmit commands of the clients")
-    )]
     pub fn stop_transmitting(&self, client: Uuid, end: TransmitEnd) {
         let mut state = self.transmitter.shared.lock();
         for start in &mut state.starting {
@@ -996,22 +1074,23 @@ impl TransceiverManager {
         offered
     }
 
-    /// Tells the clients who is on the air.
-    pub(super) fn tell_who_transmits(&self) {
-        self.tell_transmit(None);
-    }
-
-    fn tell_transmit(&self, ended: Option<(Uuid, TransmitEnd)>) {
-        let mut senders = self
-            .state_update_senders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // Read with the receivers locked: a state read before would be sent after a newer one
-        let update = TransceiverStateMessage {
-            subsystem: TransceiverSubsystem::Vfo { id: 0 },
-            parameter: self.transmitter.status(ended),
-        };
-        senders.retain(|sender| sender.send(update.clone()).is_ok());
+    /// Tells the clients that the rig tunes while the call that started it still lasts.
+    fn tell_tuning(&self) {
+        // Locked from the change to the update: no other answer comes between them
+        let mut receivers = self.update_receivers();
+        {
+            let mut state = self.transmitter.shared.lock();
+            let Some((client, _)) = state.arbiter.active() else {
+                return;
+            };
+            // The call has returned, or a release is due: they tell it
+            if state.tune_call_since.is_none() || state.on_the_air || state.release_due() {
+                return;
+            }
+            state.on_the_air = true;
+            state.arbiter.keyed(client, Instant::now());
+        }
+        send_parameter(&mut receivers, None, self.transmitter.status(None));
     }
 
     /// The first thing done with a rig just opened: the last run, or the last closing, may have left it on the air.
@@ -1106,7 +1185,7 @@ impl TransceiverManager {
         let done = catch_unwind(AssertUnwindSafe(|| match work {
             Work::Release => self.cut(),
             Work::ReadTuner => self.read_tuner(),
-            Work::TellTuning => self.tell_who_transmits(),
+            Work::TellTuning => self.tell_tuning(),
         }));
         if done.is_err() && work == Work::Release {
             self.release_failed("panic");
@@ -1139,16 +1218,26 @@ impl TransceiverManager {
             return;
         }
         self.transmitter.marker.remove();
+        let ended = active.zip(end);
         let failures = {
-            let mut state = self.transmitter.shared.lock();
-            let failures = state.release_failures;
-            state.released();
+            let mut receivers = self.update_receivers();
+            let (failures, told) = {
+                let mut state = self.transmitter.shared.lock();
+                let before = (state.release_failures, state.on_the_air);
+                state.released();
+                before
+            };
+            if let Some(((client, _), end)) = ended {
+                // The others know nothing of a transmission that ended before it was told
+                let only = (!told).then_some(client);
+                let status = self.transmitter.status(Some((client, end)));
+                send_parameter(&mut receivers, only, status);
+            }
             failures
         };
-        match active.zip(end) {
+        match ended {
             Some(((client, activity), end)) => {
                 info!("{activity:?} of the client {client} ended: {end:?}");
-                self.tell_transmit(Some((client, end)));
             }
             None => info!("The rig left on the air is released"),
         }
@@ -1163,6 +1252,7 @@ impl TransceiverManager {
         } else {
             RELEASE_RETRY
         };
+        let mut receivers = self.update_receivers();
         let (log, failures, tell) = {
             let mut state = self.transmitter.shared.lock();
             let log = state.release_failed(Instant::now(), retry_after);
@@ -1171,11 +1261,12 @@ impl TransceiverManager {
             state.on_the_air |= tell;
             (log, state.release_failures, tell)
         };
+        if tell {
+            send_parameter(&mut receivers, None, self.transmitter.status(None));
+        }
+        drop(receivers);
         if log {
             error!("The rig may still be on the air: release failed {failures} times, tried again: {error}");
-        }
-        if tell {
-            self.tell_who_transmits();
         }
     }
 
@@ -1217,6 +1308,14 @@ impl TransceiverManager {
         held
     }
 
+    /// The starts asked and not ended, and how many of them were cancelled.
+    #[cfg(test)]
+    pub(crate) fn starts(&self) -> (usize, usize) {
+        let state = self.transmitter.shared.lock();
+        let cancelled = state.starting.iter().filter(|s| s.cancelled.is_some());
+        (state.starting.len(), cancelled.count())
+    }
+
     /// The threads that wait for the rig, or are about to.
     #[cfg(test)]
     pub(crate) fn rig_waiters(&self) -> u32 {
@@ -1230,6 +1329,6 @@ impl TransceiverManager {
 }
 
 #[cfg(test)]
-pub(super) mod test_rig;
+pub(crate) mod test_rig;
 #[cfg(test)]
 mod tests;

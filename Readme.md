@@ -164,6 +164,9 @@ default, with a warning in the log):
   client then gets an error. `0` closes it as soon as the last client leaves. Default: `180`
 - `autoPower`: powers the rig on when the first client connects and off, just before the connection closes, once the
   last client has been gone for `idleDelaySeconds`. `false` leaves the power of the rig alone. Default: `true`
+- `transmitTimeLimitSeconds`: seconds after which the agent ends any transmission, from `10` to `900`. Default: `180`.
+  Only the clients the signaling server says may transmit (`canTransmit` of `CLIENT_INIT`) can put the rig on the air
+  or change its power, its compressor and its antenna tuner; without this field, nobody can
 - `bandControl`: who changes the band when a client chooses one, or asks for the band up or down. `auto`: the rig,
   through Hamlib, when Hamlib can do it with the model (the `BANDSELECT` parameter, the `BAND_UP` and `BAND_DOWN`
   operations), otherwise the agent. `rig`: always the rig. `soft`: always the agent, which sets the last frequency,

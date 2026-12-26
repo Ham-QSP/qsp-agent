@@ -14,16 +14,18 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::hardware::transceiver::transceiver_state::{
-    RigRit, TransceiverMode, TransceiverParameter, TransceiverSubsystem,
+    RigRit, TransceiverMode, TransceiverParameter, TransceiverStateMessage, TransceiverSubsystem,
 };
-use crate::on_demand::off_the_runtime;
+use crate::hardware::transceiver::transmit::{
+    is_transmit_function, is_transmit_level, Activity, TransmitEnd,
+};
 use crate::subsystem_status::{status_message, SubsystemStatuses};
-use crate::webrtc::session_resources::SessionResourcesView;
+use crate::webrtc::session_resources::{ClientAccess, SessionResourcesView};
 use crate::webrtc::transceiver_mapping::{
-    band_to_transceiver_band, proto_function_to_rig_function, proto_level_to_rig_level,
-    proto_power_state_to_rig_power, proto_vfo_mode_to_transceiver_mode,
+    activity_to_proto_transmit_state, band_to_transceiver_band, proto_function_to_rig_function,
+    proto_level_to_rig_level, proto_power_state_to_rig_power, proto_vfo_mode_to_transceiver_mode,
     rig_function_to_proto_function, rig_level_to_proto_level, rig_power_to_proto_power_state,
-    transceiver_mode_to_proto_vfo_mode,
+    transceiver_mode_to_proto_vfo_mode, transmit_end_to_proto_transmit_end,
 };
 use bytes::BytesMut;
 use hamlib::hamlib::{
@@ -43,24 +45,45 @@ use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, Band, RigFrequencyRangeMessage as ProtoRigFrequencyRange,
 };
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 use webrtc::data_channel::DataChannel;
 use webrtc::error::Error;
 
+/// The commands of the client. It never waits for the rig, so that a stop, a keep-alive and the end of the session are
+/// handled at once: what may wait is queued, in the order it came.
 pub struct CommandSession {
-    hello_done: bool,
     data_channel: Arc<dyn DataChannel>,
     resources: SessionResourcesView,
-    /// What the session sends to the client since the hello, stopped when the command session is dropped.
-    tasks: Vec<AbortHandle>,
+    /// `None` until the hello: no command is accepted before it.
+    service: Option<Service>,
+}
+
+/// What may wait for the rig.
+type Command = Box<dyn FnOnce() + Send>;
+
+/// What a client has once it said hello.
+struct Service {
+    /// What the rig tells this client, in order: the changes of its state, and the answers to its own requests.
+    updates: UnboundedSender<TransceiverStateMessage>,
+    /// The commands go on until the last one when the session ends; its starts are cancelled.
+    commands: UnboundedSender<Command>,
+    /// What the session sends to the client, stopped when the command session is dropped.
+    sender: AbortHandle,
 }
 
 impl Drop for CommandSession {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        // The starts still queued are cancelled too
+        if let Some(transceiver_manager) = self.transceiver_manager() {
+            transceiver_manager
+                .stop_transmitting(self.resources.client.id, TransmitEnd::ClientGone);
+        }
+        if let Some(service) = &self.service {
+            service.sender.abort();
         }
     }
 }
@@ -68,10 +91,9 @@ impl Drop for CommandSession {
 impl CommandSession {
     pub fn new(data_channel: Arc<dyn DataChannel>, resources: SessionResourcesView) -> Self {
         Self {
-            hello_done: false,
             data_channel,
             resources,
-            tasks: Vec::new(),
+            service: None,
         }
     }
 
@@ -79,6 +101,7 @@ impl CommandSession {
     fn transceiver_manager(&self) -> Option<Arc<TransceiverManager>> {
         self.resources.transceiver.borrow().clone()
     }
+
     pub fn command_received(&mut self, message: &AgentControlMessage) {
         let payload_type = CommandSession::agent_control_payload_type(message);
 
@@ -86,18 +109,13 @@ impl CommandSession {
             "AgentControlMessage from DataChannel 'payload={}'",
             payload_type,
         );
-        match message.message.as_ref() {
-            Some(AgentControlPayload::Agent(agent_message)) => {
+        match (message.message.as_ref(), &self.service) {
+            (Some(AgentControlPayload::Agent(agent_message)), service) => {
                 match agent_message.agent_message.as_ref() {
                     Some(AgentPayload::Hello(_)) => {
-                        if !self.hello_done {
+                        if service.is_none() {
                             debug!("Hello received from DataChannel");
-                            self.hello_done = true;
-                            let task = tokio::spawn(CommandSession::serve_hello(
-                                self.data_channel.clone(),
-                                self.resources.clone(),
-                            ));
-                            self.tasks.push(task.abort_handle());
+                            self.service = Some(self.start_service());
                         }
                     }
                     Some(AgentPayload::Status(_)) => {
@@ -108,186 +126,112 @@ impl CommandSession {
                     }
                 }
             }
-            Some(Transceiver(transceiver_message)) if self.hello_done => {
+            (Some(Transceiver(transceiver_message)), Some(service)) => {
                 if let Some(payload) = transceiver_message.transceiver_message.as_ref() {
-                    // Any of them may wait for the rig. One at a time, in the order they came
-                    off_the_runtime(|| self.command_transceiver_received(payload));
+                    self.command_transceiver_received(service, payload);
                 } else {
                     error!("AgentControlMessage transceiver payload is empty");
                 }
             }
-            Some(_) => {
+            (Some(Transceiver(_)), None) => {
                 error!(
                     "AgentControlMessage '{}' received before hello handshake",
                     payload_type
                 );
             }
-            None => {
+            (None, _) => {
                 error!("AgentControlMessage payload is empty");
             }
         }
     }
 
-    fn command_transceiver_received(&self, payload: &TransceiverPayload) {
-        let Some(transceiver_manager) = self.transceiver_manager() else {
+    fn start_service(&self) -> Service {
+        let (updates, updates_to_send) = unbounded_channel();
+        let (commands, commands_to_run) = unbounded_channel();
+        tokio::spawn(run_commands(commands_to_run));
+        let sender = tokio::spawn(CommandSession::serve_hello(
+            self.data_channel.clone(),
+            self.resources.clone(),
+            updates.clone(),
+            updates_to_send,
+        ));
+        Service {
+            updates,
+            commands,
+            sender: sender.abort_handle(),
+        }
+    }
+
+    fn command_transceiver_received(&self, service: &Service, payload: &TransceiverPayload) {
+        let client = self.resources.client;
+        let transceiver_manager = self.transceiver_manager();
+        if let TransceiverPayload::TransmitCommandMessage(command) = payload {
+            self.transmit_command_received(service, transceiver_manager, command.action);
+            return;
+        }
+        let Some(transceiver_manager) = transceiver_manager else {
             warn!("Transceiver command ignored: the transceiver is not ready");
             return;
         };
-        match payload {
-            TransceiverPayload::FrequencyMessage(frequency) => {
-                debug!(
-                    "Frequency command received for VFO {}: {}",
-                    frequency.vfo_id, frequency.frequency
-                );
-                transceiver_manager.set_frequency(frequency.vfo_id, frequency.frequency);
-            }
-            TransceiverPayload::ModeMessage(mode) => {
-                let Some(transceiver_mode) = proto::RigVfoMode::try_from(mode.mode)
-                    .ok()
-                    .and_then(proto_vfo_mode_to_transceiver_mode)
-                else {
-                    error!("Unsupported mode command received: {}", mode.mode);
-                    return;
-                };
+        let payload = payload.clone();
+        service.queue(move || run_command(&transceiver_manager, client, &payload));
+    }
 
-                debug!(
-                    "Mode command received for VFO {}: {:?}",
-                    mode.vfo_id, transceiver_mode
-                );
-                if let Err(error) = transceiver_manager.set_mode(mode.vfo_id, transceiver_mode) {
-                    error!(
-                        "Failed to set VFO {} mode to {:?}: {}",
-                        mode.vfo_id, transceiver_mode, error.message
-                    );
+    /// Handled at once, whatever the rig does: only the start itself waits for the rig, with the commands. It is known
+    /// to the manager from here on, so that a stop, or the end of the session, always ends the starts before it.
+    fn transmit_command_received(
+        &self,
+        service: &Service,
+        transceiver_manager: Option<Arc<TransceiverManager>>,
+        action: i32,
+    ) {
+        let client = self.resources.client;
+        let activity = match proto::RigTransmitAction::try_from(action) {
+            Ok(proto::RigTransmitAction::KeepAlive) => {
+                if let Some(transceiver_manager) = transceiver_manager {
+                    transceiver_manager.keep_transmitting(client.id);
                 }
+                return;
             }
-            TransceiverPayload::BandMessage(band) => {
-                let Some(transceiver_band) = Band::try_from(band.band)
-                    .ok()
-                    .and_then(band_to_transceiver_band)
-                else {
-                    error!("Unsupported band command received: {}", band.band);
-                    return;
-                };
-
-                debug!(
-                    "Band command received for VFO {}: {:?}",
-                    band.vfo_id, transceiver_band
-                );
-                if let Err(error) = transceiver_manager.set_band(transceiver_band) {
-                    error!(
-                        "Failed to set transceiver band to {:?}: {}",
-                        transceiver_band, error.message
-                    );
+            Ok(proto::RigTransmitAction::Stop) => {
+                if let Some(transceiver_manager) = transceiver_manager {
+                    transceiver_manager.stop_transmitting(client.id, TransmitEnd::Released);
                 }
+                return;
             }
-            TransceiverPayload::RigCapabilitiesMessage(_) => {
-                warn!("Transceiver capabilities message received from DataChannel");
+            Ok(proto::RigTransmitAction::Start) => Activity::Transmit,
+            Ok(proto::RigTransmitAction::Tune) => Activity::Tune,
+            Ok(proto::RigTransmitAction::Unspecified) | Err(_) => {
+                error!("Unsupported transmit command received: {action}");
+                return;
             }
-            TransceiverPayload::LevelMessage(level) => {
-                let Some(rig_level) = proto::RigLevel::try_from(level.level)
-                    .ok()
-                    .and_then(proto_level_to_rig_level)
-                else {
-                    error!("Unsupported level command received: {}", level.level);
-                    return;
-                };
-
-                debug!(
-                    "Level command received for VFO {}: {:?} = {}",
-                    level.vfo_id, rig_level, level.value
-                );
-                if let Err(error) =
-                    transceiver_manager.set_level(level.vfo_id, rig_level, level.value)
-                {
-                    error!(
-                        "Failed to set VFO {} level {:?}: {}",
-                        level.vfo_id, rig_level, error.message
-                    );
-                }
-            }
-            TransceiverPayload::FunctionMessage(function) => {
-                let Some(rig_function) = proto::RigFunction::try_from(function.function)
-                    .ok()
-                    .and_then(proto_function_to_rig_function)
-                else {
-                    error!(
-                        "Unsupported function command received: {}",
-                        function.function
-                    );
-                    return;
-                };
-
-                debug!(
-                    "Function command received for VFO {}: {:?} = {}",
-                    function.vfo_id, rig_function, function.enabled
-                );
-                if let Err(error) = transceiver_manager.set_function(
-                    function.vfo_id,
-                    rig_function,
-                    function.enabled,
-                ) {
-                    error!(
-                        "Failed to set VFO {} function {:?}: {}",
-                        function.vfo_id, rig_function, error.message
-                    );
-                }
-            }
-            TransceiverPayload::FilterMessage(filter) => {
-                let (vfo_id, width_hz) = (filter.vfo_id, filter.width_hz);
-                debug!("Filter command received for VFO {vfo_id}: {width_hz} Hz");
-                if let Err(error) = transceiver_manager.set_filter_width(vfo_id, width_hz) {
-                    let reason = error.message;
-                    error!("Failed to set VFO {vfo_id} filter width to {width_hz} Hz: {reason}");
-                }
-            }
-            TransceiverPayload::RitMessage(rit) => {
-                debug!(
-                    "RIT command received for VFO {}: enabled {}, offset {} Hz",
-                    rit.vfo_id, rit.enabled, rit.offset_hz
-                );
-                let requested = RigRit {
-                    enabled: rit.enabled,
-                    offset_hz: rit.offset_hz,
-                };
-                if let Err(error) = transceiver_manager.set_rit(rit.vfo_id, requested) {
-                    error!("Failed to set VFO {} RIT: {}", rit.vfo_id, error.message);
-                }
-            }
-            TransceiverPayload::PowerMessage(power) => {
-                let Some(rig_power) = proto::RigPowerState::try_from(power.state)
-                    .ok()
-                    .and_then(proto_power_state_to_rig_power)
-                else {
-                    error!("Unsupported power command received: {}", power.state);
-                    return;
-                };
-                debug!("Power command received: {rig_power:?}");
-                if let Err(error) = transceiver_manager.set_power(rig_power) {
-                    error!("Failed to power the rig {rig_power:?}: {}", error.message);
-                }
-            }
-            TransceiverPayload::RigVfoMessage(vfo_operation) => {
-                let Some(operation) = rig_vfo_operation_from_proto_vfo_operation(vfo_operation)
-                else {
-                    error!("Unsupported or missing VFO operation command received");
-                    return;
-                };
-
-                debug!(
-                    "VFO operation command received for VFO {}: {:?}",
-                    vfo_operation.vfo_id, operation
-                );
-                if let Err(error) =
-                    transceiver_manager.vfo_operation(vfo_operation.vfo_id, operation)
-                {
-                    error!(
-                        "Failed to run VFO {} operation {:?}: {}",
-                        vfo_operation.vfo_id, operation, error.message
-                    );
-                }
-            }
+        };
+        debug!("{activity:?} asked by the client {}", client.id);
+        let Some(transceiver_manager) = transceiver_manager else {
+            let end = if client.can_transmit {
+                TransmitEnd::RigOff
+            } else {
+                TransmitEnd::NotAllowed
+            };
+            info!("{activity:?} refused: the transceiver is not ready");
+            // Nobody else writes to the client about the transmissions yet
+            let data_channel = self.data_channel.clone();
+            tokio::spawn(async move {
+                evt_transmit_updated(None, false, Some(end), data_channel).await
+            });
+            return;
+        };
+        // The answer goes there, even if the rig has only just become ready
+        transceiver_manager.add_client(client.id, &service.updates);
+        if !client.can_transmit {
+            let _ = transceiver_manager.refuse(client.id, TransmitEnd::NotAllowed);
+            return;
         }
+        let start = transceiver_manager.ask_to_transmit(client.id, activity);
+        service.queue(move || {
+            // The manager tells the client the outcome
+            let _ = transceiver_manager.start_transmitting(start);
+        });
     }
 
     fn agent_control_payload_type(message: &AgentControlMessage) -> &'static str {
@@ -312,6 +256,8 @@ impl CommandSession {
                     Some(TransceiverPayload::FilterMessage(_)) => "filter",
                     Some(TransceiverPayload::PowerMessage(_)) => "power",
                     Some(TransceiverPayload::RitMessage(_)) => "rit",
+                    Some(TransceiverPayload::TransmitCommandMessage(_)) => "transmit",
+                    Some(TransceiverPayload::TransmitStateMessage(_)) => "transmit_state",
                 }
             }
             None => "none",
@@ -320,8 +266,14 @@ impl CommandSession {
 
     /// Answers the hello: the statuses of the resources at once and at each change, and the rig (capabilities,
     /// then its state) as soon as it is ready.
-    async fn serve_hello(data_channel: Arc<dyn DataChannel>, resources: SessionResourcesView) {
+    async fn serve_hello(
+        data_channel: Arc<dyn DataChannel>,
+        resources: SessionResourcesView,
+        updates: UnboundedSender<TransceiverStateMessage>,
+        updates_to_send: UnboundedReceiver<TransceiverStateMessage>,
+    ) {
         let SessionResourcesView {
+            client,
             mut statuses,
             transceiver,
             ..
@@ -332,7 +284,13 @@ impl CommandSession {
         }
         tokio::join!(
             CommandSession::relay_statuses(data_channel.clone(), statuses),
-            CommandSession::serve_transceiver(data_channel, transceiver)
+            CommandSession::serve_transceiver(
+                data_channel,
+                transceiver,
+                client,
+                updates,
+                updates_to_send
+            )
         );
     }
 
@@ -351,6 +309,9 @@ impl CommandSession {
     async fn serve_transceiver(
         data_channel: Arc<dyn DataChannel>,
         mut transceiver: watch::Receiver<Option<Arc<TransceiverManager>>>,
+        client: ClientAccess,
+        updates: UnboundedSender<TransceiverStateMessage>,
+        updates_to_send: UnboundedReceiver<TransceiverStateMessage>,
     ) {
         let Ok(ready) = transceiver
             .wait_for(Option::is_some)
@@ -362,17 +323,32 @@ impl CommandSession {
         let Some(transceiver_manager) = ready else {
             return;
         };
-        CommandSession::send_transceiver_caps(data_channel.clone(), transceiver_manager.get_caps())
-            .await;
-        CommandSession::transceiver_event_loop(data_channel, transceiver_manager).await;
+        // Before the capabilities: whatever happens from then on is told after them
+        transceiver_manager.add_client(client.id, &updates);
+        let capabilities = proto_capabilities_from_rig_caps(
+            transceiver_manager.get_caps(),
+            client.can_transmit,
+            transceiver_manager.transmit_time_limit(),
+        );
+        CommandSession::send_transceiver_caps(data_channel.clone(), capabilities).await;
+        CommandSession::transceiver_event_loop(
+            data_channel,
+            transceiver_manager,
+            client,
+            updates_to_send,
+        )
+        .await;
     }
 
-    async fn send_transceiver_caps(data_channel: Arc<dyn DataChannel>, caps: RigCaps) {
+    async fn send_transceiver_caps(
+        data_channel: Arc<dyn DataChannel>,
+        capabilities: proto::RigCapabilitiesMessage,
+    ) {
         let message = AgentControlMessage {
             message: Some(Transceiver(
                 qsp_proto_files::qsp::message::v1::TransceiverMessage {
                     transceiver_message: Some(TransceiverPayload::RigCapabilitiesMessage(
-                        proto_capabilities_from_rig_caps(caps),
+                        capabilities,
                     )),
                 },
             )),
@@ -388,11 +364,12 @@ impl CommandSession {
     async fn transceiver_event_loop(
         data_channel: Arc<dyn DataChannel>,
         transceiver_manager: Arc<TransceiverManager>,
+        client: ClientAccess,
+        mut updates: UnboundedReceiver<TransceiverStateMessage>,
     ) {
         debug!("CommandSession transceiver event loop started");
-        let mut receiver = transceiver_manager.add_state_update_receiver();
-        transceiver_manager.send_current_state();
-        while let Some(message) = receiver.recv().await {
+        transceiver_manager.send_settings();
+        while let Some(message) = updates.recv().await {
             let channel_open = match message.parameter {
                 TransceiverParameter::Frequency { freq } => {
                     evt_freq_updated(freq, message.subsystem, Arc::clone(&data_channel)).await
@@ -422,8 +399,14 @@ impl CommandSession {
                 TransceiverParameter::Power { power } => {
                     evt_power_updated(power, Arc::clone(&data_channel)).await
                 }
-                // Not told to the clients until they have the transmit commands
-                TransceiverParameter::Transmit { .. } => true,
+                TransceiverParameter::Transmit {
+                    activity,
+                    client: who,
+                    end,
+                } => {
+                    let own = activity.is_some() && who == Some(client.id);
+                    evt_transmit_updated(activity, own, end, Arc::clone(&data_channel)).await
+                }
             };
             // The session is gone: stop, which releases the data channel (and its peer
             // connection) and unregisters the state receiver.
@@ -435,7 +418,206 @@ impl CommandSession {
     }
 }
 
-fn proto_capabilities_from_rig_caps(caps: RigCaps) -> proto::RigCapabilitiesMessage {
+const NO_RIGHT_TO_TRANSMIT: &str = "the client has no right to transmit";
+
+impl Service {
+    fn queue(&self, command: impl FnOnce() + Send + 'static) {
+        if self.commands.send(Box::new(command)).is_err() {
+            error!("Command dropped: the commands of this client are over");
+        }
+    }
+}
+
+/// Runs the commands of a client out of the runtime, one at a time, in the order they came.
+async fn run_commands(mut commands: UnboundedReceiver<Command>) {
+    while let Some(command) = commands.recv().await {
+        if let Err(error) = tokio::task::spawn_blocking(command).await {
+            error!("A command of the client failed: {error}");
+        }
+    }
+}
+
+/// Runs a command, which may wait for the rig.
+fn run_command(
+    transceiver_manager: &TransceiverManager,
+    client: ClientAccess,
+    payload: &TransceiverPayload,
+) {
+    match payload {
+        TransceiverPayload::FrequencyMessage(frequency) => {
+            debug!(
+                "Frequency command received for VFO {}: {}",
+                frequency.vfo_id, frequency.frequency
+            );
+            transceiver_manager.set_frequency(frequency.vfo_id, frequency.frequency);
+        }
+        TransceiverPayload::ModeMessage(mode) => {
+            let Some(transceiver_mode) = proto::RigVfoMode::try_from(mode.mode)
+                .ok()
+                .and_then(proto_vfo_mode_to_transceiver_mode)
+            else {
+                error!("Unsupported mode command received: {}", mode.mode);
+                return;
+            };
+
+            debug!(
+                "Mode command received for VFO {}: {:?}",
+                mode.vfo_id, transceiver_mode
+            );
+            if let Err(error) = transceiver_manager.set_mode(mode.vfo_id, transceiver_mode) {
+                error!(
+                    "Failed to set VFO {} mode to {:?}: {}",
+                    mode.vfo_id, transceiver_mode, error.message
+                );
+            }
+        }
+        TransceiverPayload::BandMessage(band) => {
+            let Some(transceiver_band) = Band::try_from(band.band)
+                .ok()
+                .and_then(band_to_transceiver_band)
+            else {
+                error!("Unsupported band command received: {}", band.band);
+                return;
+            };
+
+            debug!(
+                "Band command received for VFO {}: {:?}",
+                band.vfo_id, transceiver_band
+            );
+            if let Err(error) = transceiver_manager.set_band(transceiver_band) {
+                error!(
+                    "Failed to set transceiver band to {:?}: {}",
+                    transceiver_band, error.message
+                );
+            }
+        }
+        TransceiverPayload::TransmitCommandMessage(_) => {
+            error!("Transmit command queued with the others");
+        }
+        TransceiverPayload::TransmitStateMessage(_) => {
+            warn!("Transmit state message received from DataChannel");
+        }
+        TransceiverPayload::RigCapabilitiesMessage(_) => {
+            warn!("Transceiver capabilities message received from DataChannel");
+        }
+        TransceiverPayload::LevelMessage(level) => {
+            let Some(rig_level) = proto::RigLevel::try_from(level.level)
+                .ok()
+                .and_then(proto_level_to_rig_level)
+            else {
+                error!("Unsupported level command received: {}", level.level);
+                return;
+            };
+
+            debug!(
+                "Level command received for VFO {}: {:?} = {}",
+                level.vfo_id, rig_level, level.value
+            );
+            let set = if is_transmit_level(rig_level) && !client.can_transmit {
+                Err(NO_RIGHT_TO_TRANSMIT.to_string())
+            } else {
+                transceiver_manager
+                    .set_level(level.vfo_id, rig_level, level.value)
+                    .map_err(|error| error.message.to_string())
+            };
+            if let Err(error) = set {
+                error!(
+                    "Failed to set VFO {} level {:?}: {}",
+                    level.vfo_id, rig_level, error
+                );
+                transceiver_manager.tell_level(client.id, rig_level);
+            }
+        }
+        TransceiverPayload::FunctionMessage(function) => {
+            let Some(rig_function) = proto::RigFunction::try_from(function.function)
+                .ok()
+                .and_then(proto_function_to_rig_function)
+            else {
+                error!(
+                    "Unsupported function command received: {}",
+                    function.function
+                );
+                return;
+            };
+
+            debug!(
+                "Function command received for VFO {}: {:?} = {}",
+                function.vfo_id, rig_function, function.enabled
+            );
+            let set = if is_transmit_function(rig_function) && !client.can_transmit {
+                Err(NO_RIGHT_TO_TRANSMIT.to_string())
+            } else {
+                transceiver_manager
+                    .set_function(function.vfo_id, rig_function, function.enabled)
+                    .map_err(|error| error.message.to_string())
+            };
+            if let Err(error) = set {
+                error!(
+                    "Failed to set VFO {} function {:?}: {}",
+                    function.vfo_id, rig_function, error
+                );
+                transceiver_manager.tell_function(client.id, rig_function);
+            }
+        }
+        TransceiverPayload::FilterMessage(filter) => {
+            let (vfo_id, width_hz) = (filter.vfo_id, filter.width_hz);
+            debug!("Filter command received for VFO {vfo_id}: {width_hz} Hz");
+            if let Err(error) = transceiver_manager.set_filter_width(vfo_id, width_hz) {
+                let reason = error.message;
+                error!("Failed to set VFO {vfo_id} filter width to {width_hz} Hz: {reason}");
+            }
+        }
+        TransceiverPayload::RitMessage(rit) => {
+            debug!(
+                "RIT command received for VFO {}: enabled {}, offset {} Hz",
+                rit.vfo_id, rit.enabled, rit.offset_hz
+            );
+            let requested = RigRit {
+                enabled: rit.enabled,
+                offset_hz: rit.offset_hz,
+            };
+            if let Err(error) = transceiver_manager.set_rit(rit.vfo_id, requested) {
+                error!("Failed to set VFO {} RIT: {}", rit.vfo_id, error.message);
+            }
+        }
+        TransceiverPayload::PowerMessage(power) => {
+            let Some(rig_power) = proto::RigPowerState::try_from(power.state)
+                .ok()
+                .and_then(proto_power_state_to_rig_power)
+            else {
+                error!("Unsupported power command received: {}", power.state);
+                return;
+            };
+            debug!("Power command received: {rig_power:?}");
+            if let Err(error) = transceiver_manager.set_power(rig_power) {
+                error!("Failed to power the rig {rig_power:?}: {}", error.message);
+            }
+        }
+        TransceiverPayload::RigVfoMessage(vfo_operation) => {
+            let Some(operation) = rig_vfo_operation_from_proto_vfo_operation(vfo_operation) else {
+                error!("Unsupported or missing VFO operation command received");
+                return;
+            };
+
+            debug!(
+                "VFO operation command received for VFO {}: {:?}",
+                vfo_operation.vfo_id, operation
+            );
+            if let Err(error) = transceiver_manager.vfo_operation(vfo_operation.vfo_id, operation) {
+                error!(
+                    "Failed to run VFO {} operation {:?}: {}",
+                    vfo_operation.vfo_id, operation, error.message
+                );
+            }
+        }
+    }
+}
+
+fn proto_capabilities_from_rig_caps(
+    caps: RigCaps,
+    can_transmit: bool,
+    transmit_time_limit: Duration,
+) -> proto::RigCapabilitiesMessage {
     proto::RigCapabilitiesMessage {
         rig_model: caps.rig_model,
         model_name: caps.model_name,
@@ -474,7 +656,11 @@ fn proto_capabilities_from_rig_caps(caps: RigCaps) -> proto::RigCapabilitiesMess
             readable: rit.readable,
             settable: rit.settable,
         }),
-        ..Default::default()
+        transmit: caps.transmit.ptt.then_some(proto::RigTransmitCapability {
+            allowed: can_transmit,
+            time_limit_seconds: u32::try_from(transmit_time_limit.as_secs()).unwrap_or(u32::MAX),
+            tune: caps.transmit.tune,
+        }),
     }
 }
 
@@ -785,6 +971,29 @@ async fn evt_power_updated(power: RigPower, data_channel: Arc<dyn DataChannel>) 
     send_update(data_channel, &message, "power").await
 }
 
+async fn evt_transmit_updated(
+    activity: Option<Activity>,
+    own: bool,
+    end: Option<TransmitEnd>,
+    data_channel: Arc<dyn DataChannel>,
+) -> bool {
+    let message = AgentControlMessage {
+        message: Some(Transceiver(
+            qsp_proto_files::qsp::message::v1::TransceiverMessage {
+                transceiver_message: Some(TransceiverPayload::TransmitStateMessage(
+                    proto::RigTransmitStateMessage {
+                        state: activity_to_proto_transmit_state(activity) as i32,
+                        own,
+                        end: transmit_end_to_proto_transmit_end(end) as i32,
+                    },
+                )),
+            },
+        )),
+    };
+
+    send_update(data_channel, &message, "transmit").await
+}
+
 async fn evt_rit_updated(
     rit: RigRit,
     transceiver_subsystem: TransceiverSubsystem,
@@ -839,12 +1048,37 @@ async fn evt_filter_updated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webrtc::session_tests::{dummy_transceiver, hamlib_test_guard};
 
     fn vfo_operation(operation: proto::RigVfoOperation) -> proto::RigVfoOperationMessage {
         proto::RigVfoOperationMessage {
             vfo_id: 0,
             operation: operation as i32,
         }
+    }
+
+    #[tokio::test]
+    async fn a_rig_without_a_ptt_offers_no_transmission() {
+        let _guard = hamlib_test_guard().await;
+        let mut caps = dummy_transceiver().get_caps();
+        caps.transmit.ptt = false;
+        let of = |caps: &RigCaps| {
+            proto_capabilities_from_rig_caps(caps.clone(), true, Duration::from_secs(180)).transmit
+        };
+        // The tuning needs the PTT, which ends it
+        caps.transmit.tune = true;
+        assert_eq!(of(&caps), None);
+
+        caps.transmit.ptt = true;
+        caps.transmit.tune = false;
+        assert_eq!(
+            of(&caps),
+            Some(proto::RigTransmitCapability {
+                allowed: true,
+                time_limit_seconds: 180,
+                tune: false,
+            })
+        );
     }
 
     #[test]

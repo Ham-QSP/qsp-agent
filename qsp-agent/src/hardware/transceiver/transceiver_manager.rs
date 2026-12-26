@@ -39,14 +39,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use tracing::{debug, error, info, trace, warn};
+use uuid::Uuid;
 
 mod recovery;
 mod transmitter;
 
 pub use recovery::{PortUse, Recovery, RigPort, PORT_WAIT};
+#[cfg(test)]
+pub(crate) use transmitter::test_rig;
 pub use transmitter::RELEASE_WAIT;
 use transmitter::{TransmitSetup, Transmitter};
 
@@ -73,16 +76,6 @@ const COMMAND_QUIET_MS: u64 = 500;
 
 /// No frequency command was received yet.
 const NO_COMMAND: u64 = u64::MAX;
-
-/// The transmit levels and functions are left out of the caps: the manager never reads, sets or reports them, so
-/// that no client sees or commands them until the right to transmit is checked.
-fn without_transmit_settings(mut caps: RigCaps) -> RigCaps {
-    caps.levels
-        .retain(|caps| !matches!(caps.level, RigLevel::RfPower | RigLevel::Compressor));
-    caps.functions
-        .retain(|caps| !matches!(caps.function, RigFunction::Compressor | RigFunction::Tuner));
-    caps
-}
 
 /// What to write to the rig to set the RIT: the offset, and the state of the switch when the rig has one. A rig
 /// without a switch is turned off with an offset of 0. The offset must be within the range the rig offers.
@@ -230,6 +223,32 @@ fn set_up_hamlib_logs(level: ConfigHamlibDebugLevel) {
     Hamlib::rig_set_debug(level.into());
 }
 
+/// Who is told the changes of the state, in the order they happen.
+struct UpdateReceiver {
+    /// The client that reads them, which also gets the answers to its own requests; `None` in the tests, for all of them.
+    client: Option<Uuid>,
+    sender: UnboundedSender<TransceiverStateMessage>,
+}
+
+/// Sends a parameter to everyone, or to one client only, and forgets who has gone.
+fn send_parameter(
+    receivers: &mut Vec<UpdateReceiver>,
+    only: Option<Uuid>,
+    parameter: TransceiverParameter,
+) {
+    let update = TransceiverStateMessage {
+        subsystem: TransceiverSubsystem::Vfo { id: 0 },
+        parameter,
+    };
+    receivers.retain(|receiver| {
+        if only.is_none() || receiver.client.is_none() || receiver.client == only {
+            receiver.sender.send(update.clone()).is_ok()
+        } else {
+            !receiver.sender.is_closed()
+        }
+    });
+}
+
 pub struct TransceiverManager {
     rig: Mutex<OpenRig>,
     /// The threads that wait for the rig: the sign the tests wait for.
@@ -262,7 +281,7 @@ pub struct TransceiverManager {
     tuning_known_at: AtomicU64,
     /// The next poll reads everything, the levels and the functions too: the rig has just been powered on.
     read_everything: AtomicBool,
-    state_update_senders: Mutex<Vec<UnboundedSender<TransceiverStateMessage>>>,
+    update_receivers: Mutex<Vec<UpdateReceiver>>,
     /// Who changes the band: the rig or the agent.
     band_control: BandControl,
     /// The last frequency and mode of each band, kept by the agent across the connections to the rig.
@@ -311,7 +330,6 @@ impl TransceiverManager {
             message: "hamlib rig caps unavailable".to_string(),
         })?;
         let transmitter = Transmitter::new(transmit, configuration.transmit_marker_file(), &caps);
-        let caps = without_transmit_settings(caps);
 
         let manager = Arc::new(TransceiverManager {
             rig: Mutex::new(OpenRig {
@@ -345,7 +363,7 @@ impl TransceiverManager {
             tuning_commands: AtomicU64::new(1),
             tuning_known_at: AtomicU64::new(0),
             read_everything: AtomicBool::new(false),
-            state_update_senders: Mutex::new(vec![]),
+            update_receivers: Mutex::new(vec![]),
             band_control: configuration.transceiver.band_control,
             band_memory,
         });
@@ -1114,6 +1132,18 @@ impl TransceiverManager {
         self.state.lock().unwrap().functions.get(&function).copied()
     }
 
+    /// The value the rig has.
+    #[cfg(test)]
+    pub(crate) fn read_level(&self, level: RigLevel) -> f32 {
+        self.rig().get_level(0, level).unwrap()
+    }
+
+    /// The state the rig has.
+    #[cfg(test)]
+    pub(crate) fn read_function(&self, function: RigFunction) -> bool {
+        self.rig().get_function(0, function).unwrap()
+    }
+
     /// The last known value of a level, `None` when the rig does not give it.
     #[cfg(test)]
     pub fn current_level(&self, level: RigLevel) -> Option<f32> {
@@ -1165,19 +1195,71 @@ impl TransceiverManager {
             })
     }
 
-    pub fn add_state_update_receiver(&self) -> UnboundedReceiver<TransceiverStateMessage> {
-        let (sender, receiver) = unbounded_channel();
-        self.state_update_senders.lock().unwrap().push(sender);
+    #[cfg(test)]
+    pub fn add_state_update_receiver(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<TransceiverStateMessage> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.update_receivers().push(UpdateReceiver {
+            client: None,
+            sender,
+        });
         receiver
     }
 
-    /// The state a new client starts from: the settings of the rig, and who is on the air.
-    pub fn send_current_state(&self) {
-        self.send_settings();
-        self.tell_who_transmits();
+    /// Sends the updates of the state to a client from now on, who is on the air first. Nothing is done when they
+    /// already go there.
+    pub fn add_client(&self, client: Uuid, updates: &UnboundedSender<TransceiverStateMessage>) {
+        let mut receivers = self.update_receivers();
+        if receivers
+            .iter()
+            .any(|receiver| receiver.sender.same_channel(updates))
+        {
+            return;
+        }
+        let mut added = vec![UpdateReceiver {
+            client: Some(client),
+            sender: updates.clone(),
+        }];
+        // With the receivers locked: what happens next comes after it
+        send_parameter(&mut added, None, self.transmitter.status(None));
+        receivers.append(&mut added);
     }
 
-    fn send_settings(&self) {
+    fn update_receivers(&self) -> MutexGuard<'_, Vec<UpdateReceiver>> {
+        self.update_receivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells a client the value a level has, when the one it asked is refused: its display shows what it asked.
+    /// Nothing is sent when the rig does not give it.
+    pub fn tell_level(&self, client: Uuid, level: RigLevel) {
+        let mut receivers = self.update_receivers();
+        // Read with the receivers locked: a value read before would be sent after a newer one
+        let value = self.known_state().levels.get(&level).copied();
+        if let Some(value) = value {
+            let parameter = TransceiverParameter::Level { level, value };
+            send_parameter(&mut receivers, Some(client), parameter);
+        }
+    }
+
+    /// Tells a client the state a function has: see `tell_level`.
+    pub fn tell_function(&self, client: Uuid, function: RigFunction) {
+        let mut receivers = self.update_receivers();
+        let enabled = self.known_state().functions.get(&function).copied();
+        if let Some(enabled) = enabled {
+            let parameter = TransceiverParameter::Function { function, enabled };
+            send_parameter(&mut receivers, Some(client), parameter);
+        }
+    }
+
+    fn known_state(&self) -> MutexGuard<'_, TransceiverState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells every client the settings of the rig.
+    pub fn send_settings(&self) {
         let state = self.state.lock().unwrap().clone();
         if let Some(power) = state.power {
             self.send_state_update(TransceiverStateMessage {
@@ -1224,10 +1306,7 @@ impl TransceiverManager {
     }
 
     fn send_state_update(&self, update: TransceiverStateMessage) {
-        self.state_update_senders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|sender| sender.send(update.clone()).is_ok());
+        send_parameter(&mut self.update_receivers(), None, update.parameter);
     }
 
     /// Polls the rig until the manager is gone.
@@ -1388,7 +1467,7 @@ mod tests {
 
     /// The updates sent so far.
     fn sent(
-        receiver: &mut UnboundedReceiver<TransceiverStateMessage>,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<TransceiverStateMessage>,
     ) -> Vec<TransceiverParameter> {
         let mut parameters = Vec::new();
         while let Ok(update) = receiver.try_recv() {
@@ -1609,25 +1688,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_transmit_settings_stay_hidden_and_refused() {
+    async fn the_transmit_settings_are_read_set_and_told_like_the_others() {
         let _guard = hamlib_test_guard().await;
         let transceiver = transceiver_polled_once().await;
+        let mut updates = transceiver.add_state_update_receiver();
 
-        let caps = transceiver.get_caps();
-        assert!(caps
-            .levels
-            .iter()
-            .all(|caps| !matches!(caps.level, RigLevel::RfPower | RigLevel::Compressor)));
-        assert!(caps
-            .functions
-            .iter()
-            .all(|caps| !matches!(caps.function, RigFunction::Compressor | RigFunction::Tuner)));
-        assert!(transceiver.set_level(0, RigLevel::RfPower, 0.5).is_err());
-        assert!(transceiver
+        assert!(transceiver.current_level(RigLevel::RfPower).is_some());
+        assert!(transceiver.current_function(RigFunction::Tuner).is_some());
+        transceiver.set_level(0, RigLevel::RfPower, 0.375).unwrap();
+        transceiver
             .set_function(0, RigFunction::Tuner, true)
-            .is_err());
-        assert_eq!(transceiver.current_level(RigLevel::RfPower), None);
-        assert_eq!(transceiver.current_function(RigFunction::Tuner), None);
+            .unwrap();
+
+        let sent = sent(&mut updates);
+        assert!(sent.contains(&TransceiverParameter::Level {
+            level: RigLevel::RfPower,
+            value: 0.375
+        }));
+        assert!(sent.contains(&TransceiverParameter::Function {
+            function: RigFunction::Tuner,
+            enabled: true
+        }));
     }
 
     #[tokio::test]

@@ -1,9 +1,9 @@
 //! On the dummy rig of hamlib only. The keying of the rig goes through `TestKeying`, which logs it and makes it fail.
 
-use super::super::super::band::BandMemory;
-use super::test_rig::{configuration, script, Order, Script, TestKeying};
+use super::test_rig::{configuration, open, rig, script, setup, Order, Script, LONG};
 use super::*;
-use crate::hardware::transceiver::transceiver_state::TransceiverBand;
+use crate::hardware::transceiver::band::BandMemory;
+use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverStateMessage};
 use crate::webrtc::session_tests::{hamlib_test_guard, TemporaryState};
 use hamlib::rig::{RigLevel, RigPower};
 use std::sync::atomic::AtomicBool;
@@ -12,41 +12,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Upper bound of every wait of a test.
 const TIMEOUT: Duration = Duration::from_secs(10);
-const LONG: Duration = Duration::from_secs(600);
 const FOR_EVER: u32 = u32::MAX;
-
-fn setup(script: &Arc<Script>, time_limit: Duration) -> TransmitSetup {
-    TransmitSetup {
-        time_limit,
-        tune_call_patience: Duration::from_millis(100),
-        keying: Box::new(TestKeying(script.clone())),
-        supervision: Supervision {
-            give_up: Box::new(|| panic!("a test does not wait that long")),
-            ..Supervision::default()
-        },
-    }
-}
-
-fn open(
-    state: &TemporaryState,
-    script: &Arc<Script>,
-    time_limit: Duration,
-) -> Arc<TransceiverManager> {
-    TransceiverManager::open(
-        configuration(state.path(), 1),
-        script.band_memory.clone(),
-        setup(script, time_limit),
-        None,
-    )
-    .expect("the dummy rig opens")
-}
-
-/// The rig, its script and its state directory.
-fn rig() -> (Arc<TransceiverManager>, Arc<Script>, TemporaryState) {
-    let state = TemporaryState::new();
-    let script = script(&state);
-    (open(&state, &script, LONG), script, state)
-}
 
 #[track_caller]
 fn wait_until(what: &str, condition: impl Fn() -> bool) {
@@ -263,11 +229,8 @@ async fn a_power_off_refuses_the_starts_until_the_rig_is_off() {
     });
 
     // Whoever gets the rig before the power off
-    let late = manager.transmitter.begin(Uuid::new_v4());
-    assert_eq!(
-        manager.transmitter.accept(&late, Activity::Transmit),
-        Err(TransmitEnd::RigOff)
-    );
+    let late = manager.ask_to_transmit(Uuid::new_v4(), Activity::Transmit);
+    assert_eq!(manager.transmitter.accept(&late), Err(TransmitEnd::RigOff));
     drop((late, rig));
 
     assert_eq!(powering_off.join().unwrap(), Ok(()));
@@ -420,11 +383,8 @@ async fn a_change_already_waiting_for_the_rig_is_refused_when_a_start_gets_it_fi
     };
     // Past the first check, it waits for the rig
     wait_until("the change waits", || manager.rig_waiters() == 1);
-    let start = manager.transmitter.begin(client);
-    manager
-        .transmitter
-        .accept(&start, Activity::Transmit)
-        .unwrap();
+    let start = manager.ask_to_transmit(client, Activity::Transmit);
+    manager.transmitter.accept(&start).unwrap();
     drop((start, rig));
 
     assert!(changing.join().unwrap(), "changed on the air");
@@ -1107,7 +1067,7 @@ async fn a_panic_elsewhere_does_not_prevent_a_cut() {
     let poisoned = thread::spawn(move || {
         let _rig = poisoner.rig();
         let _state = poisoner.state.lock().unwrap();
-        let _senders = poisoner.state_update_senders.lock().unwrap();
+        let _receivers = poisoner.update_receivers.lock().unwrap();
         let _transmitter = poisoner.transmitter.shared.lock();
         panic!("asked by the test");
     });
@@ -1128,13 +1088,15 @@ async fn a_new_client_is_told_who_is_on_the_air() {
     let _guard = hamlib_test_guard().await;
     let (manager, _, _state) = rig();
     let client = Uuid::new_v4();
-    let mut updates = manager.add_state_update_receiver();
-    manager.send_current_state();
+    let (sender, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    manager.add_client(Uuid::new_v4(), &sender);
     assert_eq!(told(&mut updates), [(None, None, None)]);
 
     manager.transmit(client, Activity::Transmit).unwrap();
-    let mut late = manager.add_state_update_receiver();
-    manager.send_current_state();
+    let (sender, mut late) = tokio::sync::mpsc::unbounded_channel();
+    manager.add_client(Uuid::new_v4(), &sender);
+    // Once only
+    manager.add_client(Uuid::new_v4(), &sender);
 
     assert_eq!(
         told(&mut late),
@@ -1157,4 +1119,33 @@ async fn the_failures_of_a_release_are_logged_at_first_then_now_and_then() {
     }
     assert_eq!(logged, [0, 10, 20]);
     state.released();
+}
+
+#[tokio::test]
+async fn a_start_refused_at_its_acceptance_is_told_to_its_client_only() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig();
+    let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let (sender, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    manager.add_client(client, &sender);
+    let (sender, mut updates_of_the_other) = tokio::sync::mpsc::unbounded_channel();
+    manager.add_client(other, &sender);
+    told(&mut updates);
+    told(&mut updates_of_the_other);
+
+    let no_start = manager.transmitter.refuse_starts();
+    let _ = manager.transmit(client, Activity::Transmit);
+    drop(no_start);
+    manager.close_transmitter("a test", RELEASE_WAIT);
+    let _ = manager.transmit(client, Activity::Transmit);
+
+    assert_eq!(
+        told(&mut updates),
+        [
+            (None, Some(client), Some(TransmitEnd::RigOff)),
+            (None, Some(client), Some(TransmitEnd::RigClosing))
+        ]
+    );
+    assert_eq!(told(&mut updates_of_the_other), []);
+    assert!(script.orders().is_empty());
 }

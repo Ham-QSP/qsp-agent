@@ -15,7 +15,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 //! The dummy rig as the tests of the parent modules drive it.
 
-use super::{Hamlib, Keying, TUNER_TUNING};
+use super::{Hamlib, Keying, Supervision, TransceiverManager, TransmitSetup, TUNER_TUNING};
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_state::TransceiverBand;
@@ -27,6 +27,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+pub const LONG: Duration = Duration::from_secs(600);
 const FOR_EVER: u32 = u32::MAX;
 
 /// A panic whose payload panics when it is dropped.
@@ -200,6 +201,42 @@ pub fn script(state: &TemporaryState) -> Arc<Script> {
         ptt_off_panics: AtomicU32::new(0),
         tuner_status: AtomicI32::new(TUNER_TUNING),
     })
+}
+
+pub(in crate::hardware::transceiver::transceiver_manager) fn setup(
+    script: &Arc<Script>,
+    time_limit: Duration,
+) -> TransmitSetup {
+    TransmitSetup {
+        time_limit,
+        tune_call_patience: Duration::from_millis(100),
+        keying: Box::new(TestKeying(script.clone())),
+        supervision: Supervision {
+            give_up: Box::new(|| panic!("a test does not wait that long")),
+            ..Supervision::default()
+        },
+    }
+}
+
+pub fn open(
+    state: &TemporaryState,
+    script: &Arc<Script>,
+    time_limit: Duration,
+) -> Arc<TransceiverManager> {
+    TransceiverManager::open(
+        configuration(state.path(), 1),
+        script.band_memory.clone(),
+        setup(script, time_limit),
+        None,
+    )
+    .expect("the dummy rig opens")
+}
+
+/// The rig, its script and its state directory.
+pub fn rig() -> (Arc<TransceiverManager>, Arc<Script>, TemporaryState) {
+    let state = TemporaryState::new();
+    let script = script(&state);
+    (open(&state, &script, LONG), script, state)
 }
 
 /// A rig that is not polled during a test.

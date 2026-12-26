@@ -54,9 +54,11 @@ use crate::audio::AudioEncodedFrame;
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::subsystem_status::{SubsystemStatus, SubsystemStatuses, SubsystemStep};
-use crate::webrtc::session_resources::SessionResourcesView;
+use crate::webrtc::session_resources::{ClientAccess, SessionResourcesView};
 use crate::webrtc::webrtc_session::WebrtcSession;
 use crate::webrtc::webrtc_session_manager::WebrtcSessionManager;
+
+mod transmit;
 
 /// Upper bound of every wait of a test.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -149,6 +151,7 @@ pub(crate) fn dummy_transceiver_configured(
 
 /// The resources of a session as the test publishes them.
 struct TestResources {
+    client: ClientAccess,
     statuses: watch::Sender<SubsystemStatuses>,
     transceiver: watch::Sender<Option<Arc<TransceiverManager>>>,
     audio: watch::Sender<Option<Receiver<AudioEncodedFrame>>>,
@@ -158,6 +161,10 @@ impl TestResources {
     /// Nothing is ready yet: the rig connects and the audio opens.
     fn preparing() -> Self {
         Self {
+            client: ClientAccess {
+                id: uuid::Uuid::new_v4(),
+                can_transmit: false,
+            },
             statuses: watch::channel(SubsystemStatuses {
                 transceiver: SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting),
                 audio: SubsystemStatus::Initialization(SubsystemStep::AudioOpening),
@@ -190,6 +197,7 @@ impl TestResources {
 
     fn view(&self) -> SessionResourcesView {
         SessionResourcesView {
+            client: self.client,
             statuses: self.statuses.subscribe(),
             transceiver: self.transceiver.subscribe(),
             audio: self.audio.subscribe(),
@@ -227,8 +235,22 @@ async fn start_session_on(
     Sender<AudioEncodedFrame>,
     Arc<TransceiverManager>,
 ) {
+    start_session_of(transceiver, false).await
+}
+
+/// The session of a client that may transmit, or not.
+async fn start_session_of(
+    transceiver: Arc<TransceiverManager>,
+    can_transmit: bool,
+) -> (
+    WebrtcSession,
+    TestClient,
+    Sender<AudioEncodedFrame>,
+    Arc<TransceiverManager>,
+) {
     let (frame_sender, frame_receiver) = flume::unbounded();
-    let resources = TestResources::ready(transceiver.clone(), frame_receiver);
+    let mut resources = TestResources::ready(transceiver.clone(), frame_receiver);
+    resources.client.can_transmit = can_transmit;
 
     let (mut session, client) = start_session_with(&resources).await;
     // The session keeps its resources published as long as it lives
@@ -265,7 +287,7 @@ fn is_capabilities(message: &AgentControlMessage) -> bool {
     )
 }
 
-fn hello() -> AgentControlMessage {
+pub(crate) fn hello() -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Agent(AgentMessage {
             agent_message: Some(AgentPayload::Hello(HelloCommand {
@@ -499,7 +521,7 @@ async fn next_message(client: &TestClient, timeout: Duration) -> Option<AgentCon
 
 /// Reads messages until the transceiver capabilities arrive and returns them
 /// together with the messages received before.
-async fn read_until_capabilities(
+pub(crate) async fn read_until_capabilities(
     client: &TestClient,
 ) -> (
     qsp_proto_files::qsp::message::v1::RigCapabilitiesMessage,
@@ -1383,7 +1405,7 @@ async fn the_session_manager_returns_an_error_for_an_invalid_offer() {
     let _guard = hamlib_test_guard().await;
     let manager = WebrtcSessionManager::with_audio(Default::default(), dummy_transceiver());
 
-    let result = manager.add_session("not an sdp".into()).await;
+    let result = manager.add_session("not an sdp".into(), false).await;
 
     assert!(result.is_err());
 }
@@ -1433,7 +1455,7 @@ async fn a_session_whose_client_leaves_is_removed_from_the_manager() {
     let references_before = Arc::strong_count(&transceiver);
     let agent_manager = manager.clone();
     let (client, _) = TestClient::connect(|offer| async move {
-        let (agent_sdp, _uuid) = agent_manager.add_session(offer).await?;
+        let (agent_sdp, _uuid) = agent_manager.add_session(offer, false).await?;
         Ok(((), *agent_sdp))
     })
     .await;
@@ -1458,7 +1480,7 @@ async fn a_session_whose_client_leaves_is_removed_from_the_manager() {
 }
 
 /// The browser side of the session: a WebRTC client peer exposing channels.
-struct TestClient {
+pub(crate) struct TestClient {
     peer_connection: Arc<dyn PeerConnection>,
     data_channel: Arc<dyn DataChannel>,
     data_channel_open: tokio::sync::watch::Receiver<bool>,
@@ -1512,7 +1534,7 @@ impl PeerConnectionEventHandler for TestClientHandler {
 impl TestClient {
     /// Creates the client offer, hands it to `agent` which returns whatever it
     /// created together with its answer SDP, and applies this answer.
-    async fn connect<T, Fut>(agent: impl FnOnce(String) -> Fut) -> (TestClient, T)
+    pub(crate) async fn connect<T, Fut>(agent: impl FnOnce(String) -> Fut) -> (TestClient, T)
     where
         Fut: Future<Output = Result<(T, String)>>,
     {
@@ -1634,12 +1656,12 @@ impl TestClient {
         )
     }
 
-    async fn send(&self, message: AgentControlMessage) {
+    pub(crate) async fn send(&self, message: AgentControlMessage) {
         let bytes = BytesMut::from(message.encode_to_vec().as_slice());
         self.data_channel.send(bytes).await.unwrap();
     }
 
-    async fn wait_data_channel_open(&self) {
+    pub(crate) async fn wait_data_channel_open(&self) {
         let mut open = self.data_channel_open.clone();
         tokio::time::timeout(TIMEOUT, open.wait_for(|open| *open))
             .await
@@ -1803,9 +1825,17 @@ async fn until_within(limit: Duration, condition: impl Fn() -> bool) -> bool {
 
 /// A client that connects to the manager.
 async fn connect_client(manager: &Arc<WebrtcSessionManager>) -> (TestClient, String) {
+    connect_client_that(manager, false).await
+}
+
+/// A client that may transmit, or not, connected to the manager.
+async fn connect_client_that(
+    manager: &Arc<WebrtcSessionManager>,
+    can_transmit: bool,
+) -> (TestClient, String) {
     let manager = manager.clone();
     let (client, uuid) = TestClient::connect(|offer| async move {
-        let (agent_sdp, uuid) = manager.add_session(offer).await?;
+        let (agent_sdp, uuid) = manager.add_session(offer, can_transmit).await?;
         Ok((uuid.to_string(), *agent_sdp))
     })
     .await;

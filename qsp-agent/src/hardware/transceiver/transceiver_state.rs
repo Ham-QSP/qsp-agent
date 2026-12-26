@@ -89,8 +89,9 @@ pub enum TransceiverParameter {
     Rit {
         rit: RigRit,
     },
-    /// Who is on the air. `activity` is `None` when nobody is; `client` and `end` then tell who was cut and why,
-    /// when it has just happened.
+    /// Who is on the air. `activity` is `None` when nobody is; `client` and `end` then tell who was cut, or refused, and
+    /// why, when it has just happened. While somebody is on the air, `client` is that one, and `end` a refusal told to
+    /// another client.
     Transmit {
         activity: Option<Activity>,
         client: Option<Uuid>,
