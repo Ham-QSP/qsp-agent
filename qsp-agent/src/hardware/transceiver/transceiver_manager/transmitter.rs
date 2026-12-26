@@ -1008,8 +1008,8 @@ impl TransceiverManager {
             return self.refuse(client, TransmitEnd::RigOff);
         }
 
-        // A tuning has no voice, and needs no output
-        let output = voice.filter(|output| !output.is_lost());
+        // A tuning has no voice, and needs no output. One just opened that has not played anything yet is none.
+        let output = voice.filter(|output| output.plays());
         if output.is_none() && activity == Activity::Transmit {
             return self.refuse(client, TransmitEnd::NoAudio);
         }
@@ -1201,7 +1201,7 @@ impl TransceiverManager {
         }
         if !self.transmitter.abilities.ptt {
             warn!(
-                "The rig was left on the air, but hamlib cannot release this one: another model?"
+                "Nothing to release: this rig, as it is configured, has no PTT switched by CAT. Was another one left on the air?"
             );
             self.transmitter.marker.remove();
             return;

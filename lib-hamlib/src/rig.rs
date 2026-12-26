@@ -310,15 +310,23 @@ impl Drop for Rig {
 unsafe impl Send for Rig {}
 
 impl Rig {
+    /// What this rig can do, as it is configured.
     pub fn caps(&self) -> Option<RigCaps> {
-        unsafe {
+        let mut caps = unsafe {
             let caps = (*self.rig).caps;
             if caps.is_null() {
-                None
-            } else {
-                Some(rigcaps_mapper(caps))
+                return None;
             }
-        }
+            rigcaps_mapper(caps)
+        };
+        caps.transmit.ptt &= self.is_keyed_by_cat();
+        Some(caps)
+    }
+
+    /// The type of the PTT in use, which the configuration may change, is read through the configuration: the
+    /// structure that holds it is not the same in all the versions of hamlib.
+    fn is_keyed_by_cat(&self) -> bool {
+        matches!(self.conf("ptt_type").as_deref(), Some("RIG" | "RIGMICDATA"))
     }
 
     /// The rig can send its changes by itself (the transceive of Icom, the AI of Kenwood...), which hamlib reads
@@ -351,7 +359,7 @@ impl Rig {
     pub fn set_mode(&self, vfo: u32, mode: &str) -> Result<(), HamLibError<'_>> {
         let mode = CString::new(mode).map_err(|_| HamLibError {
             error_code: 0,
-            message: "mode contains an interior null byte",
+            message: "mode contains an interior null byte".into(),
         })?;
 
         unsafe {
@@ -359,7 +367,7 @@ impl Rig {
             if mode == RIG_MODE_NONE as rmode_t {
                 return Err(HamLibError {
                     error_code: 0,
-                    message: "unknown hamlib mode",
+                    message: "unknown hamlib mode".into(),
                 });
             }
 
@@ -613,7 +621,7 @@ impl Rig {
     pub fn set_band(&self, band: &str) -> Result<(), HamLibError<'_>> {
         let band = parse_band_select(band).ok_or(HamLibError {
             error_code: 0,
-            message: "unknown hamlib band",
+            message: "unknown hamlib band".into(),
         })?;
         self.set_band_select(band)
     }
@@ -724,7 +732,7 @@ impl Rig {
         }
         rig_power_from_hamlib(status).ok_or(HamLibError {
             error_code: rig_errcode_e_RIG_EINVAL,
-            message: "unknown power status",
+            message: "unknown power status".into(),
         })
     }
 

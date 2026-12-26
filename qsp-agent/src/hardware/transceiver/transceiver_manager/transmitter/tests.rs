@@ -839,6 +839,34 @@ fn impatient_rig() -> (
     (manager, script, state, given_up)
 }
 
+#[tokio::test]
+async fn a_rig_without_a_ptt_does_not_transmit_and_loses_the_marker_of_another_one() {
+    let _guard = hamlib_test_guard().await;
+    let state = TemporaryState::new();
+    fs::write(state.marker(), "").unwrap();
+    let script = script(&state);
+    let mut configuration = configuration(state.path(), 1);
+    let port = &mut configuration.transceiver.port;
+    port.insert("ptt_type".to_string(), "None".to_string());
+
+    let manager = TransceiverManager::open(
+        configuration,
+        script.band_memory.clone(),
+        setup(&script, LONG),
+        None,
+    )
+    .unwrap();
+
+    assert!(!manager.get_caps().transmit.ptt);
+    assert!(!state.marker().exists() && !manager.transmitter.on_the_air());
+    for activity in [Activity::Transmit, Activity::Tune] {
+        let answer = manager.transmit(Uuid::new_v4(), activity);
+        assert_eq!(answer, Err(TransmitEnd::RigError), "{activity:?}");
+    }
+    assert!(!state.marker().exists());
+    assert_eq!(script.orders(), []);
+}
+
 /// The guard sleeps before the opening goes on.
 fn open_impatient(
     state: &TemporaryState,

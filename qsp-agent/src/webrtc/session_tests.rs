@@ -144,6 +144,7 @@ pub(crate) fn dummy_transceiver_configured(
         [transceiver]
         model = {DUMMY_RIG_MODEL}
         statePollingInterval = {polling_interval_ms}
+        port = {{ ptt_type = "RIG" }}
         {transceiver_configuration}
         "#
     ))
@@ -2254,6 +2255,7 @@ fn powered_rig(
         [transceiver]
         model = {DUMMY_RIG_MODEL}
         autoPower = {auto_power}
+        port = {{ ptt_type = "RIG" }}
         "#
     ))
     .unwrap();

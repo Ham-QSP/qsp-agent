@@ -43,10 +43,13 @@ const FORMATS: [SampleFormat; 4] = [
 /// The sound card asks for samples every 21 ms: one that has played nothing for this long, or for three of its periods,
 /// is gone.
 const SILENT_CARD: Duration = Duration::from_secs(1);
+/// A card that starts, or starts again after an error, has this long to play: a PulseAudio device needs about 2 s.
+const STARTING_CARD: Duration = Duration::from_secs(5);
 
 /// An xrun that comes this soon after the card asked for a buffer is the failure to write it.
 const WRITE_FAILED_WITHIN: Duration = Duration::from_millis(10);
-const XRUN_LOG_EVERY: Duration = Duration::from_secs(10);
+/// The errors come by tens or hundreds: those in between are only counted.
+const ERROR_LOG_EVERY: Duration = Duration::from_secs(10);
 /// Added to what the card is known to hold.
 const TAIL_MARGIN: Duration = Duration::from_millis(17);
 /// No card is waited for longer: a start must be answered.
@@ -72,11 +75,22 @@ impl AudioSink for AudioOutput {
     }
 
     fn is_lost(&self) -> bool {
+        self.log_untold_errors(ERROR_LOG_EVERY);
         self.health.is_lost(Instant::now())
+    }
+
+    fn plays(&self) -> bool {
+        self.health.plays(Instant::now())
     }
 
     fn tail(&self) -> Duration {
         self.health.tail()
+    }
+}
+
+impl Drop for AudioOutput {
+    fn drop(&mut self) {
+        self.log_untold_errors(Duration::ZERO);
     }
 }
 
@@ -86,6 +100,12 @@ fn lock(player: &Mutex<Player>) -> MutexGuard<'_, Player> {
 }
 
 impl AudioOutput {
+    fn log_untold_errors(&self, every: Duration) {
+        if let Some(count) = self.health.untold_errors(every, Instant::now()) {
+            warn!("{count} more errors occurred on the audio output");
+        }
+    }
+
     pub fn new(configuration: &Audio) -> Result<Self> {
         let host = cpal::default_host();
         let device = output_device(&host, configuration.output_device.as_deref())?;
@@ -139,8 +159,11 @@ impl AudioOutput {
                         lock(&played).fill(out, channels);
                     },
                     move |error| {
-                        if failing.error(error.kind(), Instant::now()) {
-                            warn!("An error occurred on the audio output: {error}");
+                        if let Some(count) = failing.error(error.kind(), Instant::now()) {
+                            warn!(
+                                "An error occurred on the audio output: {error}{}",
+                                times(count)
+                            );
                         }
                     },
                     None,
@@ -229,33 +252,77 @@ impl Player {
     }
 }
 
+/// The errors a line of the log stands for.
+fn times(count: u32) -> String {
+    match count {
+        0 | 1 => String::new(),
+        _ => format!(" ({count} errors since the last one told)"),
+    }
+}
+
 /// Whether the sound card still plays, and what it holds.
 struct Health(Mutex<Card>);
 
 struct Card {
     /// The last time it is known to have played.
     played: Instant,
+    /// It has played since its opening.
+    proven: bool,
+    /// Nothing proves that it has played since its opening, or since its last error.
+    starting: bool,
     called: Instant,
-    /// The buffers it asked for since the last xrun.
+    /// The buffers it asked for since the last error.
     calls: u32,
     failed: bool,
     period: Duration,
     /// The longest it was known to hold.
     held: Duration,
-    xrun_logged: Option<Instant>,
+    error_logged: Option<Instant>,
+    /// Not logged yet.
+    errors: u32,
     tail_logged: bool,
+}
+
+impl Card {
+    fn has_played(&mut self, now: Instant) {
+        self.played = now;
+        self.proven = true;
+    }
+
+    fn is_lost(&self, now: Instant) -> bool {
+        let patience = match self.starting {
+            true => STARTING_CARD,
+            false => SILENT_CARD,
+        };
+        self.failed || now.saturating_duration_since(self.played) > patience.max(self.period * 3)
+    }
+
+    /// The errors to log, all in one line, unless the last line is more recent than `every`.
+    fn errors_to_log(&mut self, every: Duration, now: Instant) -> Option<u32> {
+        let recent = self
+            .error_logged
+            .is_some_and(|at| now.saturating_duration_since(at) < every);
+        if self.errors == 0 || recent {
+            return None;
+        }
+        self.error_logged = Some(now);
+        Some(std::mem::take(&mut self.errors))
+    }
 }
 
 impl Health {
     fn new(now: Instant) -> Self {
         Self(Mutex::new(Card {
             played: now,
+            proven: false,
+            starting: true,
             called: now,
             calls: 0,
             failed: false,
             period: Duration::ZERO,
             held: Duration::ZERO,
-            xrun_logged: None,
+            error_logged: None,
+            errors: 0,
             tail_logged: false,
         }))
     }
@@ -273,46 +340,64 @@ impl Health {
     /// The card asks for a buffer that lasts `period`, while it still holds `queued`.
     fn called(&self, now: Instant, period: Duration, queued: Duration) {
         let mut card = self.lock();
+        let waited = now.saturating_duration_since(card.called);
         card.called = now;
         card.period = period;
         card.held = card.held.max(period * 2).max(queued + period);
-        // It holds two: a third one has room only once it has played
         card.calls = card.calls.saturating_add(1);
-        if card.calls > 2 {
-            card.played = now;
+        // It takes two or three at once when it starts. Then it has room for another one only once it has played.
+        if card.calls > 2 && waited >= period / 2 {
+            card.starting = false;
+        }
+        if !card.starting {
+            card.has_played(now);
         }
     }
 
-    /// Tells whether to log it.
-    fn error(&self, kind: ErrorKind, now: Instant) -> bool {
+    /// The number of errors to log, if any: this one, and those not logged yet.
+    fn error(&self, kind: ErrorKind, now: Instant) -> Option<u32> {
         let mut card = self.lock();
-        if kind == ErrorKind::Xrun {
-            // At once after a call, the buffer was not taken. Later, the card has played it, and run dry.
-            if card.calls > 0 && now.saturating_duration_since(card.called) >= WRITE_FAILED_WITHIN {
-                card.played = now;
+        card.errors = card.errors.saturating_add(1);
+        match kind {
+            // The card is gone
+            ErrorKind::DeviceNotAvailable
+            | ErrorKind::StreamInvalidated
+            | ErrorKind::HostUnavailable
+            | ErrorKind::PermissionDenied => {
+                if !std::mem::replace(&mut card.failed, true) {
+                    return card.errors_to_log(Duration::ZERO, now);
+                }
             }
-            card.calls = 0;
-            let log = card
-                .xrun_logged
-                .is_none_or(|at| now.saturating_duration_since(at) >= XRUN_LOG_EVERY);
-            if log {
-                card.xrun_logged = Some(now);
+            // It goes on after these ones
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::DeviceBusy => {}
+            // Whether it goes on after the others is seen by what it plays: an ALSA device on PulseAudio gives tens of
+            // I/O errors each time it starts, after an xrun too
+            _ => {
+                // At once after a call, the buffer was not taken. Later, the card has played it, and run dry.
+                let waited = now.saturating_duration_since(card.called);
+                if kind == ErrorKind::Xrun && card.calls > 0 && waited >= WRITE_FAILED_WITHIN {
+                    card.has_played(now);
+                }
+                card.calls = 0;
+                card.starting = true;
             }
-            return log;
         }
-        // The card goes on after these ones. An end it does not tell is seen by its silence.
-        let harmless = matches!(
-            kind,
-            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::DeviceBusy
-        );
-        card.failed |= !harmless;
-        true
+        card.errors_to_log(ERROR_LOG_EVERY, now)
+    }
+
+    /// The number of errors that no line of the log has told, if the last line is not more recent than `every`.
+    fn untold_errors(&self, every: Duration, now: Instant) -> Option<u32> {
+        self.lock().errors_to_log(every, now)
     }
 
     fn is_lost(&self, now: Instant) -> bool {
+        self.lock().is_lost(now)
+    }
+
+    /// Whether it has played since its opening, and is not lost.
+    fn plays(&self, now: Instant) -> bool {
         let card = self.lock();
-        let limit = SILENT_CARD.max(card.period * 3);
-        card.failed || now.saturating_duration_since(card.played) > limit
+        card.proven && !card.is_lost(now)
     }
 
     /// How long the card may play after the last sample it was given.
@@ -514,10 +599,6 @@ mod tests {
     #[test]
     fn a_card_that_fails_or_stops_asking_is_lost() {
         let after = |opened: Instant, ms| opened + Duration::from_millis(ms);
-        let opened = Instant::now();
-        let health = Health::new(opened);
-        assert!(!health.is_lost(after(opened, 900)));
-        assert!(health.is_lost(after(opened, 1100)));
         let (health, opened) = playing_for(5000);
         assert!(!health.is_lost(after(opened, 5900)));
         // A clock read before the call
@@ -529,16 +610,96 @@ mod tests {
             ErrorKind::DeviceChanged,
             ErrorKind::RealtimeDenied,
             ErrorKind::DeviceBusy,
+            ErrorKind::BackendError,
+            ErrorKind::UnsupportedConfig,
+            ErrorKind::Other,
         ] {
             let health = Health::new(opened);
             health.error(harmless, opened);
             assert!(!health.is_lost(opened), "{harmless:?}");
         }
-        for fatal in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
-            let health = Health::new(opened);
-            assert!(health.error(fatal, opened));
-            assert!(health.is_lost(opened), "{fatal:?}");
+        for fatal in [
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::HostUnavailable,
+        ] {
+            let (health, opened) = playing_for(100);
+            let now = after(opened, 101);
+            health.error(ErrorKind::BackendError, now);
+            // Told even just after another error: it is why the card is lost
+            assert!(health.error(fatal, now).is_some());
+            assert!(health.is_lost(now) && !health.plays(now), "{fatal:?}");
         }
+    }
+
+    /// What a PulseAudio device does when it starts: errors, three buffers at once, then nothing for a while.
+    fn starts_on_pulseaudio(health: &Health, at: Instant) {
+        for n in 0..40 {
+            health.error(ErrorKind::BackendError, at + Duration::from_micros(n * 40));
+        }
+        for n in 0..3 {
+            let now = at + Duration::from_micros(2000 + n * 500);
+            health.called(now, PERIOD, Duration::from_millis(n * 14));
+        }
+    }
+
+    #[test]
+    fn a_card_just_opened_has_a_while_to_prove_that_it_plays() {
+        for silence_ms in [0, 2000, 4900] {
+            let opened = Instant::now();
+            let health = Health::new(opened);
+            let at = |ms| opened + Duration::from_millis(ms);
+            assert!(!health.plays(opened));
+            starts_on_pulseaudio(&health, opened);
+            for ms in (3..silence_ms).step_by(100) {
+                assert!(!health.is_lost(at(ms)), "{ms} of {silence_ms} ms");
+                assert!(!health.plays(at(ms)), "{ms} of {silence_ms} ms");
+            }
+            for n in 0..200 {
+                let now = at(silence_ms + 24 + n * 21);
+                health.called(now, PERIOD, PERIOD);
+                assert!(health.plays(now) && !health.is_lost(now));
+            }
+        }
+        let opened = Instant::now();
+        let health = Health::new(opened);
+        starts_on_pulseaudio(&health, opened);
+        assert!(!health.is_lost(opened + Duration::from_millis(4900)));
+        assert!(health.is_lost(opened + Duration::from_millis(5100)));
+        assert!(!health.plays(opened + Duration::from_millis(5100)));
+    }
+
+    /// cpal starts the stream again after an xrun: on a PulseAudio device, all the errors of a start come again.
+    #[test]
+    fn a_card_that_plays_again_after_an_xrun_and_its_errors_is_not_lost() {
+        let (health, opened) = playing_for(25_000);
+        let at = |ms| opened + Duration::from_millis(ms);
+        health.error(ErrorKind::Xrun, at(25_300));
+        starts_on_pulseaudio(&health, at(25_300));
+        for ms in (25_303..27_300).step_by(20) {
+            assert!(!health.is_lost(at(ms)) && health.plays(at(ms)), "{ms} ms");
+        }
+        for ms in (27_300..40_000).step_by(20) {
+            health.called(at(ms), PERIOD, PERIOD);
+            assert!(!health.is_lost(at(ms)), "{ms} ms");
+        }
+        // As fast as ever once it plays
+        assert!(!health.is_lost(at(40_900)));
+        assert!(health.is_lost(at(41_100)));
+    }
+
+    #[test]
+    fn a_card_that_plays_nothing_after_an_xrun_and_its_errors_is_lost() {
+        let (health, opened) = playing_for(1000);
+        let at = |ms| opened + Duration::from_millis(ms);
+        health.error(ErrorKind::Xrun, at(1300));
+        starts_on_pulseaudio(&health, at(1300));
+        // The errors that go on prove nothing
+        for ms in 1400..6200 {
+            health.error(ErrorKind::BackendError, at(ms));
+            assert!(!health.is_lost(at(ms)), "{ms} ms");
+        }
+        assert!(health.is_lost(at(6400)));
     }
 
     /// A card with long buffers asks less often than the limit of the others.
@@ -559,21 +720,25 @@ mod tests {
     #[test]
     fn a_card_whose_writes_all_fail_is_lost() {
         // Each write, or every other one: the card holds two buffers before it starts
-        for writes_between in [1, 2] {
+        for (kind, writes_between) in [
+            (ErrorKind::Xrun, 1),
+            (ErrorKind::Xrun, 2),
+            (ErrorKind::BackendError, 1),
+        ] {
             let (health, opened) = playing_for(1000);
             let mut lost_at = None;
-            for call in 0..200u64 {
+            for call in 0..800u64 {
                 let now = opened + Duration::from_millis(1020 + call * 10);
                 health.called(now, PERIOD, Duration::ZERO);
                 if call % writes_between == 0 {
-                    health.error(ErrorKind::Xrun, now + Duration::from_micros(200));
+                    health.error(kind, now + Duration::from_micros(200));
                 }
                 if lost_at.is_none() && health.is_lost(now) {
                     lost_at = Some(call * 10);
                 }
             }
             let lost_at = lost_at.expect("lost");
-            assert!((900..1200).contains(&lost_at), "{lost_at} ms");
+            assert!((4900..5200).contains(&lost_at), "{lost_at} ms");
         }
     }
 
@@ -594,12 +759,23 @@ mod tests {
     }
 
     #[test]
-    fn a_run_of_xruns_does_not_fill_the_log() {
-        let (health, opened) = playing_for(0);
-        let logged = (0..3000u64)
-            .filter(|n| health.error(ErrorKind::Xrun, opened + Duration::from_millis(n * 10)))
-            .count();
-        assert_eq!(logged, 3, "every 10 s");
+    fn a_run_of_errors_does_not_fill_the_log_and_is_counted() {
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::BackendError,
+            ErrorKind::DeviceBusy,
+        ] {
+            let (health, opened) = playing_for(0);
+            let at = |n: u64| opened + Duration::from_millis(n * 10);
+            let logged: Vec<u32> = (0..2500)
+                .filter_map(|n| health.error(kind, at(n)))
+                .collect();
+            assert_eq!(logged, [1, 1000, 1000], "every 10 s");
+            // Those left are told later, once
+            assert_eq!(health.untold_errors(ERROR_LOG_EVERY, at(2600)), None);
+            assert_eq!(health.untold_errors(ERROR_LOG_EVERY, at(3100)), Some(499));
+            assert_eq!(health.untold_errors(Duration::ZERO, at(9000)), None);
+        }
     }
 
     #[test]

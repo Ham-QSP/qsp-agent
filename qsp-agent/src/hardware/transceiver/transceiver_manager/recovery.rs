@@ -409,7 +409,6 @@ impl RecoveryTask {
         }
         match self.release() {
             Ok(()) => {
-                info!("The rig left on the air is released");
                 self.failures = 0;
                 self.logged_at = None;
                 // Otherwise the rig would be opened again and again
@@ -431,13 +430,16 @@ impl RecoveryTask {
             .map(|caps| Abilities::from(&caps))
             .ok_or("hamlib rig caps unavailable")?;
         if !abilities.ptt {
-            warn!("Hamlib cannot release this rig: another model than the one left on the air?");
+            warn!(
+                "Nothing to release: this rig, as it is configured, has no PTT switched by CAT. Was another one left on the air?"
+            );
             return Ok(());
         }
         let deadline = Instant::now() + self.setup.insist;
         loop {
             let keying = self.setup.keying.as_ref();
             let Err(error) = release(keying, abilities, &rig, TunerRelease::OffIfTuning) else {
+                info!("The rig left on the air is released");
                 return Ok(());
             };
             // A client that waits releases the rig with its own opening

@@ -248,7 +248,7 @@ pub fn rig_limited_to(
     (open(&state, &script, time_limit), script, state)
 }
 
-/// A rig that is not polled during a test.
+/// A rig that is not polled during a test. The dummy rig has no PTT of its own in some versions of hamlib.
 pub fn configuration(state: &std::path::Path, model: u32) -> Configuration {
     toml::from_str(&format!(
         r#"
@@ -264,6 +264,7 @@ pub fn configuration(state: &std::path::Path, model: u32) -> Configuration {
         [transceiver]
         model = {model}
         statePollingInterval = 3600000
+        port = {{ ptt_type = "RIG" }}
         "#,
         state.display()
     ))

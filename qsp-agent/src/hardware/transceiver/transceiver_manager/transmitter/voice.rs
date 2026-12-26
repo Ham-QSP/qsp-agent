@@ -290,12 +290,17 @@ mod tests {
             [(Some(client), TransmitEnd::NoAudio)],
             "told once"
         );
-        // One already lost is none
+        // One already lost, or that has not proved yet that it plays, is none
         let sink = Arc::new(TestSink::default());
-        sink.lost.store(true, Ordering::SeqCst);
+        for state in [&sink.lost, &sink.starting] {
+            state.store(true, Ordering::SeqCst);
+            let answer = start(&manager, client, Activity::Transmit, Some(&sink));
+            assert_eq!(answer, Err(TransmitEnd::NoAudio));
+            assert!(script.orders().is_empty() && !manager.ptt());
+            state.store(false, Ordering::SeqCst);
+        }
         let answer = start(&manager, client, Activity::Transmit, Some(&sink));
-        assert_eq!(answer, Err(TransmitEnd::NoAudio));
-        assert!(script.orders().is_empty() && !manager.ptt());
+        assert_eq!(answer, Ok(()));
     }
 
     #[tokio::test]

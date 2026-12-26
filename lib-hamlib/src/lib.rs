@@ -23,7 +23,7 @@ mod tests {
     use crate::hamlib_raw;
     use crate::rig::Rig;
     use std::collections::HashMap;
-    use std::os::raw::{c_int, c_void};
+    use std::os::raw::c_int;
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
     fn hamlib_test_guard() -> MutexGuard<'static, ()> {
@@ -33,6 +33,12 @@ mod tests {
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The dummy rig with this PTT: it has none of its own in some versions of hamlib.
+    fn dummy_rig(hamlib: &mut hamlib::Hamlib, ptt_type: &str) -> Rig {
+        let configuration = HashMap::from([("ptt_type".to_string(), ptt_type.to_string())]);
+        hamlib.rig_connect(1, configuration, false).unwrap()
     }
 
     #[test]
@@ -418,7 +424,7 @@ mod tests {
     fn the_ptt_is_set_and_read() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+        let rig = dummy_rig(&mut hamlib, "RIG");
 
         rig.set_ptt(0, true).unwrap();
         assert!(rig.get_ptt(0).unwrap());
@@ -488,44 +494,51 @@ mod tests {
     fn the_caps_tell_the_ptt_and_the_tuning() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+        let rig = dummy_rig(&mut hamlib, "RIG");
 
         let transmit = rig.caps().unwrap().transmit;
         assert!(transmit.ptt);
         assert!(transmit.tune);
     }
 
-    /// The PTT values the rig reports, kept per rig: the user pointer of the callback of hamlib.
-    type PttLog = Arc<Mutex<Vec<bool>>>;
-
-    unsafe extern "C" fn log_ptt(
-        _rig: *mut hamlib_raw::RIG,
-        _vfo: hamlib_raw::vfo_t,
-        ptt: hamlib_raw::ptt_t,
-        log: *mut c_void,
-    ) -> c_int {
-        let log = unsafe { &*(log as *const Mutex<Vec<bool>>) };
-        log.lock()
-            .unwrap()
-            .push(ptt != hamlib_raw::ptt_t_RIG_PTT_OFF);
-        0
-    }
-
-    /// Makes the rig tell its PTT changes to the log. The log must outlive the rig.
-    fn log_the_ptt(rig: &Rig) -> PttLog {
-        let log: PttLog = Arc::new(Mutex::new(Vec::new()));
-        unsafe {
-            hamlib_raw::rig_set_ptt_callback(
-                rig.rig,
-                Some(log_ptt),
-                Arc::as_ptr(&log) as *mut c_void,
-            );
+    #[test]
+    fn the_ptt_is_offered_only_when_hamlib_switches_it_by_cat() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        for (ptt_type, offered) in [("RIG", true), ("RIGMICDATA", true), ("None", false)] {
+            let rig = dummy_rig(&mut hamlib, ptt_type);
+            assert_eq!(rig.caps().unwrap().transmit.ptt, offered, "{ptt_type}");
+            // Hamlib may take the order of a rig without a PTT, and does nothing with it
+            assert!(rig.set_ptt(0, false).is_ok() || !offered, "{ptt_type}");
         }
-        log
+
+        // Set once the rig is open: no serial port is opened. It is closed with the one it was opened with.
+        let rig = dummy_rig(&mut hamlib, "RIG");
+        let set = |ptt_type: &str| unsafe {
+            let token = hamlib::rig_token_lookup(rig.rig, "ptt_type").unwrap();
+            hamlib::rig_set_conf(rig.rig, token, ptt_type).unwrap();
+        };
+        for ptt_type in ["DTR", "RTS", "GPIO"] {
+            set(ptt_type);
+            let offered = rig.caps().unwrap().transmit.ptt;
+            set("RIG");
+            assert!(!offered, "{ptt_type}");
+        }
     }
 
-    /// A rig whose PTT-off fails a given number of times before it works, as a busy serial line would.
-    struct FailingPtt {
+    #[test]
+    fn an_error_of_hamlib_is_told_without_its_debug_trace() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = dummy_rig(&mut hamlib, "RIG");
+        let unknown_vfo = 0x1234_5678;
+        let refused = rig.set_filter_width(unknown_vfo, 500).unwrap_err();
+        let message = refused.message.to_string();
+        assert!(!message.is_empty() && !message.contains('\n'), "{message}");
+    }
+
+    /// The PTT of a rig, which can fail a given number of times before it works, as a busy serial line would.
+    struct FakePtt {
         original: Option<
             unsafe extern "C" fn(
                 *mut hamlib_raw::RIG,
@@ -535,77 +548,93 @@ mod tests {
         >,
         failures_left: Mutex<u32>,
         calls: Mutex<u32>,
+        /// The orders the rig took. Hamlib tells them to a callback in its recent versions only.
+        taken: Mutex<Vec<bool>>,
     }
 
     /// Per rig, by its address: the fake `set_ptt` of hamlib has no user pointer.
-    fn failing_ptts() -> &'static Mutex<HashMap<usize, Arc<FailingPtt>>> {
-        static FAILING: OnceLock<Mutex<HashMap<usize, Arc<FailingPtt>>>> = OnceLock::new();
-        FAILING.get_or_init(|| Mutex::new(HashMap::new()))
+    fn fake_ptts() -> &'static Mutex<HashMap<usize, Arc<FakePtt>>> {
+        static FAKES: OnceLock<Mutex<HashMap<usize, Arc<FakePtt>>>> = OnceLock::new();
+        FAKES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    unsafe extern "C" fn failing_set_ptt(
+    unsafe extern "C" fn fake_set_ptt(
         rig: *mut hamlib_raw::RIG,
         vfo: hamlib_raw::vfo_t,
         ptt: hamlib_raw::ptt_t,
     ) -> c_int {
-        let failing = failing_ptts()
+        let fake = fake_ptts()
             .lock()
             .unwrap()
             .get(&(rig as usize))
             .cloned()
             .unwrap();
-        *failing.calls.lock().unwrap() += 1;
-        let mut failures_left = failing.failures_left.lock().unwrap();
+        *fake.calls.lock().unwrap() += 1;
+        let mut failures_left = fake.failures_left.lock().unwrap();
         if *failures_left > 0 {
             *failures_left -= 1;
             return -(hamlib_raw::rig_errcode_e_RIG_EIO as c_int);
         }
         drop(failures_left);
-        unsafe { failing.original.unwrap()(rig, vfo, ptt) }
+        let result = unsafe { fake.original.unwrap()(rig, vfo, ptt) };
+        if result == 0 {
+            let on = ptt != hamlib_raw::ptt_t_RIG_PTT_OFF;
+            fake.taken.lock().unwrap().push(on);
+        }
+        result
     }
 
-    /// The caps of the rig are replaced by a copy whose `set_ptt` fails `failures` times, then works.
+    /// The caps of the rig are replaced by a copy whose `set_ptt` is a `FakePtt`. It must outlive the rig.
     struct FakeCaps {
         rig: *mut hamlib_raw::RIG,
-        original: *const hamlib_raw::rig_caps,
         fake: *mut hamlib_raw::rig_caps,
-        state: Arc<FailingPtt>,
+        state: Arc<FakePtt>,
     }
 
     impl FakeCaps {
-        fn install(rig: &Rig, failures: u32) -> FakeCaps {
+        fn install(rig: &Rig) -> FakeCaps {
             unsafe {
                 let original = (*rig.rig).caps;
                 let fake = Box::into_raw(Box::new(std::ptr::read(original)));
-                let state = Arc::new(FailingPtt {
+                let state = Arc::new(FakePtt {
                     original: (*original).set_ptt,
-                    failures_left: Mutex::new(failures),
+                    failures_left: Mutex::new(0),
                     calls: Mutex::new(0),
+                    taken: Mutex::default(),
                 });
-                (*fake).set_ptt = Some(failing_set_ptt);
-                failing_ptts()
+                (*fake).set_ptt = Some(fake_set_ptt);
+                fake_ptts()
                     .lock()
                     .unwrap()
                     .insert(rig.rig as usize, state.clone());
                 (*rig.rig).caps = fake;
                 FakeCaps {
                     rig: rig.rig,
-                    original,
                     fake,
                     state,
                 }
             }
         }
 
-        fn restore(&self) {
-            unsafe { (*self.rig).caps = self.original as *mut _ };
+        /// The next orders fail this many times. The calls are counted from now on.
+        fn fail(&self, times: u32) {
+            *self.state.failures_left.lock().unwrap() = times;
+            *self.state.calls.lock().unwrap() = 0;
+        }
+
+        fn calls(&self) -> u32 {
+            *self.state.calls.lock().unwrap()
+        }
+
+        fn taken(&self) -> Vec<bool> {
+            self.state.taken.lock().unwrap().clone()
         }
     }
 
     impl Drop for FakeCaps {
         fn drop(&mut self) {
-            failing_ptts().lock().unwrap().remove(&(self.rig as usize));
-            // The rig is gone or restored by now
+            fake_ptts().lock().unwrap().remove(&(self.rig as usize));
+            // The rig is gone by now
             drop(unsafe { Box::from_raw(self.fake) });
         }
     }
@@ -614,7 +643,7 @@ mod tests {
     fn closing_a_transmitting_rig_releases_it_first() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+        let rig = dummy_rig(&mut hamlib, "RIG");
 
         assert!(!rig.release_if_transmitting());
         rig.set_ptt(0, true).unwrap();
@@ -623,68 +652,68 @@ mod tests {
         assert!(!rig.release_if_transmitting());
 
         // Dropped while it transmits: the last PTT value hamlib saw is off
-        let log = log_the_ptt(&rig);
+        let fake = FakeCaps::install(&rig);
         rig.set_ptt(0, true).unwrap();
         drop(rig);
-        assert_eq!(*log.lock().unwrap(), vec![true, false]);
+        assert_eq!(fake.taken(), vec![true, false]);
     }
 
     #[test]
     fn closing_a_rig_that_tunes_releases_it_first() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
-        let log = log_the_ptt(&rig);
+        let rig = dummy_rig(&mut hamlib, "RIG");
+        let fake = FakeCaps::install(&rig);
         rig.vfo_op(0, crate::rig::RigVfoOperation::Tune).unwrap();
         drop(rig);
-        assert_eq!(*log.lock().unwrap(), [false]);
+        assert_eq!(fake.taken(), [false]);
     }
 
     #[test]
     fn a_rig_that_does_not_transmit_is_not_asked_to_release_when_closed() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
-        let log = log_the_ptt(&rig);
+        let rig = dummy_rig(&mut hamlib, "RIG");
+        let fake = FakeCaps::install(&rig);
         drop(rig);
-        assert!(log.lock().unwrap().is_empty());
+        assert!(fake.taken().is_empty());
     }
 
     #[test]
     fn a_failed_ptt_is_remembered_as_transmitting() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
-        let log = log_the_ptt(&rig);
-        let fake = FakeCaps::install(&rig, 3);
+        let rig = dummy_rig(&mut hamlib, "RIG");
+        let fake = FakeCaps::install(&rig);
+        fake.fail(3);
 
         // The order to transmit failed, which does not tell that the rig did not hear it
         assert!(rig.set_ptt(0, true).is_err());
         assert!(!rig.release_if_transmitting());
         assert!(!rig.release_if_transmitting());
-        assert_eq!(*fake.state.calls.lock().unwrap(), 3);
+        assert_eq!(fake.calls(), 3);
 
-        fake.restore();
+        fake.fail(0);
         assert!(rig.release_if_transmitting());
         assert!(!rig.release_if_transmitting());
         drop(rig);
-        assert_eq!(*log.lock().unwrap(), vec![false]);
+        assert_eq!(fake.taken(), vec![false]);
     }
 
     #[test]
     fn closing_a_rig_tries_the_release_again_when_it_fails() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
-        let log = log_the_ptt(&rig);
+        let rig = dummy_rig(&mut hamlib, "RIG");
+        let fake = FakeCaps::install(&rig);
         rig.set_ptt(0, true).unwrap();
-        let fake = FakeCaps::install(&rig, 2);
+        fake.fail(2);
 
         let started = std::time::Instant::now();
         drop(rig);
-        assert_eq!(*log.lock().unwrap(), vec![true, false]);
+        assert_eq!(fake.taken(), vec![true, false]);
         // Two failures, then the success: three tries
-        assert_eq!(*fake.state.calls.lock().unwrap(), 3);
+        assert_eq!(fake.calls(), 3);
         assert!(started.elapsed() >= std::time::Duration::from_millis(400));
     }
 
@@ -692,13 +721,13 @@ mod tests {
     fn closing_a_rig_gives_up_after_three_tries() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();
-        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
-        let log = log_the_ptt(&rig);
+        let rig = dummy_rig(&mut hamlib, "RIG");
+        let fake = FakeCaps::install(&rig);
         rig.set_ptt(0, true).unwrap();
-        let fake = FakeCaps::install(&rig, 10);
+        fake.fail(10);
 
         drop(rig);
-        assert_eq!(*fake.state.calls.lock().unwrap(), 3);
-        assert_eq!(*log.lock().unwrap(), vec![true]);
+        assert_eq!(fake.calls(), 3);
+        assert_eq!(fake.taken(), vec![true]);
     }
 }

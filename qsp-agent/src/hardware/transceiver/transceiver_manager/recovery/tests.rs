@@ -114,6 +114,27 @@ async fn a_rig_that_does_not_open_at_first_is_released_once_it_opens() {
 }
 
 #[tokio::test]
+async fn a_rig_without_a_ptt_is_opened_once_and_the_marker_is_removed() {
+    let _guard = hamlib_test_guard().await;
+    let (state, script) = after_a_crash();
+    let openings = Arc::new(AtomicU32::new(0));
+    let counted = openings.clone();
+    let recovery = start(&state, &Arc::default(), &script, move |configuration| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let mut configuration = configuration.clone();
+        let port = &mut configuration.transceiver.port;
+        port.insert("ptt_type".to_string(), "None".to_string());
+        connect(&configuration)
+    });
+
+    recovery.first_attempt().await;
+    assert!(!state.marker().exists());
+    recovery.looks_again().await;
+    assert_eq!(openings.load(Ordering::SeqCst), 1);
+    assert_eq!(script.orders(), []);
+}
+
+#[tokio::test]
 async fn a_client_that_connects_waits_for_the_attempt_then_releases_the_rig_and_ends_the_attempts()
 {
     let _guard = hamlib_test_guard().await;
@@ -207,6 +228,7 @@ async fn an_attempt_never_powers_the_rig_on() {
     let mut configuration = configuration(state.path(), 1);
     configuration.transceiver.auto_power = true;
     let port = &mut configuration.transceiver.port;
+    port.clear();
     port.insert(AUTO_POWER_ON.to_string(), "1".to_string());
     port.insert("rig_pathname".to_string(), "/dev/null".to_string());
     let (sender, opened) = mpsc::channel();

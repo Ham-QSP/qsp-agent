@@ -554,6 +554,7 @@ mod resources_tests {
             agentSecret = "test"
 
             [transceiver]
+            port = {{ ptt_type = "RIG" }}
             {transceiver}
             "#
         ))

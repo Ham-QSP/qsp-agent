@@ -186,6 +186,10 @@ impl AudioSink for SessionOutput {
     fn is_lost(&self) -> bool {
         self.lock().as_ref().is_none_or(|output| output.is_lost())
     }
+
+    fn plays(&self) -> bool {
+        self.lock().as_ref().is_some_and(|output| output.plays())
+    }
 }
 
 /// The audio output published to the session, until it is dropped.
@@ -587,14 +591,21 @@ mod tests {
         voice.push(&[0.5]);
         let sink = opened.lock().unwrap()[0].clone();
         assert_eq!(sink.upgrade().unwrap().heard(), [0.5]);
-        assert!(!voice.is_lost());
+        assert!(!voice.is_lost() && voice.plays());
+        let starting = |is| {
+            let sink = sink.upgrade().unwrap();
+            sink.starting.store(is, Ordering::SeqCst);
+        };
+        starting(true);
+        assert!(!voice.is_lost() && !voice.plays());
+        starting(false);
 
         task.abort();
         let _ = task.await;
 
         // Even if somebody still holds the voice
         assert!(!output.is_open() && sink.upgrade().is_none());
-        assert!(voice.is_lost());
+        assert!(voice.is_lost() && !voice.plays());
         voice.push(&[0.5]);
         drop((voice, view));
     }

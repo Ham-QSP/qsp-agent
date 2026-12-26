@@ -47,7 +47,8 @@ pub struct RigCaps {
 /// What the rig offers to transmit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RigTransmitCaps {
-    /// Hamlib can switch the PTT of the rig by CAT. A rig keyed by DTR, RTS or GPIO is reported as unable.
+    /// Hamlib can switch the PTT of the rig by CAT. A rig keyed by DTR, RTS or GPIO, or without a PTT in its
+    /// configuration (`ptt_type`), is reported as unable once it is open.
     pub ptt: bool,
     /// The rig can start its antenna tuner cycle (RIG_OP_TUNE).
     pub tune: bool,
@@ -837,7 +838,7 @@ pub(crate) unsafe fn rig_token_lookup<'a>(
     if token == RIG_CONF_END as HamlibToken {
         return Err(HamLibError {
             error_code: RIG_CONF_END,
-            message: "unknown hamlib config token",
+            message: "unknown hamlib config token".into(),
         });
     }
 

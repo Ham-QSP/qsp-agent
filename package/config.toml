@@ -124,6 +124,9 @@ syncTime = true
 #rig_pathname = "/dev/ttyUSB0"
 # Serial port speed
 #serial_speed = "115200"
+# How the transmitter is keyed, when the default of Hamlib for the rig is not
+# right. The agent transmits and tunes only with "RIG" or "RIGMICDATA" (by CAT).
+#ptt_type = "RIG"
 
 ###############################################################################
 # Sound of the transceiver: the capture of the receiver, and the voice of the

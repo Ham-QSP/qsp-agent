@@ -28,6 +28,8 @@ pub(crate) struct TestSink {
     /// The samples between two `clear`.
     pub overs: Mutex<Vec<Vec<f32>>>,
     pub lost: AtomicBool,
+    /// Just opened: it has not proved that it plays.
+    pub starting: AtomicBool,
     /// `SHORTEST_TAIL` when it is 0.
     pub tail_ms: AtomicU64,
 }
@@ -55,6 +57,10 @@ impl AudioSink for TestSink {
     fn is_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
     }
+
+    fn plays(&self) -> bool {
+        !self.is_lost() && !self.starting.load(Ordering::SeqCst)
+    }
 }
 
 impl<T: AudioSink + ?Sized> AudioSink for Arc<T> {
@@ -72,6 +78,10 @@ impl<T: AudioSink + ?Sized> AudioSink for Arc<T> {
 
     fn is_lost(&self) -> bool {
         (**self).is_lost()
+    }
+
+    fn plays(&self) -> bool {
+        (**self).plays()
     }
 }
 

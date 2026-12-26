@@ -329,6 +329,12 @@ impl TransceiverManager {
         let caps = rig.caps().ok_or(IOError {
             message: "hamlib rig caps unavailable".to_string(),
         })?;
+        if !caps.transmit.ptt {
+            info!(
+                "Transmission not offered: hamlib does not switch the PTT of this rig by CAT (ptt_type: {})",
+                rig.conf("ptt_type").as_deref().unwrap_or("unknown")
+            );
+        }
         let transmitter = Transmitter::new(transmit, configuration.transmit_marker_file(), &caps);
 
         let manager = Arc::new(TransceiverManager {

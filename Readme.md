@@ -183,6 +183,9 @@ depend on your rig and connection type, for example:
 - `rig_pathname`
 - `serial_speed`
 - network transport settings for TCP-connected radios
+- `ptt_type`: how the transmitter is keyed, when the default of Hamlib for the rig is not right. The agent offers the
+  transmission and the tuning only with `RIG` or `RIGMICDATA`, the PTT switched by CAT. The dummy rig of Hamlib
+  (`model = 1`) has no PTT by default in some versions: `ptt_type = "RIG"` gives it one.
 
 Use the appropriate Hamlib parameters for your hardware.
 
@@ -193,7 +196,8 @@ Use the appropriate Hamlib parameters for your hardware.
 - `outputDevice`: optional ALSA name of the device that plays the voice of the client that transmits into the rig, as
   listed by `aplay -L`, e.g. `plughw:CARD=CODEC,DEV=0`. It may be the sound card of the capture. Default: the default
   output device of the system. It is open only while a client allowed to transmit is connected; without any audio
-  output, the agent still receives, and refuses to transmit.
+  output, the agent still receives, and refuses to transmit. So it does until the device has started to play, which
+  takes about 2 seconds on PulseAudio, and a moment with a `plughw` device.
 - `idleDelaySeconds`: seconds the audio capture stays open once the last client has gone. `0` closes it as soon as
   the last client leaves. Default: `30`
 

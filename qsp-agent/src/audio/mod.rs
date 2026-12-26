@@ -78,6 +78,11 @@ pub trait AudioSink: Send + Sync {
     fn is_lost(&self) -> bool {
         false
     }
+
+    /// It has proved that it plays: one just opened may still turn out to be lost.
+    fn plays(&self) -> bool {
+        !self.is_lost()
+    }
 }
 
 impl AudioBroadcast {
