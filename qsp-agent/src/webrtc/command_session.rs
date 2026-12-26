@@ -16,6 +16,7 @@ use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::hardware::transceiver::transceiver_state::{
     RigRit, TransceiverMode, TransceiverParameter, TransceiverSubsystem,
 };
+use crate::on_demand::off_the_runtime;
 use crate::subsystem_status::{status_message, SubsystemStatuses};
 use crate::webrtc::session_resources::SessionResourcesView;
 use crate::webrtc::transceiver_mapping::{
@@ -261,7 +262,9 @@ impl CommandSession {
                     return;
                 };
                 debug!("Power command received: {rig_power:?}");
-                if let Err(error) = transceiver_manager.set_power(rig_power) {
+                // Powering off waits for the release of a rig on the air
+                let done = off_the_runtime(|| transceiver_manager.set_power(rig_power));
+                if let Err(error) = done {
                     error!("Failed to power the rig {rig_power:?}: {}", error.message);
                 }
             }
@@ -420,6 +423,8 @@ impl CommandSession {
                 TransceiverParameter::Power { power } => {
                     evt_power_updated(power, Arc::clone(&data_channel)).await
                 }
+                // Not told to the clients until they have the transmit commands
+                TransceiverParameter::Transmit { .. } => true,
             };
             // The session is gone: stop, which releases the data channel (and its peer
             // connection) and unregisters the state receiver.

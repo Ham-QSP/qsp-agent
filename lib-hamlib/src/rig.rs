@@ -618,7 +618,11 @@ impl Rig {
         self.set_band_select(band)
     }
 
+    /// A tuning puts the rig on the air, as the PTT does: the rig is then released before it is closed.
     pub fn vfo_op(&self, vfo: u32, operation: RigVfoOperation) -> Result<(), HamLibError<'_>> {
+        if operation == RigVfoOperation::Tune {
+            self.transmitting.store(true, Ordering::SeqCst);
+        }
         unsafe {
             // As the levels, some rigs refuse "no VFO" (0) for an operation: the VFO in use takes it
             let ret = hamlib_raw::rig_vfo_op(self.rig, level_vfo(vfo), operation.as_hamlib_vfo_op())

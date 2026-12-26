@@ -630,6 +630,17 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_rig_that_tunes_releases_it_first() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let rig = hamlib.rig_connect(1, HashMap::new(), false).unwrap();
+        let log = log_the_ptt(&rig);
+        rig.vfo_op(0, crate::rig::RigVfoOperation::Tune).unwrap();
+        drop(rig);
+        assert_eq!(*log.lock().unwrap(), [false]);
+    }
+
+    #[test]
     fn a_rig_that_does_not_transmit_is_not_asked_to_release_when_closed() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();

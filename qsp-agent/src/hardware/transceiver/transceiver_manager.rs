@@ -27,19 +27,26 @@ use crate::hardware::transceiver::transceiver_state::{
     RigRit, TransceiverBand, TransceiverMode, TransceiverParameter, TransceiverState,
     TransceiverStateMessage, TransceiverSubsystem,
 };
+use crate::on_demand::off_the_runtime;
 use chrono::{DateTime, FixedOffset, Local};
 use hamlib::hamlib::{Hamlib, RigCaps, RigDebugLevel, RigRitCaps};
 use hamlib::rig::{Rig, RigEvent, RigFunction, RigLevel, RigPower, RigVfoOperation};
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use tracing::{debug, error, info, trace, warn};
+
+mod transmitter;
+
+pub use transmitter::{release_after_a_crash, RELEASE_WAIT};
+use transmitter::{TransmitSetup, Transmitter};
 
 /// The levels are read once every this many state updates: each one is a request to the rig, and they move
 /// less than the frequency.
@@ -110,6 +117,15 @@ fn rit_in_force(rit: RigRit, switchable: bool) -> RigRit {
     }
 }
 
+/// When a poll read the frequency and the mode.
+struct TuningRead {
+    /// The events applied, and the changes asked by the agent, when the rig was read.
+    events_before: u64,
+    commands_before: u64,
+    /// When the read started.
+    read_at_ms: u64,
+}
+
 /// How the agent follows the frequency and the mode of the rig.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UpdateSource {
@@ -142,8 +158,31 @@ thread_local! {
     static CALLING_HAMLIB: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The rig, closed off the async runtime: closing a rig that may be on the air releases it first, with pauses.
+struct OpenRig(ManuallyDrop<Rig>);
+
+impl Deref for OpenRig {
+    type Target = Rig;
+    fn deref(&self) -> &Rig {
+        &self.0
+    }
+}
+
+impl DerefMut for OpenRig {
+    fn deref_mut(&mut self) -> &mut Rig {
+        &mut self.0
+    }
+}
+
+impl Drop for OpenRig {
+    fn drop(&mut self) {
+        // SAFETY: the rig is dropped here only, and not used after it
+        off_the_runtime(|| unsafe { ManuallyDrop::drop(&mut self.0) });
+    }
+}
+
 /// The rig, locked for a call to hamlib.
-struct RigCall<'a>(MutexGuard<'a, Rig>);
+struct RigCall<'a>(MutexGuard<'a, OpenRig>);
 
 impl Deref for RigCall<'_> {
     type Target = Rig;
@@ -165,7 +204,9 @@ impl Drop for RigCall<'_> {
 }
 
 pub struct TransceiverManager {
-    rig: Mutex<Rig>,
+    rig: Mutex<OpenRig>,
+    /// Who is on the air, and the thread that cuts them. See the module for the order of the locks.
+    transmitter: Transmitter,
     state: Mutex<TransceiverState>,
     caps: Mutex<RigCaps>,
     /// The power of the rig as it is known, for those who wait for it.
@@ -184,6 +225,11 @@ pub struct TransceiverManager {
     frequency_commanded_at_ms: AtomicU64,
     /// When the last poll whose frequency and mode were kept started reading them.
     read_at_ms: AtomicU64,
+    /// The changes of frequency or mode the agent asked, counted with the rig locked, before each write.
+    tuning_commands: AtomicU64,
+    /// `tuning_commands` when the frequency and the mode of the state were read: they are known while it is still
+    /// the same.
+    tuning_known_at: AtomicU64,
     /// The next poll reads everything, the levels and the functions too: the rig has just been powered on.
     read_everything: AtomicBool,
     state_update_senders: Mutex<Vec<UnboundedSender<TransceiverStateMessage>>>,
@@ -197,6 +243,15 @@ impl TransceiverManager {
     pub fn new(
         configuration: Configuration,
         band_memory: Arc<BandMemory>,
+    ) -> Result<Arc<TransceiverManager>, IOError> {
+        let setup = TransmitSetup::from(&configuration);
+        Self::open(configuration, band_memory, setup)
+    }
+
+    fn open(
+        configuration: Configuration,
+        band_memory: Arc<BandMemory>,
+        transmit: TransmitSetup,
     ) -> Result<Arc<TransceiverManager>, IOError> {
         debug!("Hamlib init");
         let mut hamlib = Hamlib::new();
@@ -236,12 +291,15 @@ impl TransceiverManager {
             message: e.message.to_string(),
         })?;
         let source = update_source(force_polling, rig.supports_async_data(), hamlib_async_data);
-        let caps = rig.caps().map(without_transmit_settings).ok_or(IOError {
+        let caps = rig.caps().ok_or(IOError {
             message: "hamlib rig caps unavailable".to_string(),
         })?;
+        let transmitter = Transmitter::new(transmit, configuration.transmit_marker_file(), &caps);
+        let caps = without_transmit_settings(caps);
 
         let manager = Arc::new(TransceiverManager {
-            rig: Mutex::new(rig),
+            rig: Mutex::new(OpenRig(ManuallyDrop::new(rig))),
+            transmitter,
             state: Mutex::new(TransceiverState {
                 main_vfo_freq: 0,
                 main_vfo_mode: None,
@@ -263,11 +321,17 @@ impl TransceiverManager {
             rig_event_at_ms: AtomicU64::new(0),
             frequency_commanded_at_ms: AtomicU64::new(NO_COMMAND),
             read_at_ms: AtomicU64::new(0),
+            tuning_commands: AtomicU64::new(1),
+            tuning_known_at: AtomicU64::new(0),
             read_everything: AtomicBool::new(false),
             state_update_senders: Mutex::new(vec![]),
             band_control: configuration.transceiver.band_control,
             band_memory,
         });
+        // Before anything else: a rig left on the air is released, and the thread that cuts runs
+        manager.release_a_rig_left_on_the_air();
+        manager.start_watching()?;
+
         manager.log_band_control();
 
         manager.follow(source);
@@ -329,10 +393,13 @@ impl TransceiverManager {
         let Some(this) = manager.upgrade() else {
             return ClockSync::Failed("the rig was closed before its clock was set".to_string());
         };
-        let written = this
-            .rig()
-            .set_clock(&rig_clock_from_host(now()))
-            .map_err(|e| e.message.to_string());
+        // The writes of the clock take about a second: they would delay a cut
+        let written = match this.rig_off_the_air() {
+            Ok(rig) => rig
+                .set_clock(&rig_clock_from_host(now()))
+                .map_err(|e| e.message.to_string()),
+            Err(error) => Err(error.message),
+        };
         match written {
             Ok(()) => ClockSync::Synced { was_off_by },
             Err(message) => ClockSync::Failed(message),
@@ -351,6 +418,12 @@ impl TransceiverManager {
         let events_before = self.rig_events_applied.load(Ordering::SeqCst);
         let read_everything = self.read_everything.swap(false, Ordering::SeqCst);
         let rig = self.rig();
+        // With the rig locked, nobody goes on the air meanwhile: a cut never waits for the levels
+        let on_the_air = self.transmitter.on_the_air();
+        if on_the_air && read_everything {
+            self.read_everything.store(true, Ordering::SeqCst);
+        }
+        let commands_before = self.tuning_commands.load(Ordering::SeqCst);
         let frequency_and_mode = if self.reads_frequency_and_mode(poll) {
             let freq = rig.get_freq(0).map_err(|e| IOError {
                 message: e.message.to_string(),
@@ -365,7 +438,8 @@ impl TransceiverManager {
         } else {
             None
         };
-        let (levels, functions, rit) = if read_everything || poll.is_multiple_of(LEVEL_POLL_EVERY) {
+        let settings_due = read_everything || poll.is_multiple_of(LEVEL_POLL_EVERY);
+        let (levels, functions, rit) = if settings_due && !on_the_air {
             (
                 self.read_levels(&rig),
                 self.read_functions(&rig),
@@ -378,8 +452,12 @@ impl TransceiverManager {
 
         let mut state = self.state.lock().unwrap();
         if let Some(polled) = frequency_and_mode {
-            updated |=
-                self.apply_polled_frequency_and_mode(&mut state, polled, events_before, read_at_ms);
+            let read = TuningRead {
+                events_before,
+                commands_before,
+                read_at_ms,
+            };
+            updated |= self.apply_polled_frequency_and_mode(&mut state, polled, read);
             self.band_memory.remember(
                 state.main_vfo_freq,
                 state.main_vfo_mode,
@@ -419,7 +497,13 @@ impl TransceiverManager {
 
     /// Reads whether the rig is on into the state. Tells whether the state changed.
     fn read_power(&self) -> bool {
-        let power = self.rig().get_power().ok();
+        let power = {
+            let rig = self.rig();
+            if !self.transmitter.power_may_be_read() && !self.is_off() {
+                return false;
+            }
+            rig.get_power().ok()
+        };
         power.is_some_and(|power| self.apply_power(power))
     }
 
@@ -434,7 +518,10 @@ impl TransceiverManager {
         if power == RigPower::On {
             self.rig_events_seen.store(false, Ordering::Relaxed);
             self.read_everything.store(true, Ordering::SeqCst);
+            // The dial may have moved while the rig was off
+            self.tuning_commands.fetch_add(1, Ordering::SeqCst);
         }
+        self.transmitter.retry_now();
         self.power_watch.send_replace(Some(power));
         info!(
             "The rig is {}",
@@ -454,7 +541,9 @@ impl TransceiverManager {
     }
 
     pub(crate) fn is_off(&self) -> bool {
-        self.state.lock().unwrap().power == Some(RigPower::Off)
+        // Even after a panic elsewhere: the thread that cuts the transmissions asks
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.power == Some(RigPower::Off)
     }
 
     fn ensure_on(&self) -> Result<(), IOError> {
@@ -476,11 +565,18 @@ impl TransceiverManager {
         if self.state.lock().unwrap().power == Some(power) {
             return Ok(());
         }
+        // Nobody goes on the air until the rig is off, and whoever is there is cut first
+        let _no_start = (power == RigPower::Off).then(|| {
+            let no_start = self.transmitter.refuse_starts();
+            let wait = self.transmitter.power_off_wait();
+            self.release_before("the rig is powered off", wait);
+            no_start
+        });
         self.rig().set_power(power).map_err(|e| IOError {
             message: e.message.to_string(),
         })?;
         if self.apply_power(power) {
-            self.send_current_state();
+            self.send_settings();
         }
         Ok(())
     }
@@ -509,13 +605,16 @@ impl TransceiverManager {
     }
 
     /// Keeps the frequency and the mode a poll read, unless the rig sent a change after `events_before`: the values
-    /// read are then older than the state, and the next poll reads them again. `read_at_ms` is when the read started.
+    /// read are then older than the state, and the next poll reads them again.
     fn apply_polled_frequency_and_mode(
         &self,
         state: &mut TransceiverState,
         (freq, mode, filter_width): (u64, TransceiverMode, u32),
-        events_before: u64,
-        read_at_ms: u64,
+        TuningRead {
+            events_before,
+            commands_before,
+            read_at_ms,
+        }: TuningRead,
     ) -> bool {
         if self.rig_events_applied.load(Ordering::SeqCst) != events_before {
             debug!("Transceiver poll of {freq} Hz left out: the rig sent a change meanwhile");
@@ -527,6 +626,8 @@ impl TransceiverManager {
             return false;
         }
         self.read_at_ms.store(read_at_ms, Ordering::SeqCst);
+        self.tuning_known_at
+            .store(commands_before, Ordering::SeqCst);
         let mut updated = false;
         if state.main_vfo_freq != freq {
             state.main_vfo_freq = freq;
@@ -547,9 +648,34 @@ impl TransceiverManager {
 
     /// Locks the rig for calls to hamlib. The events hamlib reports during them are the echo of the changes asked.
     fn rig(&self) -> RigCall<'_> {
-        let rig = self.rig.lock().unwrap();
+        // Even after a panic of another thread with the rig locked: a cut must always reach the rig
+        let rig = self.rig.lock().unwrap_or_else(PoisonError::into_inner);
         CALLING_HAMLIB.with(|calling| calling.set(true));
         RigCall(rig)
+    }
+
+    /// The rig, for a change that is refused on the air. Nobody goes on the air while it is held.
+    fn rig_off_the_air(&self) -> Result<RigCall<'_>, IOError> {
+        let refused = || IOError {
+            message: "the rig is transmitting".to_string(),
+        };
+        // First without the rig, which a cut may be waiting for
+        if self.transmitter.on_the_air() {
+            return Err(refused());
+        }
+        let rig = self.rig();
+        if self.transmitter.on_the_air() {
+            return Err(refused());
+        }
+        Ok(rig)
+    }
+
+    /// The rig, for a change of the frequency or the mode: refused on the air. What was read before is no longer
+    /// known to be right.
+    fn rig_to_tune(&self) -> Result<RigCall<'_>, IOError> {
+        let rig = self.rig_off_the_air()?;
+        self.tuning_commands.fetch_add(1, Ordering::SeqCst);
+        Ok(rig)
     }
 
     /// The frequency and the mode are read at each poll until the rig sends a change by itself, then once every
@@ -740,19 +866,24 @@ impl TransceiverManager {
             info!("Frequency {frequency} Hz not set: the rig is off");
             return;
         }
+        if self.transmitter.on_the_air() {
+            info!("Frequency {frequency} Hz not set: the rig is transmitting");
+            return;
+        }
         // Before the write, which may wait for a poll, and after it: what the rig reported before is older
         self.frequency_commanded_at_ms
             .store(self.now_ms(), Ordering::SeqCst);
-        self.rig().set_freq(vfo_id, frequency as f64);
+        match self.rig_to_tune() {
+            Ok(rig) => rig.set_freq(vfo_id, frequency as f64),
+            Err(error) => info!("Frequency {frequency} Hz not set: {}", error.message),
+        }
         self.frequency_commanded_at_ms
             .store(self.now_ms(), Ordering::SeqCst);
     }
 
     pub fn set_mode(&self, vfo_id: u32, mode: TransceiverMode) -> Result<(), IOError> {
         self.ensure_on()?;
-        self.rig
-            .lock()
-            .unwrap()
+        self.rig_to_tune()?
             .set_mode(vfo_id, mode.as_hamlib_name())
             .map_err(|e| IOError {
                 message: e.message.to_string(),
@@ -860,7 +991,8 @@ impl TransceiverManager {
     /// The mode is asked of the rig, not taken from the state, which is a poll behind a mode just set.
     pub fn set_filter_width(&self, vfo_id: u32, width_hz: u32) -> Result<(), IOError> {
         self.ensure_on()?;
-        let rig = self.rig();
+        // The width is written with the mode
+        let rig = self.rig_off_the_air()?;
         let (mode, _) = rig.get_mode_and_width(vfo_id).map_err(|e| IOError {
             message: e.message.to_string(),
         })?;
@@ -976,17 +1108,19 @@ impl TransceiverManager {
             message: format!("unsupported hamlib band: {band:?}"),
         })?;
 
-        self.rig
-            .lock()
-            .unwrap()
-            .set_band(band)
-            .map_err(|e| IOError {
-                message: e.message.to_string(),
-            })
+        self.rig_to_tune()?.set_band(band).map_err(|e| IOError {
+            message: e.message.to_string(),
+        })
     }
 
     pub fn vfo_operation(&self, vfo_id: u32, operation: RigVfoOperation) -> Result<(), IOError> {
         self.ensure_on()?;
+        if operation == RigVfoOperation::Tune {
+            // It puts the rig on the air: only `transmit` does, which cuts it
+            return Err(IOError {
+                message: "a tuning is started by a transmit command".to_string(),
+            });
+        }
         let band_step = match operation {
             RigVfoOperation::BandUp => Some(true),
             RigVfoOperation::BandDown => Some(false),
@@ -1002,9 +1136,7 @@ impl TransceiverManager {
             return Ok(());
         }
 
-        self.rig
-            .lock()
-            .unwrap()
+        self.rig_to_tune()?
             .vfo_op(vfo_id, operation)
             .map_err(|e| IOError {
                 message: e.message.to_string(),
@@ -1017,7 +1149,13 @@ impl TransceiverManager {
         receiver
     }
 
+    /// The state a new client starts from: the settings of the rig, and who is on the air.
     pub fn send_current_state(&self) {
+        self.send_settings();
+        self.tell_who_transmits();
+    }
+
+    fn send_settings(&self) {
         let state = self.state.lock().unwrap().clone();
         if let Some(power) = state.power {
             self.send_state_update(TransceiverStateMessage {
@@ -1066,7 +1204,7 @@ impl TransceiverManager {
     fn send_state_update(&self, update: TransceiverStateMessage) {
         self.state_update_senders
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .retain(|sender| sender.send(update.clone()).is_ok());
     }
 
@@ -1090,7 +1228,7 @@ impl TransceiverManager {
             match manager.full_state_update() {
                 Ok(updated) => {
                     if updated {
-                        manager.send_current_state()
+                        manager.send_settings()
                     }
                 }
                 Err(error) => {
@@ -1166,7 +1304,7 @@ impl TransceiverManager {
             setting.mode.as_hamlib_name(),
             setting.filter_width_hz
         );
-        self.rig().set_freq(0, setting.frequency_hz as f64);
+        self.rig_to_tune()?.set_freq(0, setting.frequency_hz as f64);
         if !mode_offered_at(&ranges, setting.frequency_hz, setting.mode) {
             return Ok(());
         }
@@ -1215,6 +1353,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         transceiver
+    }
+
+    /// A poll that started then, with no change asked by the agent since.
+    fn read(events_before: u64, read_at_ms: u64) -> TuningRead {
+        TuningRead {
+            events_before,
+            commands_before: 0,
+            read_at_ms,
+        }
     }
 
     /// The updates sent so far.
@@ -1806,12 +1953,20 @@ mod tests {
             true,
         );
         let mut state = transceiver.state.lock().unwrap();
-        assert!(!transceiver.apply_polled_frequency_and_mode(&mut state, polled, events_before, 0));
+        assert!(!transceiver.apply_polled_frequency_and_mode(
+            &mut state,
+            polled,
+            read(events_before, 0)
+        ));
         assert_eq!(state.main_vfo_freq, 14_080_000);
 
         // With no change sent meanwhile, the poll is kept
         let events_before = transceiver.rig_events_applied.load(Ordering::SeqCst);
-        assert!(transceiver.apply_polled_frequency_and_mode(&mut state, polled, events_before, 0));
+        assert!(transceiver.apply_polled_frequency_and_mode(
+            &mut state,
+            polled,
+            read(events_before, 0)
+        ));
         assert_eq!(state.main_vfo_freq, 14_074_000);
     }
 
@@ -1869,8 +2024,7 @@ mod tests {
         assert!(!transceiver.apply_polled_frequency_and_mode(
             &mut state,
             polled,
-            events_before,
-            read_at_ms
+            read(events_before, read_at_ms)
         ));
         assert_eq!(state.main_vfo_freq, before);
         // One that started once the command has settled is kept
@@ -1878,8 +2032,7 @@ mod tests {
         assert!(transceiver.apply_polled_frequency_and_mode(
             &mut state,
             polled,
-            events_before,
-            read_at_ms
+            read(events_before, read_at_ms)
         ));
         assert_eq!(state.main_vfo_freq, 14_074_000);
     }

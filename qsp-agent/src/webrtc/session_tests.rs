@@ -86,6 +86,32 @@ pub(crate) async fn hamlib_test_guard() -> MutexGuard<'static, ()> {
         .await
 }
 
+/// A state directory of a test, removed with it.
+pub(crate) struct TemporaryState(std::path::PathBuf);
+
+impl TemporaryState {
+    pub(crate) fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("qspd-state-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// The file that exists while the rig is on the air.
+    pub(crate) fn marker(&self) -> std::path::PathBuf {
+        self.0.join("transmitting")
+    }
+}
+
+impl Drop for TemporaryState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) fn dummy_transceiver() -> Arc<TransceiverManager> {
     dummy_transceiver_configured(100, "")
 }

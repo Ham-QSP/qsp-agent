@@ -1,0 +1,931 @@
+/*
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License,
+or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>
+ */
+
+//! The rig on the air: who keys it, and the thread that cuts it whatever happens.
+//!
+//! # Locks
+//!
+//! They are always taken in this order, and any of them can be skipped:
+//!
+//! 1. the rig (`TransceiverManager::rig`): held during each call to hamlib, which can last seconds;
+//! 2. one of the receivers of the updates (`state_update_senders`), the state of the rig (`state`) and its caps;
+//! 3. the state of the transmitter (`Shared::state`): held for a few instructions only. Nothing blocks, calls hamlib
+//!    or takes another lock while it is held.
+//!
+//! So `stop_transmitting` and `keep_transmitting`, which only take the last one, never wait for the rig.
+//!
+//! # Orderings
+//!
+//! - A start holds the rig from its acceptance by the arbiter to the outcome of the PTT. The thread that cuts takes
+//!   the rig before it looks at what is to be cut, and holds it until the arbiter knows the release. A PTT-off
+//!   thus never comes between the acceptance of a start and its PTT-on: it comes after both.
+//! - A start that waits for the rig is known (`State::starting`): a stop that comes meanwhile cancels it.
+//! - Whatever must not happen on the air (a change of frequency, the reading of the levels) checks it with the rig
+//!   locked, so that nobody goes on the air between the check and the call.
+//! - The marker is written and removed with the rig locked.
+//! - An update tells the state read with the receivers locked: the last one sent is never older than the state.
+
+use super::{IOError, RigCall, TransceiverManager};
+use crate::configuration::Configuration;
+use crate::hardware::transceiver::band::{mode_offered_at, BandMemory};
+use crate::hardware::transceiver::transceiver_state::{
+    TransceiverMode, TransceiverParameter, TransceiverStateMessage, TransceiverSubsystem,
+};
+use crate::hardware::transceiver::transmit::{Activity, TransmitArbiter, TransmitEnd};
+use hamlib::hamlib::RigCaps;
+use hamlib::rig::{Rig, RigFunction, RigVfoOperation};
+use std::fs;
+use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+/// How long a closing or a power off waits for the release of the rig before it goes on.
+pub const RELEASE_WAIT: Duration = Duration::from_secs(2);
+/// The limits are checked this often while a client is on the air.
+const CHECK_EVERY: Duration = Duration::from_millis(100);
+/// A release the rig did not take is tried again after this long...
+const RELEASE_RETRY: Duration = Duration::from_millis(200);
+/// ...or this long when the rig is known to be off: each try waits for its timeout with the rig locked.
+const RELEASE_RETRY_WHEN_OFF: Duration = Duration::from_secs(5);
+/// After the first one, the failures of a release are logged this often.
+const RELEASE_LOG_EVERY: Duration = Duration::from_secs(10);
+/// The tuner is asked this often whether it still tunes.
+const TUNER_READ_EVERY: Duration = Duration::from_millis(500);
+/// The status of a tuner that tunes.
+const TUNER_TUNING: i32 = 2;
+/// A call that starts a tuning and has not returned after this long lasts as long as the tuning: the rig is on the
+/// air. The web client gives up after 3 s.
+const TUNE_CALL_PATIENCE: Duration = Duration::from_secs(1);
+
+/// What puts the rig on the air and takes it off, replaced in the tests.
+pub(super) trait Keying: Send + Sync {
+    fn set_ptt(&self, rig: &Rig, on: bool) -> Result<(), String> {
+        rig.set_ptt(0, on).map_err(|e| e.message.to_string())
+    }
+
+    fn start_tuning(&self, rig: &Rig) -> Result<(), String> {
+        rig.vfo_op(0, RigVfoOperation::Tune)
+            .map_err(|e| e.message.to_string())
+    }
+
+    fn tuner_off(&self, rig: &Rig) -> Result<(), String> {
+        rig.set_function(0, RigFunction::Tuner, false)
+            .map_err(|e| e.message.to_string())
+    }
+
+    fn tuner_status(&self, rig: &Rig) -> Result<i32, String> {
+        rig.tuner_status(0).map_err(|e| e.message.to_string())
+    }
+}
+
+struct Hamlib;
+
+impl Keying for Hamlib {}
+
+pub(super) struct TransmitSetup {
+    pub time_limit: Duration,
+    pub tune_call_patience: Duration,
+    pub keying: Box<dyn Keying>,
+}
+
+impl From<&Configuration> for TransmitSetup {
+    fn from(configuration: &Configuration) -> Self {
+        Self {
+            time_limit: Duration::from_secs(configuration.transceiver.transmit_time_limit_seconds),
+            tune_call_patience: TUNE_CALL_PATIENCE,
+            keying: Box::new(Hamlib),
+        }
+    }
+}
+
+/// What the rig can do, read before the caps lose the transmit settings.
+#[derive(Clone, Copy)]
+struct Abilities {
+    ptt: bool,
+    tune: bool,
+    tuner_settable: bool,
+    tuner_readable: bool,
+}
+
+impl From<&RigCaps> for Abilities {
+    fn from(caps: &RigCaps) -> Self {
+        let tuner = |able: fn(&hamlib::hamlib::RigFunctionCaps) -> bool| {
+            caps.functions
+                .iter()
+                .any(|caps| caps.function == RigFunction::Tuner && able(caps))
+        };
+        Self {
+            ptt: caps.transmit.ptt,
+            tune: caps.transmit.tune,
+            tuner_settable: tuner(|caps| caps.settable),
+            tuner_readable: tuner(|caps| caps.readable),
+        }
+    }
+}
+
+/// The file that exists while the rig may be on the air: it outlives a crash of the agent.
+struct Marker(PathBuf);
+
+impl Marker {
+    fn exists(&self) -> bool {
+        self.0.try_exists().unwrap_or_else(|error| {
+            warn!(
+                "Unable to tell whether the rig was left on the air ('{}'): {error}",
+                self.0.display()
+            );
+            false
+        })
+    }
+
+    /// A marker that cannot be written only leaves a crash of the agent uncovered: it is no reason to refuse.
+    fn write(&self) {
+        if let Err(error) = fs::write(&self.0, "The rig is on the air\n") {
+            error!(
+                "Failed to write '{}', a crash of the agent would leave the rig on the air: {error}",
+                self.0.display()
+            );
+        }
+    }
+
+    fn remove(&self) {
+        match fs::remove_file(&self.0) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => error!(
+                "Failed to remove '{}', the rig is released again at its next opening: {error}",
+                self.0.display()
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// A start that waits for the rig.
+struct Starting {
+    id: u64,
+    client: Uuid,
+    cancelled: Option<TransmitEnd>,
+}
+
+struct State {
+    arbiter: TransmitArbiter,
+    /// The rig took the order to transmit or to tune, or may have: the clients are told.
+    on_the_air: bool,
+    /// The last run of the agent may have left the rig on the air: it is released before anything else.
+    left_on_the_air: bool,
+    starting: Vec<Starting>,
+    next_id: u64,
+    /// The starts accepted so far.
+    transmissions: u64,
+    /// The power offs in progress: no start is accepted.
+    power_offs: u32,
+    /// The connection to the rig is closed, or about to be: no start is accepted anymore.
+    closed: bool,
+    /// The manager is gone.
+    ended: bool,
+    /// When the call that starts a tuning was made, until it returns.
+    tune_call_since: Option<Instant>,
+    /// The next reading of the tuner, for a tuning in progress.
+    tuner_read_at: Option<Instant>,
+    /// The tuner has finished by itself: it stays in line.
+    tuning_finished: bool,
+    release_retry_at: Option<Instant>,
+    release_failures: u32,
+    release_logged_at: Option<Instant>,
+}
+
+impl State {
+    fn may_be_on_the_air(&self) -> bool {
+        self.arbiter.active().is_some() || self.left_on_the_air
+    }
+
+    fn release_due(&self) -> bool {
+        self.arbiter.release_pending().is_some() || self.left_on_the_air
+    }
+
+    /// Counts a failure of the release, and tells whether to log it.
+    fn release_failed(&mut self, now: Instant, retry_after: Duration) -> bool {
+        self.release_failures = self.release_failures.saturating_add(1);
+        self.release_retry_at = Some(now + retry_after);
+        let log = self
+            .release_logged_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= RELEASE_LOG_EVERY);
+        if log {
+            self.release_logged_at = Some(now);
+        }
+        log
+    }
+
+    fn released(&mut self) {
+        self.arbiter.released();
+        self.on_the_air = false;
+        self.left_on_the_air = false;
+        self.tune_call_since = None;
+        self.tuner_read_at = None;
+        self.tuning_finished = false;
+        self.release_retry_at = None;
+        self.release_failures = 0;
+        self.release_logged_at = None;
+    }
+}
+
+/// What the thread that cuts has to do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Work {
+    Release,
+    ReadTuner,
+    /// The clients are told that the rig tunes, without waiting for the call that started it.
+    TellTuning,
+}
+
+/// What the manager and the thread that cuts share: the thread sleeps without holding the manager.
+struct Shared {
+    state: Mutex<State>,
+    /// Woken when there is something to do or to check, and when the rig is released.
+    changed: Condvar,
+    tune_call_patience: Duration,
+}
+
+impl Shared {
+    /// Even after a panic elsewhere with the lock held.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(
+        &self,
+        state: MutexGuard<'a, State>,
+        at_most: Option<Duration>,
+    ) -> MutexGuard<'a, State> {
+        match at_most {
+            Some(at_most) => {
+                self.changed
+                    .wait_timeout(state, at_most)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// Sleeps until there is something to do; `None` once the manager is gone.
+    fn next_work(&self) -> Option<Work> {
+        let mut state = self.lock();
+        loop {
+            if state.ended {
+                return None;
+            }
+            let now = Instant::now();
+            state.arbiter.check(now);
+            let at_most = if state.release_due() {
+                match state.release_retry_at.filter(|at| *at > now) {
+                    Some(at) => Some(at - now),
+                    None => return Some(Work::Release),
+                }
+            } else if let Some((client, _)) = state.arbiter.active() {
+                let call_lasts = state
+                    .tune_call_since
+                    .is_some_and(|since| now - since >= self.tune_call_patience);
+                if call_lasts && !state.on_the_air {
+                    state.on_the_air = true;
+                    state.arbiter.keyed(client, now);
+                    return Some(Work::TellTuning);
+                }
+                if state.tuner_read_at.is_some_and(|at| at <= now) {
+                    state.tuner_read_at = Some(now + TUNER_READ_EVERY);
+                    return Some(Work::ReadTuner);
+                }
+                Some(CHECK_EVERY)
+            } else {
+                None
+            };
+            state = self.wait(state, at_most);
+        }
+    }
+
+    fn wait_for_the_release(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut state = self.lock();
+        let transmissions = state.transmissions;
+        // Another client may start as soon as this one is cut
+        while state.may_be_on_the_air() && state.transmissions == transmissions {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = self.wait(state, Some(deadline - now));
+        }
+        true
+    }
+}
+
+pub(super) struct Transmitter {
+    shared: Arc<Shared>,
+    keying: Box<dyn Keying>,
+    marker: Marker,
+    abilities: Abilities,
+}
+
+/// A start in progress, forgotten when it ends.
+struct Start<'a> {
+    shared: &'a Shared,
+    id: u64,
+    client: Uuid,
+}
+
+impl Drop for Start<'_> {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.shared.lock().starting.retain(|start| start.id != id);
+    }
+}
+
+/// No start is accepted while it lives: the rig is being powered off.
+pub(super) struct NoStart(Arc<Shared>);
+
+impl Drop for NoStart {
+    fn drop(&mut self) {
+        self.0.lock().power_offs -= 1;
+    }
+}
+
+impl Drop for Transmitter {
+    /// The manager is gone: so is the thread. The rig has released itself when it was closed.
+    fn drop(&mut self) {
+        self.shared.lock().ended = true;
+        self.shared.changed.notify_all();
+    }
+}
+
+impl Transmitter {
+    pub fn new(setup: TransmitSetup, marker: PathBuf, caps: &RigCaps) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    arbiter: TransmitArbiter::new(setup.time_limit),
+                    on_the_air: false,
+                    left_on_the_air: false,
+                    starting: Vec::new(),
+                    next_id: 0,
+                    transmissions: 0,
+                    power_offs: 0,
+                    closed: false,
+                    ended: false,
+                    tune_call_since: None,
+                    tuner_read_at: None,
+                    tuning_finished: false,
+                    release_retry_at: None,
+                    release_failures: 0,
+                    release_logged_at: None,
+                }),
+                changed: Condvar::new(),
+                tune_call_patience: setup.tune_call_patience,
+            }),
+            keying: setup.keying,
+            marker: Marker(marker),
+            abilities: caps.into(),
+        }
+    }
+
+    /// The rig is on the air, about to be, or may still be. With the rig locked, it does not change to true.
+    pub fn on_the_air(&self) -> bool {
+        self.shared.lock().may_be_on_the_air()
+    }
+
+    /// The power is not read on the air, except from a rig that does not take its release: it may be off.
+    pub fn power_may_be_read(&self) -> bool {
+        let state = self.shared.lock();
+        state.arbiter.active().is_none() || state.release_failures > 0
+    }
+
+    /// Tries a pending release now: the power of the rig has changed.
+    pub fn retry_now(&self) {
+        let mut state = self.shared.lock();
+        if state.release_retry_at.take().is_some() {
+            self.shared.changed.notify_all();
+        }
+    }
+
+    /// How long a power off waits for a release: not again after a closing that has already waited.
+    pub fn power_off_wait(&self) -> Duration {
+        if self.shared.lock().closed {
+            Duration::ZERO
+        } else {
+            RELEASE_WAIT
+        }
+    }
+
+    /// Refuses the starts until the guard is dropped.
+    pub fn refuse_starts(&self) -> NoStart {
+        self.shared.lock().power_offs += 1;
+        NoStart(self.shared.clone())
+    }
+
+    /// Registers a start before it waits for the rig, so that a stop finds it.
+    fn begin(&self, client: Uuid) -> Start<'_> {
+        let mut state = self.shared.lock();
+        let id = state.next_id;
+        state.next_id += 1;
+        state.starting.push(Starting {
+            id,
+            client,
+            cancelled: None,
+        });
+        Start {
+            shared: &self.shared,
+            id,
+            client,
+        }
+    }
+
+    /// The answer to a start when somebody is on the air already, or when the rig is not released yet. The client
+    /// on the air that starts again is on the air; one whose rig is not keyed yet has no answer yet.
+    fn answer_on_the_air(
+        &self,
+        client: Uuid,
+        activity: Activity,
+    ) -> Option<Result<(), TransmitEnd>> {
+        let mut state = self.shared.lock();
+        if state.release_due() {
+            return Some(Err(TransmitEnd::Busy));
+        }
+        let active = state.arbiter.active()?;
+        if active == (client, activity) && !state.on_the_air {
+            return None;
+        }
+        Some(state.arbiter.start(client, activity, Instant::now()))
+    }
+
+    /// Puts the client on the air for the arbiter, unless a stop or a closing came first. The rig is locked.
+    fn accept(&self, start: &Start<'_>, activity: Activity) -> Result<(), TransmitEnd> {
+        let mut state = self.shared.lock();
+        if state.closed {
+            return Err(TransmitEnd::RigClosing);
+        }
+        if state.power_offs > 0 {
+            return Err(TransmitEnd::RigOff);
+        }
+        let cancelled = state
+            .starting
+            .iter()
+            .find(|starting| starting.id == start.id)
+            .and_then(|starting| starting.cancelled);
+        if let Some(end) = cancelled {
+            return Err(end);
+        }
+        state
+            .arbiter
+            .start(start.client, activity, Instant::now())?;
+        state.transmissions += 1;
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// The last check before the order to the rig, which is locked.
+    fn about_to_key(&self, activity: Activity) -> Result<(), TransmitEnd> {
+        let mut state = self.shared.lock();
+        if let Some(end) = state.arbiter.release_pending() {
+            return Err(end);
+        }
+        if activity == Activity::Tune {
+            state.tune_call_since = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// The rig, still locked, has answered. Tells whether the clients are to be told; an error when the client is
+    /// not on the air, or no longer for long.
+    fn keyed(&self, client: Uuid, activity: Activity, taken: bool) -> Result<bool, TransmitEnd> {
+        let mut state = self.shared.lock();
+        state.tune_call_since = None;
+        if !taken {
+            // The rig may have heard the order: it is released as if it had
+            state.arbiter.stop_any(TransmitEnd::RigError);
+            self.shared.changed.notify_all();
+            return Err(TransmitEnd::RigError);
+        }
+        if let Some(end) = state.arbiter.release_pending() {
+            return Err(end);
+        }
+        let now = Instant::now();
+        state.arbiter.keyed(client, now);
+        if activity == Activity::Tune && self.abilities.tuner_readable {
+            state.tuner_read_at = Some(now + TUNER_READ_EVERY);
+        }
+        let already_told = std::mem::replace(&mut state.on_the_air, true);
+        Ok(!already_told)
+    }
+
+    /// Asks for the release of whoever is on the air, and cancels the starts that wait for the rig.
+    fn ask_release(&self, end: TransmitEnd) {
+        let mut state = self.shared.lock();
+        for start in &mut state.starting {
+            start.cancelled.get_or_insert(end);
+        }
+        if state.arbiter.stop_any(end) || state.left_on_the_air {
+            state.release_retry_at = None;
+            self.shared.changed.notify_all();
+        }
+    }
+
+    /// Who is on the air, or, when nobody is, who has just been cut.
+    fn status(&self, ended: Option<(Uuid, TransmitEnd)>) -> TransceiverParameter {
+        let state = self.shared.lock();
+        match state.arbiter.active() {
+            Some((client, activity)) if state.on_the_air => TransceiverParameter::Transmit {
+                activity: Some(activity),
+                client: Some(client),
+                end: None,
+            },
+            _ => TransceiverParameter::Transmit {
+                activity: None,
+                client: ended.map(|(client, _)| client),
+                end: ended.map(|(_, end)| end),
+            },
+        }
+    }
+
+    /// Takes the rig off the air. The result of the PTT-off is the only proof: hamlib may answer a reading of the
+    /// PTT from its cache.
+    fn release(&self, rig: &Rig, tuner: TunerRelease) -> Result<(), String> {
+        let status = || match self.abilities.tuner_readable {
+            true => self.keying.tuner_status(rig).ok(),
+            false => None,
+        };
+        let switched_off = match tuner {
+            _ if !self.abilities.tuner_settable => Ok(()),
+            TunerRelease::Leave => Ok(()),
+            TunerRelease::Off => match self.keying.tuner_off(rig) {
+                Err(error) if status().is_none_or(|status| status == TUNER_TUNING) => {
+                    Err(format!("tuner: {error}"))
+                }
+                _ => Ok(()),
+            },
+            TunerRelease::OffIfTuning if status() == Some(TUNER_TUNING) => self
+                .keying
+                .tuner_off(rig)
+                .map_err(|error| format!("tuner: {error}")),
+            TunerRelease::OffIfTuning => Ok(()),
+        };
+        // Whatever the tuner answers
+        self.keying.set_ptt(rig, false)?;
+        switched_off
+    }
+}
+
+/// What a release does with the antenna tuner.
+#[derive(Clone, Copy)]
+enum TunerRelease {
+    /// The client was transmitting, or the tuning is finished: the tuner stays in line.
+    Leave,
+    /// The tuning is cut.
+    Off,
+    /// Nobody knows what the last run of the agent was doing.
+    OffIfTuning,
+}
+
+impl TransceiverManager {
+    /// Puts the client on the air, or starts a tuning. It waits for the rig: not to be called from an async task.
+    /// `Ok` means that the rig took the order; the client is then cut without `keep_transmitting`, at the time
+    /// limit, or by `stop_transmitting`, even when that one comes before this call returns.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the transmit commands of the clients")
+    )]
+    pub fn transmit(&self, client: Uuid, activity: Activity) -> Result<(), TransmitEnd> {
+        let start = self.transmitter.begin(client);
+        if self.is_off() {
+            return Err(TransmitEnd::RigOff);
+        }
+        let abilities = self.transmitter.abilities;
+        // The PTT ends a tuning too
+        if !abilities.ptt || (activity == Activity::Tune && !abilities.tune) {
+            warn!("{activity:?} refused: hamlib cannot do it with this rig");
+            return Err(TransmitEnd::RigError);
+        }
+        // Without waiting for the rig, when the answer does not depend on it
+        if let Some(answer) = self.transmitter.answer_on_the_air(client, activity) {
+            return answer;
+        }
+
+        // Held until the rig has answered: see the orderings of the module
+        let rig = self.rig();
+        if let Some(answer) = self.transmitter.answer_on_the_air(client, activity) {
+            return answer;
+        }
+        if self.is_off() {
+            return Err(TransmitEnd::RigOff);
+        }
+        if !self.may_transmit_here(&rig) {
+            return Err(TransmitEnd::Frequency);
+        }
+        self.transmitter.accept(&start, activity)?;
+        self.transmitter.marker.write();
+        // A stop that came since the acceptance: the thread that cuts waits for the rig, and removes the marker
+        self.transmitter.about_to_key(activity)?;
+        let keying = &self.transmitter.keying;
+        let ordered = catch_unwind(AssertUnwindSafe(|| match activity {
+            Activity::Transmit => keying.set_ptt(&rig, true),
+            Activity::Tune => keying.start_tuning(&rig),
+        }))
+        .unwrap_or_else(|_| Err("panic".to_string()));
+        if let Err(error) = &ordered {
+            error!("{activity:?} refused by the rig: {error}");
+        }
+        if self.transmitter.keyed(client, activity, ordered.is_ok())? {
+            self.tell_who_transmits();
+        }
+        info!("{activity:?} of the client {client} started");
+        Ok(())
+    }
+
+    /// A sign of life of the client on the air. Never waits for the rig.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the transmit commands of the clients")
+    )]
+    pub fn keep_transmitting(&self, client: Uuid) {
+        let mut state = self.transmitter.shared.lock();
+        state.arbiter.keep_alive(client, Instant::now());
+    }
+
+    /// Cuts the client if it is on the air or about to be. Never waits for the rig: the thread that cuts does it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the transmit commands of the clients")
+    )]
+    pub fn stop_transmitting(&self, client: Uuid, end: TransmitEnd) {
+        let mut state = self.transmitter.shared.lock();
+        for start in &mut state.starting {
+            if start.client == client {
+                start.cancelled.get_or_insert(end);
+            }
+        }
+        if state.arbiter.stop(client, end) {
+            self.transmitter.shared.changed.notify_all();
+        }
+    }
+
+    /// Cuts whoever is on the air and waits for the release, `wait` at most. Tells whether the rig is off the air.
+    /// Another client may start afterwards: see `close_transmitter` and `Transmitter::refuse_starts`.
+    pub fn release_transmitter(&self, end: TransmitEnd, wait: Duration) -> bool {
+        self.transmitter.ask_release(end);
+        self.transmitter.shared.wait_for_the_release(wait)
+    }
+
+    /// Cuts whoever is on the air, for good: nobody transmits with this manager anymore. To be called before the
+    /// connection to the rig is closed. After `wait`, it goes on with the marker left for the next opening.
+    pub fn close_transmitter(&self, why: &str, wait: Duration) {
+        self.transmitter.shared.lock().closed = true;
+        self.release_before(why, wait);
+    }
+
+    /// Releases the rig before something that goes on whatever the outcome.
+    pub(super) fn release_before(&self, why: &str, wait: Duration) {
+        if !self.release_transmitter(TransmitEnd::RigClosing, wait) {
+            error!("The rig may still be on the air: not released after {wait:?}, and {why}. It is released first at its next opening");
+        }
+    }
+
+    /// Whether the rig has the frequency and the mode it is on among those it transmits on. They are read from the
+    /// rig, which is locked, unless a poll read them since the last change. Unknown, they are refused.
+    fn may_transmit_here(&self, rig: &Rig) -> bool {
+        let known = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let up_to_date = self.tuning_known_at.load(Ordering::SeqCst)
+                == self.tuning_commands.load(Ordering::SeqCst);
+            state
+                .main_vfo_mode
+                .filter(|_| up_to_date && state.main_vfo_freq != 0)
+                .map(|mode| (state.main_vfo_freq, mode))
+        };
+        let read = || {
+            let freq = rig.get_freq(0).ok()? as u64;
+            let (mode, _) = rig.get_mode_and_width(0).ok()?;
+            Some((freq, TransceiverMode::from_hamlib_name(&mode)?))
+        };
+        let Some((freq, mode)) = known.or_else(read) else {
+            warn!("Transmission refused: the frequency and the mode are unknown");
+            return false;
+        };
+        let caps = self.caps.lock().unwrap_or_else(PoisonError::into_inner);
+        let ranges = &caps.tx_frequency_ranges;
+        // A rig without any range does not transmit
+        let offered = !ranges.is_empty() && mode_offered_at(ranges, freq, mode);
+        if !offered {
+            info!("Transmission refused: the rig does not transmit on {freq} Hz in {mode:?}");
+        }
+        offered
+    }
+
+    /// Tells the clients who is on the air.
+    pub(super) fn tell_who_transmits(&self) {
+        self.tell_transmit(None);
+    }
+
+    fn tell_transmit(&self, ended: Option<(Uuid, TransmitEnd)>) {
+        let mut senders = self
+            .state_update_senders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Read with the receivers locked: a state read before would be sent after a newer one
+        let update = TransceiverStateMessage {
+            subsystem: TransceiverSubsystem::Vfo { id: 0 },
+            parameter: self.transmitter.status(ended),
+        };
+        senders.retain(|sender| sender.send(update.clone()).is_ok());
+    }
+
+    /// The first thing done with a rig just opened: the last run, or the last closing, may have left it on the air.
+    pub(super) fn release_a_rig_left_on_the_air(&self) {
+        if !self.transmitter.marker.exists() {
+            return;
+        }
+        if !self.transmitter.abilities.ptt {
+            warn!(
+                "The rig was left on the air, but hamlib cannot release this one: another model?"
+            );
+            self.transmitter.marker.remove();
+            return;
+        }
+        warn!("The rig was left on the air: it is released");
+        self.transmitter.shared.lock().left_on_the_air = true;
+        self.do_work(Work::Release);
+    }
+
+    /// Starts the thread that cuts: it ends with the manager, which it does not hold.
+    pub(super) fn start_watching(self: &Arc<Self>) -> Result<(), IOError> {
+        let manager = Arc::downgrade(self);
+        let shared = self.transmitter.shared.clone();
+        thread::Builder::new()
+            .name("transmit-watch".to_string())
+            .spawn(move || Self::watch(&shared, &manager))
+            .map(|_| ())
+            .map_err(|error| IOError {
+                message: format!("no thread to watch the transmissions: {error}"),
+            })
+    }
+
+    fn watch(shared: &Shared, manager: &Weak<Self>) {
+        while let Some(work) = shared.next_work() {
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            manager.do_work(work);
+        }
+    }
+
+    /// Does it even after a panic, which counts as a failure: the thread that cuts never dies before the manager.
+    fn do_work(&self, work: Work) {
+        let done = catch_unwind(AssertUnwindSafe(|| match work {
+            Work::Release => self.cut(),
+            Work::ReadTuner => self.read_tuner(),
+            Work::TellTuning => self.tell_who_transmits(),
+        }));
+        if done.is_err() && work == Work::Release {
+            self.release_failed("panic");
+        }
+    }
+
+    /// Takes the rig off the air when a release is due.
+    fn cut(&self) {
+        let rig: RigCall<'_> = self.rig();
+        let (active, end, tuner) = {
+            let state = self.transmitter.shared.lock();
+            if !state.release_due() {
+                return;
+            }
+            let active = state.arbiter.active();
+            let tuner = match active {
+                Some((_, Activity::Tune)) if !state.tuning_finished => TunerRelease::Off,
+                Some(_) => TunerRelease::Leave,
+                None => TunerRelease::OffIfTuning,
+            };
+            (active, state.arbiter.release_pending(), tuner)
+        };
+        if let Err(error) = self.transmitter.release(&rig, tuner) {
+            self.release_failed(&error);
+            return;
+        }
+        self.transmitter.marker.remove();
+        let failures = {
+            let mut state = self.transmitter.shared.lock();
+            let failures = state.release_failures;
+            state.released();
+            failures
+        };
+        self.transmitter.shared.changed.notify_all();
+        match active.zip(end) {
+            Some(((client, activity), end)) => {
+                info!("{activity:?} of the client {client} ended: {end:?}");
+                self.tell_transmit(Some((client, end)));
+            }
+            None => info!("The rig left on the air is released"),
+        }
+        if failures > 0 {
+            warn!("The rig is off the air after {failures} failed releases");
+        }
+    }
+
+    fn release_failed(&self, error: &str) {
+        let retry_after = if self.is_off() {
+            RELEASE_RETRY_WHEN_OFF
+        } else {
+            RELEASE_RETRY
+        };
+        let (log, failures, tell) = {
+            let mut state = self.transmitter.shared.lock();
+            let log = state.release_failed(Instant::now(), retry_after);
+            // An order to transmit that failed was not told: the rig may be on the air, and stays there
+            let tell = state.arbiter.active().is_some() && !state.on_the_air;
+            state.on_the_air |= tell;
+            (log, state.release_failures, tell)
+        };
+        if log {
+            error!("The rig may still be on the air: release failed {failures} times, tried again: {error}");
+        }
+        if tell {
+            self.tell_who_transmits();
+        }
+    }
+
+    /// Ends a tuning the tuner has finished. A failed reading is made again: the tuning has a limit.
+    fn read_tuner(&self) {
+        let rig = self.rig();
+        let tuning = {
+            let state = self.transmitter.shared.lock();
+            matches!(state.arbiter.active(), Some((_, Activity::Tune))) && !state.release_due()
+        };
+        if !tuning {
+            return;
+        }
+        match self.transmitter.keying.tuner_status(&rig) {
+            Ok(status) if status != TUNER_TUNING => {
+                let mut state = self.transmitter.shared.lock();
+                // Cut meanwhile or not, the tuner has finished
+                state.tuning_finished = true;
+                state.arbiter.stop_any(TransmitEnd::Released);
+            }
+            Ok(_) => {}
+            Err(error) => warn!("Unable to read the antenna tuner: {error}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptt(&self) -> bool {
+        self.rig().get_ptt(0).unwrap()
+    }
+}
+
+/// At the start of the agent: releases the rig when the last run ended while it was on the air. The rig is opened
+/// for it, and never powered on: a rig that is off is off the air. A rig that does not open is released at its
+/// next opening. It blocks as long as the rig does.
+pub fn release_after_a_crash(configuration: &Configuration) {
+    release_after_a_crash_with(configuration, TransmitSetup::from(configuration));
+}
+
+fn release_after_a_crash_with(configuration: &Configuration, setup: TransmitSetup) {
+    let marker = Marker(configuration.transmit_marker_file());
+    if !marker.exists() {
+        return;
+    }
+    warn!("The last run of the agent left the rig on the air: the rig is opened to release it");
+    let mut configuration = configuration.clone();
+    configuration.transceiver.auto_power = false;
+    configuration.transceiver.port.remove(AUTO_POWER_ON);
+    configuration.transceiver.sync_time = false;
+    // Nothing is learnt from this opening
+    let band_memory = Arc::new(BandMemory::in_memory());
+    match TransceiverManager::open(configuration, band_memory, setup) {
+        Ok(manager) => manager.close_transmitter("the connection is closed", RELEASE_WAIT),
+        Err(error) => error!(
+            "The rig may still be on the air: it does not open ({}). It is released first at its next opening",
+            error.message
+        ),
+    }
+}
+
+/// The configuration that makes hamlib power the rig on when it opens it.
+const AUTO_POWER_ON: &str = "auto_power_on";
+
+#[cfg(test)]
+mod tests;

@@ -22,6 +22,10 @@ const TUNE_LIMIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "asked by the transmit commands of the clients")
+    )]
     Transmit,
     Tune,
 }
@@ -31,12 +35,21 @@ pub enum TransmitEnd {
     Released,
     TimeLimit,
     KeepAliveLost,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "given by the session, with the transmit commands")
+    )]
     ClientGone,
     RigClosing,
     RigError,
+    #[expect(
+        dead_code,
+        reason = "refused by the session, with the transmit commands"
+    )]
     NotAllowed,
     Busy,
     Frequency,
+    #[expect(dead_code, reason = "refused by the session, with the audio output")]
     NoAudio,
     RigOff,
 }

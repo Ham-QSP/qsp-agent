@@ -127,10 +127,6 @@ pub struct Transceiver {
     #[serde(rename = "bandControl", default)]
     pub band_control: BandControl,
     /// Seconds after which a transmission, or a tuning, is cut whatever the client does.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the transmit command; remove with it")
-    )]
     #[serde(
         rename = "transmitTimeLimitSeconds",
         default = "default_transmit_time_limit_seconds",
@@ -188,10 +184,17 @@ impl BandControl {
 impl Configuration {
     /// The file of the band memory, in the state directory.
     pub fn band_memory_file(&self) -> PathBuf {
-        self.state_directory
-            .clone()
-            .unwrap_or_default()
-            .join(crate::hardware::transceiver::band::BAND_MEMORY_FILE)
+        self.state_file(crate::hardware::transceiver::band::BAND_MEMORY_FILE)
+    }
+
+    /// The file that exists while the rig is on the air, in the state directory: found at an opening, the agent
+    /// ended without releasing the rig.
+    pub fn transmit_marker_file(&self) -> PathBuf {
+        self.state_file("transmitting")
+    }
+
+    fn state_file(&self, name: &str) -> PathBuf {
+        self.state_directory.clone().unwrap_or_default().join(name)
     }
 }
 
@@ -437,6 +440,18 @@ mod tests {
         assert_eq!(
             configuration("stateDirectory = \"/var/lib/qsp-agent\"").band_memory_file(),
             PathBuf::from("/var/lib/qsp-agent/band-memory.json")
+        );
+    }
+
+    #[test]
+    fn the_transmit_marker_is_next_to_the_band_memory() {
+        assert_eq!(
+            configuration("").transmit_marker_file(),
+            PathBuf::from("transmitting")
+        );
+        assert_eq!(
+            configuration("stateDirectory = \"/var/lib/qsp-agent\"").transmit_marker_file(),
+            PathBuf::from("/var/lib/qsp-agent/transmitting")
         );
     }
 
