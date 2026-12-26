@@ -197,7 +197,8 @@ Use the appropriate Hamlib parameters for your hardware.
   listed by `aplay -L`, e.g. `plughw:CARD=CODEC,DEV=0`. It may be the sound card of the capture. Default: the default
   output device of the system. It is open only while a client allowed to transmit is connected; without any audio
   output, the agent still receives, and refuses to transmit. So it does until the device has started to play, which
-  takes about 2 seconds on PulseAudio, and a moment with a `plughw` device.
+  takes about 2 seconds on PulseAudio, and a moment with a `plughw` device. When the device starts
+  again after an underrun, the next transmission waits up to 2 seconds for the end of the previous voice.
 - `idleDelaySeconds`: seconds the audio capture stays open once the last client has gone. `0` closes it as soon as
   the last client leaves. Default: `30`
 

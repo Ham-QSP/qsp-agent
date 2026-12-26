@@ -50,8 +50,22 @@ pub struct RigTransmitCaps {
     /// Hamlib can switch the PTT of the rig by CAT. A rig keyed by DTR, RTS or GPIO, or without a PTT in its
     /// configuration (`ptt_type`), is reported as unable once it is open.
     pub ptt: bool,
+    /// Hamlib can never switch the PTT of this rig: `ptt` is also `false` when the type of the PTT cannot be read.
+    pub never_keyed: bool,
     /// The rig can start its antenna tuner cycle (RIG_OP_TUNE).
     pub tune: bool,
+}
+
+impl RigTransmitCaps {
+    /// Of a rig whose PTT is of this type in hamlib, `None` when it cannot be read.
+    pub(crate) fn with_ptt_type(self, ptt_type: Option<&str>) -> Self {
+        let by_cat = matches!(ptt_type, Some("RIG" | "RIGMICDATA"));
+        Self {
+            ptt: self.ptt && by_cat,
+            never_keyed: self.never_keyed || (ptt_type.is_some() && !by_cat),
+            ..self
+        }
+    }
 }
 
 /// Whether the rig can tell whether it is on, and be powered on or off.
@@ -405,6 +419,7 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
         transmit: unsafe {
             RigTransmitCaps {
                 ptt: (*caps).set_ptt.is_some(),
+                never_keyed: (*caps).set_ptt.is_none(),
                 tune: (*caps).vfo_ops & vfo_op_t_RIG_OP_TUNE != 0,
             }
         },

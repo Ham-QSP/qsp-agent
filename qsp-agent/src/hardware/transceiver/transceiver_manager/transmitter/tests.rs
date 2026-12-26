@@ -839,6 +839,20 @@ fn impatient_rig() -> (
     (manager, script, state, given_up)
 }
 
+/// What is logged.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(line)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn a_rig_without_a_ptt_does_not_transmit_and_loses_the_marker_of_another_one() {
     let _guard = hamlib_test_guard().await;
@@ -849,14 +863,21 @@ async fn a_rig_without_a_ptt_does_not_transmit_and_loses_the_marker_of_another_o
     let port = &mut configuration.transceiver.port;
     port.insert("ptt_type".to_string(), "None".to_string());
 
-    let manager = TransceiverManager::open(
-        configuration,
-        script.band_memory.clone(),
-        setup(&script, LONG),
-        None,
-    )
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let memory = script.band_memory.clone();
+    let manager = tracing::subscriber::with_default(subscriber, || {
+        TransceiverManager::open(configuration, memory, setup(&script, LONG), None)
+    })
     .unwrap();
 
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let told = |line: &str| line.contains("ERROR") && line.contains("may still be transmitting");
+    assert!(log.lines().any(told), "{log}");
     assert!(!manager.get_caps().transmit.ptt);
     assert!(!state.marker().exists() && !manager.transmitter.on_the_air());
     for activity in [Activity::Transmit, Activity::Tune] {
@@ -865,6 +886,28 @@ async fn a_rig_without_a_ptt_does_not_transmit_and_loses_the_marker_of_another_o
     }
     assert!(!state.marker().exists());
     assert_eq!(script.orders(), []);
+}
+
+#[tokio::test]
+async fn a_rig_whose_ptt_type_cannot_be_read_does_not_transmit_but_is_released() {
+    let _guard = hamlib_test_guard().await;
+    let state = TemporaryState::new();
+    fs::write(state.marker(), "").unwrap();
+    let script = script(&state);
+    script.tuner_status.store(1, Ordering::SeqCst);
+    script.ptt_type_unreadable.store(true, Ordering::SeqCst);
+    script.ptt_off_failures.store(1, Ordering::SeqCst);
+
+    let manager = open(&state, &script, LONG);
+
+    assert!(!manager.get_caps().transmit.ptt);
+    // The first try of the opening has failed
+    wait_released(&manager);
+    assert_eq!(script.orders(), [Order::PttOff, Order::PttOff]);
+    let marked = script.log.lock().unwrap().iter().all(|l| l.marker);
+    assert!(marked && !state.marker().exists());
+    let answer = manager.transmit(Uuid::new_v4(), Activity::Transmit);
+    assert_eq!(answer, Err(TransmitEnd::RigError));
 }
 
 /// The guard sleeps before the opening goes on.

@@ -30,6 +30,8 @@ pub(crate) struct TestSink {
     pub lost: AtomicBool,
     /// Just opened: it has not proved that it plays.
     pub starting: AtomicBool,
+    /// The card starts again after an error, with some of the voice.
+    pub starts_again: AtomicBool,
     /// `SHORTEST_TAIL` when it is 0.
     pub tail_ms: AtomicU64,
 }
@@ -54,6 +56,10 @@ impl AudioSink for TestSink {
         }
     }
 
+    fn starts_again(&self) -> bool {
+        self.starts_again.load(Ordering::SeqCst)
+    }
+
     fn is_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
     }
@@ -74,6 +80,10 @@ impl<T: AudioSink + ?Sized> AudioSink for Arc<T> {
 
     fn tail(&self) -> Duration {
         (**self).tail()
+    }
+
+    fn starts_again(&self) -> bool {
+        (**self).starts_again()
     }
 
     fn is_lost(&self) -> bool {

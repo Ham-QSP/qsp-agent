@@ -74,6 +74,12 @@ pub trait AudioSink: Send + Sync {
         SHORTEST_TAIL
     }
 
+    /// The sound card starts again after an error, with some of the voice it was given before: nobody knows yet when it
+    /// is played, nor whether it is. `tail` tells nothing until this is over.
+    fn starts_again(&self) -> bool {
+        false
+    }
+
     /// Nothing is played anymore: it must be opened again.
     fn is_lost(&self) -> bool {
         false

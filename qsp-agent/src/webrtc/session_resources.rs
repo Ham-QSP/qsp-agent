@@ -183,6 +183,11 @@ impl AudioSink for SessionOutput {
             .map_or(SHORTEST_TAIL, |card| card.tail())
     }
 
+    /// A card that is closed has dropped what it held.
+    fn starts_again(&self) -> bool {
+        self.card.upgrade().is_some_and(|card| card.starts_again())
+    }
+
     fn is_lost(&self) -> bool {
         self.lock().as_ref().is_none_or(|output| output.is_lost())
     }
@@ -599,13 +604,21 @@ mod tests {
         starting(true);
         assert!(!voice.is_lost() && !voice.plays());
         starting(false);
+        let starts_again = |does| {
+            let sink = sink.upgrade().unwrap();
+            sink.starts_again.store(does, Ordering::SeqCst);
+        };
+        for does in [true, false] {
+            starts_again(does);
+            assert_eq!(voice.starts_again(), does);
+        }
 
         task.abort();
         let _ = task.await;
 
         // Even if somebody still holds the voice
         assert!(!output.is_open() && sink.upgrade().is_none());
-        assert!(voice.is_lost() && !voice.plays());
+        assert!(voice.is_lost() && !voice.plays() && !voice.starts_again());
         voice.push(&[0.5]);
         drop((voice, view));
     }

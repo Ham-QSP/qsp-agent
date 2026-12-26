@@ -24,7 +24,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! before an opening until after the connection is closed, whoever drops the rig last.
 
 use super::transmitter::{
-    keying_of_hamlib, release, Abilities, Keying, Marker, TunerRelease, RELEASE_RETRY, RELEASE_WAIT,
+    keying_of_hamlib, log_a_rig_never_keyed, release, Abilities, Keying, Marker, TunerRelease,
+    RELEASE_RETRY, RELEASE_WAIT,
 };
 use super::{set_up_hamlib_logs, Configuration};
 use crate::configuration::HamlibDebugLevel;
@@ -425,14 +426,14 @@ impl RecoveryTask {
             configuration.transceiver.hamlib_debug_level = HamlibDebugLevel::None;
         }
         let rig = (self.setup.connect)(&configuration)?;
-        let abilities = rig
-            .caps()
+        let abilities = self
+            .setup
+            .keying
+            .caps(&rig)
             .map(|caps| Abilities::from(&caps))
             .ok_or("hamlib rig caps unavailable")?;
-        if !abilities.ptt {
-            warn!(
-                "Nothing to release: this rig, as it is configured, has no PTT switched by CAT. Was another one left on the air?"
-            );
+        if abilities.never_keyed {
+            log_a_rig_never_keyed();
             return Ok(());
         }
         let deadline = Instant::now() + self.setup.insist;

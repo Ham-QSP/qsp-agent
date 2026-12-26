@@ -86,6 +86,10 @@ impl AudioSink for AudioOutput {
     fn tail(&self) -> Duration {
         self.health.tail()
     }
+
+    fn starts_again(&self) -> bool {
+        self.health.starts_again(Instant::now())
+    }
 }
 
 impl Drop for AudioOutput {
@@ -156,7 +160,11 @@ impl AudioOutput {
                         let times = info.timestamp();
                         let queued = times.playback.saturating_duration_since(times.callback);
                         called.called(Instant::now(), period, queued);
-                        lock(&played).fill(out, channels);
+                        let mut player = lock(&played);
+                        // Noted before the player is unlocked: after a `clear`, no buffer with a voice is unknown
+                        if player.fill(out, channels) {
+                            called.given_a_voice(Instant::now());
+                        }
                     },
                     move |error| {
                         if let Some(count) = failing.error(error.kind(), Instant::now()) {
@@ -237,10 +245,13 @@ impl Player {
         (self.position, self.previous, self.next) = (0.0, 0.0, 0.0);
     }
 
-    /// Fills the buffer of the sound card: each sample goes to all the channels.
-    fn fill<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T], channels: usize) {
+    /// Fills the buffer of the sound card: each sample goes to all the channels. Tells whether there is anything else
+    /// than silence.
+    fn fill<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T], channels: usize) -> bool {
+        let mut voice = false;
         for frame in out.chunks_mut(channels.max(1)) {
             let sample = self.previous + (self.next - self.previous) * self.position as f32;
+            voice |= sample != 0.0;
             frame.fill(T::from_sample(sample.clamp(-1.0, LOUDEST)));
             self.position += self.step;
             while self.position >= 1.0 {
@@ -249,6 +260,7 @@ impl Player {
                 self.playout.pull(std::slice::from_mut(&mut self.next));
             }
         }
+        voice
     }
 }
 
@@ -270,6 +282,10 @@ struct Card {
     proven: bool,
     /// Nothing proves that it has played since its opening, or since its last error.
     starting: bool,
+    /// When it was last known to play again.
+    started: Instant,
+    /// When it was last given some of a voice, unless that was played before its last error.
+    voice: Option<Instant>,
     called: Instant,
     /// The buffers it asked for since the last error.
     calls: u32,
@@ -287,6 +303,11 @@ impl Card {
     fn has_played(&mut self, now: Instant) {
         self.played = now;
         self.proven = true;
+    }
+
+    /// How long it may play after the last sample it was given.
+    fn tail(&self) -> Duration {
+        (self.held + TAIL_MARGIN).clamp(SHORTEST_TAIL, LONGEST_TAIL)
     }
 
     fn is_lost(&self, now: Instant) -> bool {
@@ -316,6 +337,8 @@ impl Health {
             played: now,
             proven: false,
             starting: true,
+            started: now,
+            voice: None,
             called: now,
             calls: 0,
             failed: false,
@@ -346,8 +369,9 @@ impl Health {
         card.held = card.held.max(period * 2).max(queued + period);
         card.calls = card.calls.saturating_add(1);
         // It takes two or three at once when it starts. Then it has room for another one only once it has played.
-        if card.calls > 2 && waited >= period / 2 {
+        if card.starting && card.calls > 2 && waited >= period / 2 {
             card.starting = false;
+            card.started = now;
         }
         if !card.starting {
             card.has_played(now);
@@ -378,6 +402,15 @@ impl Health {
                 if kind == ErrorKind::Xrun && card.calls > 0 && waited >= WRITE_FAILED_WITHIN {
                     card.has_played(now);
                 }
+                // Played, if it went on asking for buffers for long enough
+                let (called, started, tail) = (card.called, card.started, card.tail());
+                if !card.starting
+                    && card
+                        .voice
+                        .is_some_and(|at| called >= at.max(started) + tail)
+                {
+                    card.voice = None;
+                }
                 card.calls = 0;
                 card.starting = true;
             }
@@ -400,12 +433,27 @@ impl Health {
         card.proven && !card.is_lost(now)
     }
 
+    /// The buffer just asked for has some of the voice.
+    fn given_a_voice(&self, now: Instant) {
+        self.lock().voice = Some(now);
+    }
+
+    /// Whether the card starts again after an error with some of the voice it was given. That is played once it asks for
+    /// buffers again and the tail has passed.
+    fn starts_again(&self, now: Instant) -> bool {
+        let card = self.lock();
+        card.voice.is_some() && (card.starting || now < card.started + card.tail())
+    }
+
     /// How long the card may play after the last sample it was given.
     fn tail(&self) -> Duration {
-        let mut card = self.lock();
-        let held = card.held + TAIL_MARGIN;
-        let tail = held.clamp(SHORTEST_TAIL, LONGEST_TAIL);
-        if tail > SHORTEST_TAIL && !std::mem::replace(&mut card.tail_logged, true) {
+        let (tail, held, log) = {
+            let mut card = self.lock();
+            let tail = card.tail();
+            let log = tail > SHORTEST_TAIL && !std::mem::replace(&mut card.tail_logged, true);
+            (tail, card.held, log)
+        };
+        if log {
             info!("The sound card holds {held:?} of sound: {tail:?} between two transmissions");
         }
         tail
@@ -686,6 +734,97 @@ mod tests {
         // As fast as ever once it plays
         assert!(!health.is_lost(at(40_900)));
         assert!(health.is_lost(at(41_100)));
+    }
+
+    /// What the card took when it started again is played nobody knows when: nobody may be on the air before.
+    #[test]
+    fn a_card_that_starts_again_with_a_voice_tells_when_it_is_played() {
+        for error in [ErrorKind::Xrun, ErrorKind::BackendError] {
+            let (health, opened) = playing_for(1000);
+            let at = |ms| opened + Duration::from_millis(ms);
+            health.given_a_voice(at(1000));
+            assert!(!health.starts_again(at(1001)), "the tail is enough");
+            health.error(error, at(1400));
+            for n in 0..3 {
+                let now = at(1400) + Duration::from_micros(n * 500);
+                health.called(now, PERIOD, Duration::from_millis(n * 14));
+                health.given_a_voice(now);
+            }
+            for ms in (1402..3400).step_by(100) {
+                assert!(health.starts_again(at(ms)), "{ms} ms");
+            }
+            // It asks again: what it holds is played after the 28 ms it had told, a buffer and the margin
+            health.called(at(3400), PERIOD, PERIOD);
+            assert!(health.starts_again(at(3466)));
+            assert!(!health.starts_again(at(3467)));
+            // Once played, the next errors do not bring it back
+            health.called(at(3470), PERIOD, PERIOD);
+            health.error(error, at(3800));
+            assert!(!health.starts_again(at(3801)));
+        }
+    }
+
+    #[test]
+    fn only_a_voice_that_may_still_be_played_counts_when_the_card_starts_again() {
+        // Neither at the opening, nor a voice played long before the error
+        let opened = Instant::now();
+        let health = Health::new(opened);
+        starts_on_pulseaudio(&health, opened);
+        assert!(!health.starts_again(opened + Duration::from_millis(500)));
+
+        for (error_after_ms, held) in [(30, true), (59, true), (61, false), (5000, false)] {
+            let (health, opened) = playing_for(1000);
+            let at = |ms| opened + Duration::from_millis(ms);
+            health.given_a_voice(at(1000));
+            health.called(at(1000 + error_after_ms), PERIOD, PERIOD);
+            health.error(ErrorKind::BackendError, at(1000 + error_after_ms));
+            let now = at(1001 + error_after_ms);
+            assert_eq!(health.starts_again(now), held, "{error_after_ms} ms");
+        }
+        // The time alone proves nothing: the card has not asked for anything since
+        let (health, opened) = playing_for(1000);
+        let at = |ms| opened + Duration::from_millis(ms);
+        health.given_a_voice(at(1000));
+        health.error(ErrorKind::Xrun, at(1400));
+        assert!(health.starts_again(at(1401)));
+
+        // Errors one after the other
+        let (health, opened) = playing_for(1000);
+        let at = |ms| opened + Duration::from_millis(ms);
+        health.given_a_voice(at(1000));
+        for ms in 1010..2000 {
+            health.error(ErrorKind::BackendError, at(ms));
+            assert!(health.starts_again(at(ms)), "{ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_buffer_with_a_voice_is_told_from_silence() {
+        let mut player = Player::new(48_000);
+        let mut out = [0.0f32; 960];
+        assert!(!player.fill(&mut out, 1));
+        player.playout.push(&[0.5; 5000]);
+        assert!(player.fill(&mut out, 1));
+        player.clear();
+        assert!(!player.fill(&mut out, 1));
+    }
+
+    /// The thread of the sound card needs the lock.
+    #[test]
+    fn nothing_is_logged_with_the_health_locked() {
+        let health = Arc::new(Health::new(Instant::now()));
+        health.called(Instant::now(), Duration::from_millis(200), Duration::ZERO);
+        let locked = Arc::new(Mutex::new(Vec::new()));
+        let (seen, watched) = (locked.clone(), health.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || {
+                let locked = watched.0.try_lock().is_err();
+                seen.lock().unwrap().push(locked);
+                std::io::sink()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || health.tail());
+        assert_eq!(*locked.lock().unwrap(), [false], "logged once, unlocked");
     }
 
     #[test]

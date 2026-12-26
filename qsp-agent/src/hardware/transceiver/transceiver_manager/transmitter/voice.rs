@@ -34,6 +34,8 @@ struct Gate {
     transmissions: u64,
     /// When the sound card has played all it held of the last transmission.
     silent_at: Option<Instant>,
+    /// Where the last voice went.
+    last: Option<Arc<dyn AudioSink>>,
 }
 
 struct OpenGate {
@@ -69,6 +71,7 @@ impl VoiceGate {
             open.output.clear();
             if open.heard {
                 gate.silent_at = Some(Instant::now() + open.output.tail());
+                gate.last = Some(open.output);
             }
         }
     }
@@ -80,6 +83,14 @@ impl VoiceGate {
         if let Some(silent_at) = silent_at {
             thread::sleep(silent_at.saturating_duration_since(Instant::now()));
         }
+    }
+
+    /// The sound card starts again after an error, with some of the last voice: it is played nobody knows when.
+    pub fn may_still_be_played(&self) -> bool {
+        self.lock()
+            .last
+            .as_ref()
+            .is_some_and(|output| output.starts_again())
     }
 }
 
@@ -352,6 +363,109 @@ mod tests {
             assert!(waited >= sink.tail(), "{order:?} after {waited:?}");
             stop(&manager, other);
         }
+    }
+
+    /// `client` has been heard, and the sound card starts again with some of its voice. Not cut for that.
+    fn heard_then_starts_again(manager: &TransceiverManager, client: Uuid) -> Arc<TestSink> {
+        let sink = Arc::new(TestSink::default());
+        start(manager, client, Activity::Transmit, Some(&sink)).unwrap();
+        let transmission = manager.voice_on_the_air(client).unwrap();
+        manager.play_voice(client, transmission, &[0.5; 10]);
+        sink.starts_again.store(true, Ordering::SeqCst);
+        manager.play_voice(client, transmission, &[0.5; 10]);
+        assert_eq!(sink.heard().len(), 20);
+        stop(manager, client);
+        sink
+    }
+
+    #[tokio::test]
+    async fn nobody_is_on_the_air_while_the_card_that_starts_again_holds_the_voice_of_another() {
+        let _guard = hamlib_test_guard().await;
+        for (activity, order, output) in [
+            (Activity::Transmit, Order::PttOn, true),
+            (Activity::Tune, Order::Tune, true),
+            (Activity::Tune, Order::Tune, false),
+        ] {
+            let (manager, script, _state) = rig();
+            let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+            let sink = heard_then_starts_again(&manager, client);
+            let mut updates = manager.add_state_update_receiver();
+            let orders = script.orders().len();
+
+            let starting = {
+                let (manager, sink) = (manager.clone(), sink.clone());
+                thread::spawn(move || start(&manager, other, activity, output.then_some(&sink)))
+            };
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(script.orders().len(), orders, "{activity:?}");
+            // The rig is free meanwhile
+            assert_eq!(manager.rig_waiters(), 0);
+            drop(manager.hold_the_rig());
+            let over = Instant::now();
+            sink.starts_again.store(false, Ordering::SeqCst);
+
+            assert_eq!(starting.join().unwrap(), Ok(()), "{activity:?}");
+            let last = *script.log.lock().unwrap().last().unwrap();
+            assert!(last.order == order && last.at >= over);
+            assert_eq!(ends(&mut updates), [], "no refusal");
+            stop(&manager, other);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_once_when_the_card_does_not_play_again_in_time() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, script, _state) = rig();
+        let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let sink = heard_then_starts_again(&manager, client);
+        let mut updates = manager.add_state_update_receiver();
+        let orders = script.orders().len();
+        for activity in [Activity::Transmit, Activity::Tune] {
+            let asked = Instant::now();
+            let answer = start(&manager, other, activity, Some(&sink));
+            assert_eq!(answer, Err(TransmitEnd::NoAudio), "{activity:?}");
+            // The web client gives up after 3 s
+            let waited = asked.elapsed();
+            assert!((2000..2900).contains(&waited.as_millis()), "{waited:?}");
+            assert_eq!(ends(&mut updates), [(Some(other), TransmitEnd::NoAudio)]);
+        }
+        assert_eq!(script.orders().len(), orders);
+
+        // Once the card is closed, nothing of it is played anymore
+        sink.starts_again.store(false, Ordering::SeqCst);
+        let answer = start(&manager, other, Activity::Transmit, Some(&sink));
+        assert_eq!(answer, Ok(()));
+        stop(&manager, other);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_waits_for_the_card_ends_with_the_stop_of_its_client() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, script, _state) = rig();
+        let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let sink = heard_then_starts_again(&manager, client);
+        let orders = script.orders().len();
+        let mut updates = manager.add_state_update_receiver();
+
+        let request = manager.ask_to_transmit(other, Activity::Transmit);
+        let starting = {
+            let (manager, sink) = (manager.clone(), sink.clone() as Arc<dyn AudioSink>);
+            thread::spawn(move || {
+                (
+                    manager.start_transmitting(request, Some(sink)),
+                    Instant::now(),
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert!(!starting.is_finished());
+        let stopped = Instant::now();
+        manager.stop_transmitting(other, TransmitEnd::Released);
+        let (answer, at) = starting.join().unwrap();
+        assert_eq!(answer, Err(TransmitEnd::Released));
+        assert!(at - stopped < Duration::from_millis(500));
+        assert_eq!(ends(&mut updates), [(Some(other), TransmitEnd::Released)]);
+        assert_eq!(script.orders().len(), orders);
     }
 
     #[tokio::test]

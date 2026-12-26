@@ -135,6 +135,20 @@ async fn a_rig_without_a_ptt_is_opened_once_and_the_marker_is_removed() {
 }
 
 #[tokio::test]
+async fn a_rig_whose_ptt_type_cannot_be_read_is_released_and_keeps_the_marker_until_then() {
+    let _guard = hamlib_test_guard().await;
+    let (state, script) = after_a_crash();
+    script.ptt_type_unreadable.store(true, Ordering::SeqCst);
+    script.ptt_off_failures.store(FOR_EVER, Ordering::SeqCst);
+    let recovery = start(&state, &Arc::default(), &script, connect);
+    recovery.first_attempt().await;
+    assert!(state.marker().exists() && script.count(Order::PttOff) > 0);
+
+    script.ptt_off_failures.store(0, Ordering::SeqCst);
+    wait_until("released", || !state.marker().exists());
+}
+
+#[tokio::test]
 async fn a_client_that_connects_waits_for_the_attempt_then_releases_the_rig_and_ends_the_attempts()
 {
     let _guard = hamlib_test_guard().await;

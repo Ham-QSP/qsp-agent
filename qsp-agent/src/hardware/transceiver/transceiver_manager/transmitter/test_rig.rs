@@ -20,6 +20,7 @@ use crate::configuration::Configuration;
 use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_state::TransceiverBand;
 use crate::webrtc::session_tests::TemporaryState;
+use hamlib::hamlib::RigCaps;
 use hamlib::rig::{Rig, RigPower};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -77,6 +78,8 @@ pub struct Script {
     pub ptt_off_failures: AtomicU32,
     pub ptt_off_panics: AtomicU32,
     pub tuner_status: AtomicI32,
+    /// Hamlib does not tell the type of the PTT.
+    pub ptt_type_unreadable: AtomicBool,
 }
 
 impl Script {
@@ -146,6 +149,14 @@ fn take_one(count: &AtomicU32) -> bool {
 pub struct TestKeying(pub Arc<Script>);
 
 impl Keying for TestKeying {
+    fn caps(&self, rig: &Rig) -> Option<RigCaps> {
+        let mut caps = Hamlib.caps(rig)?;
+        if self.0.ptt_type_unreadable.load(Ordering::SeqCst) {
+            (caps.transmit.ptt, caps.transmit.never_keyed) = (false, false);
+        }
+        Some(caps)
+    }
+
     fn set_ptt(&self, rig: &Rig, on: bool) -> Result<(), String> {
         self.0
             .log(rig, if on { Order::PttOn } else { Order::PttOff });
@@ -202,6 +213,7 @@ pub fn script(state: &TemporaryState) -> Arc<Script> {
         ptt_off_failures: AtomicU32::new(0),
         ptt_off_panics: AtomicU32::new(0),
         tuner_status: AtomicI32::new(TUNER_TUNING),
+        ptt_type_unreadable: AtomicBool::new(false),
     })
 }
 

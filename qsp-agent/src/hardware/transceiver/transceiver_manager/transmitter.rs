@@ -57,6 +57,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! A start that follows the stop of its own client waits for the release, `OWN_RELEASE_WAIT` at most, then goes on the
 //! air. Stopped meanwhile, it is over at once, and its end is told just after the one of the transmission released.
 //!
+//! In the same time, any start waits for a sound card that starts again after an error with some of the voice of the last
+//! transmission: it would be heard under the PTT of this one. The rig is not locked, and a stop ends the start. If the
+//! card has not played it by then, the start is refused, a tuning too (`NoAudio`).
+//!
 //! The next start of the client waits until that is told (`start_transmitting`). The release is noted and
 //! the end sent with the receivers locked: no client gets the receive state before the end.
 //!
@@ -94,6 +98,8 @@ use voice::VoiceGate;
 pub const RELEASE_WAIT: Duration = Duration::from_secs(2);
 /// How long a start waits for the release of the previous transmission of its client: the web client gives up after 3 s.
 const OWN_RELEASE_WAIT: Duration = Duration::from_secs(2);
+/// A sound card that starts again is asked this often whether it has played what it held.
+const LAST_VOICE_EVERY: Duration = Duration::from_millis(20);
 /// The limits are checked this often while a client is on the air.
 const CHECK_EVERY: Duration = Duration::from_millis(100);
 /// The releases without an answer are looked at this often.
@@ -118,6 +124,10 @@ const TUNE_CALL_PATIENCE: Duration = Duration::from_secs(1);
 
 /// What puts the rig on the air and takes it off, replaced in the tests.
 pub(super) trait Keying: Send + Sync {
+    fn caps(&self, rig: &Rig) -> Option<RigCaps> {
+        rig.caps()
+    }
+
     fn set_ptt(&self, rig: &Rig, on: bool) -> Result<(), String> {
         rig.set_ptt(0, on).map_err(|e| e.message.to_string())
     }
@@ -229,6 +239,8 @@ impl From<&Configuration> for TransmitSetup {
 #[derive(Clone, Copy)]
 pub(super) struct Abilities {
     pub ptt: bool,
+    /// No order can take the rig off the air. Not known when the type of its PTT cannot be read: it is then tried.
+    pub never_keyed: bool,
     tune: bool,
     tuner_settable: bool,
     tuner_readable: bool,
@@ -243,6 +255,7 @@ impl From<&RigCaps> for Abilities {
         };
         Self {
             ptt: caps.transmit.ptt,
+            never_keyed: caps.transmit.never_keyed,
             tune: caps.transmit.tune,
             tuner_settable: tuner(|caps| caps.settable),
             tuner_readable: tuner(|caps| caps.readable),
@@ -627,8 +640,7 @@ impl Shared {
 
     /// Waits for the release of the previous transmission of the client, unless the start is cancelled or the rig fails
     /// to release. The rig is not locked: the release needs it.
-    fn wait_for_the_own_release(&self, start: &StartRequest) {
-        let deadline = Instant::now() + OWN_RELEASE_WAIT;
+    fn wait_for_the_own_release(&self, start: &StartRequest, deadline: Instant) {
         let mut state = self.lock();
         // A limit already reached is a release too
         state.arbiter.check(Instant::now());
@@ -638,6 +650,23 @@ impl Shared {
                 return;
             }
             state = self.wait(state, Some(deadline - now));
+        }
+    }
+
+    /// Waits until nothing is left of the last voice in a sound card that starts again, unless the start has its answer
+    /// without that. Nothing is locked meanwhile: the others are answered, and the rig is polled.
+    fn wait_for_the_last_voice(&self, voice: &VoiceGate, start: &StartRequest, deadline: Instant) {
+        while voice.may_still_be_played() {
+            let state = self.lock();
+            let now = Instant::now();
+            let answered = state.may_be_on_the_air()
+                || state.closed
+                || state.power_offs > 0
+                || state.cancelled(start).is_some();
+            if answered || now >= deadline {
+                return;
+            }
+            drop(self.wait(state, Some(LAST_VOICE_EVERY.min(deadline - now))));
         }
     }
 
@@ -948,6 +977,13 @@ pub(super) fn release(
     switched_off
 }
 
+/// The marker is there, and is removed: no release would ever succeed.
+pub(super) fn log_a_rig_never_keyed() {
+    error!(
+        "A rig was left on the air and may still be transmitting: check it. Hamlib does not switch the PTT of the configured one by CAT (ptt_type), the agent cannot release it"
+    );
+}
+
 /// What a release does with the antenna tuner.
 #[derive(Clone, Copy)]
 pub(super) enum TunerRelease {
@@ -978,7 +1014,15 @@ impl TransceiverManager {
         voice: Option<Arc<dyn AudioSink>>,
     ) -> Result<(), TransmitEnd> {
         let client = start.client;
-        self.transmitter.shared.wait_for_the_own_release(&start);
+        // Both waits in all: the client does not wait for its answer much longer
+        let deadline = Instant::now() + OWN_RELEASE_WAIT;
+        let Transmitter {
+            shared,
+            voice: gate,
+            ..
+        } = &self.transmitter;
+        shared.wait_for_the_own_release(&start, deadline);
+        shared.wait_for_the_last_voice(gate, &start, deadline);
         let started = self.key(&start, voice);
         drop(start);
         if started.is_err() {
@@ -1037,6 +1081,10 @@ impl TransceiverManager {
             output.clear();
         }
         self.transmitter.voice.wait_for_the_tail();
+        // After the tail: from here on, an error of the card finds nothing left of that voice in it
+        if self.transmitter.voice.may_still_be_played() {
+            return self.refuse(client, TransmitEnd::NoAudio);
+        }
         if let Err(end) = self.transmitter.accept(start) {
             return self.refuse(client, end);
         }
@@ -1199,10 +1247,8 @@ impl TransceiverManager {
         if !self.transmitter.marker.exists() {
             return;
         }
-        if !self.transmitter.abilities.ptt {
-            warn!(
-                "Nothing to release: this rig, as it is configured, has no PTT switched by CAT. Was another one left on the air?"
-            );
+        if self.transmitter.abilities.never_keyed {
+            log_a_rig_never_keyed();
             self.transmitter.marker.remove();
             return;
         }

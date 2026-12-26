@@ -527,6 +527,38 @@ mod tests {
     }
 
     #[test]
+    fn a_ptt_whose_type_cannot_be_read_is_not_offered_but_may_have_been_used() {
+        let _guard = hamlib_test_guard();
+        let mut hamlib = hamlib::Hamlib::new();
+        let caps = dummy_rig(&mut hamlib, "RIG").caps().unwrap().transmit;
+        for (ptt_type, ptt, never_keyed) in [
+            (Some("RIG"), true, false),
+            (Some("RIGMICDATA"), true, false),
+            (Some("None"), false, true),
+            (Some("DTR"), false, true),
+            (None, false, false),
+        ] {
+            let caps = caps.with_ptt_type(ptt_type);
+            assert_eq!(
+                (caps.ptt, caps.never_keyed),
+                (ptt, never_keyed),
+                "{ptt_type:?}"
+            );
+        }
+        let none = dummy_rig(&mut hamlib, "None").caps().unwrap().transmit;
+        assert!(none.never_keyed);
+        // A model hamlib never keys, whatever the configuration
+        let without = hamlib::RigTransmitCaps {
+            ptt: false,
+            never_keyed: true,
+            ..caps
+        };
+        for ptt_type in [Some("RIG"), None] {
+            assert_eq!(without.with_ptt_type(ptt_type), without);
+        }
+    }
+
+    #[test]
     fn an_error_of_hamlib_is_told_without_its_debug_trace() {
         let _guard = hamlib_test_guard();
         let mut hamlib = hamlib::Hamlib::new();

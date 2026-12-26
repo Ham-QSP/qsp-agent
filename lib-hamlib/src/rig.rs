@@ -319,14 +319,12 @@ impl Rig {
             }
             rigcaps_mapper(caps)
         };
-        caps.transmit.ptt &= self.is_keyed_by_cat();
+        // The type of the PTT in use, which the configuration may change, is read through the configuration: the
+        // structure that holds it is not the same in all the versions of hamlib
+        caps.transmit = caps
+            .transmit
+            .with_ptt_type(self.conf("ptt_type").as_deref());
         Some(caps)
-    }
-
-    /// The type of the PTT in use, which the configuration may change, is read through the configuration: the
-    /// structure that holds it is not the same in all the versions of hamlib.
-    fn is_keyed_by_cat(&self) -> bool {
-        matches!(self.conf("ptt_type").as_deref(), Some("RIG" | "RIGMICDATA"))
     }
 
     /// The rig can send its changes by itself (the transceive of Icom, the AI of Kenwood...), which hamlib reads

@@ -326,7 +326,7 @@ impl TransceiverManager {
             message: e.message.to_string(),
         })?;
         let source = update_source(force_polling, rig.supports_async_data(), hamlib_async_data);
-        let caps = rig.caps().ok_or(IOError {
+        let caps = transmit.keying.caps(&rig).ok_or(IOError {
             message: "hamlib rig caps unavailable".to_string(),
         })?;
         if !caps.transmit.ptt {
