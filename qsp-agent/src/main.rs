@@ -28,7 +28,7 @@ use crate::configuration::{Configuration, TracingLogLevel};
 use crate::hardware::audio_device::AudioSession;
 use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_manager::{
-    release_after_a_crash, TransceiverManager, RELEASE_WAIT,
+    Recovery, RigPort, TransceiverManager, PORT_WAIT, RELEASE_WAIT,
 };
 use crate::on_demand::OnDemand;
 use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
@@ -60,8 +60,15 @@ const AGENT_TYPE_NAME: &str = "QSP Agent";
 /// not start the daemon again either.
 const EXIT_STATUS_IRRECOVERABLE: u8 = 78;
 
+/// Exit status when a call to the rig never returns while a release is due (EX_SOFTWARE of sysexits.h): systemd
+/// starts the agent again.
+const EXIT_STATUS_RIG_STUCK: u8 = 70;
+
 /// How long the agent waits, before it stops, for a rig on the air to be released: nobody tries again after it.
 const STOP_RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the start waits, before the signaling, for the first attempt to release a rig left on the air.
+const FIRST_RELEASE_WAIT: Duration = Duration::from_secs(10);
 
 fn main() {
     let cli = command_line::Cli::parse();
@@ -320,10 +327,11 @@ fn lock_file(path: &Path) -> Result<Flock<File>, io::Error> {
 fn on_demand_resources(
     config: &Configuration,
     band_memory: Arc<BandMemory>,
+    port: Arc<RigPort>,
 ) -> (AudioResource, TransceiverResource) {
     let rig_idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
     let audio_idle_delay = Duration::from_secs(config.transceiver.audio.idle_delay_seconds);
-    let transceiver = rig_resource(config, rig_idle_delay, band_memory);
+    let transceiver = rig_resource(config, rig_idle_delay, band_memory, port);
     let audio_configuration = config.transceiver.audio.clone();
     let audio = OnDemand::new(
         "Audio capture",
@@ -335,11 +343,16 @@ fn on_demand_resources(
 
 /// The rig: connected, and powered on with `autoPower`, for the first client; powered off, with `autoPower`, then
 /// disconnected `idle_delay` after the last one has gone. Connection and power follow one cycle. Whoever is on the
-/// air is cut before anything else, whatever `autoPower` says. The band memory is saved when the rig closes, the end of a session on the air, so that a crash or a power cut loses little.
+/// air is cut before anything else, whatever `autoPower` says. The band memory is saved when the rig closes, the end
+/// of a session on the air, so that a crash or a power cut loses little.
+///
+/// An opening waits for the end of the former use of `port`: the last closing, or the release of a rig left on the
+/// air.
 pub(crate) fn rig_resource(
     config: &Configuration,
     idle_delay: Duration,
     band_memory: Arc<BandMemory>,
+    port: Arc<RigPort>,
 ) -> TransceiverResource {
     let rig_configuration = config.clone();
     let auto_power = config.transceiver.auto_power;
@@ -347,8 +360,15 @@ pub(crate) fn rig_resource(
     OnDemand::with_stop(
         "Transceiver",
         move || {
-            TransceiverManager::new(rig_configuration.clone(), rig_band_memory.clone())
-                .map_err(|e| anyhow!(e.message))
+            let port = port.take(PORT_WAIT).ok_or_else(|| {
+                anyhow!("the rig is not ready: its connection is still in use by the agent")
+            })?;
+            TransceiverManager::new(
+                rig_configuration.clone(),
+                rig_band_memory.clone(),
+                Some(port),
+            )
+            .map_err(|e| anyhow!(e.message))
         },
         move |manager: &Arc<TransceiverManager>| {
             manager.close_transmitter("the connection is closed", RELEASE_WAIT);
@@ -369,24 +389,23 @@ pub(crate) fn rig_resource(
     )
 }
 
-/// Releases a rig that the last run of the agent left on the air. The clients come after it: both would open the
-/// same port. Gives the signal that came meanwhile, if any.
-async fn release_the_rig_of_the_last_run(
-    config: &Configuration,
+/// Waits for the first attempt to release a rig that the last run left on the air, `wait` at most: the attempts go on
+/// afterwards, with the agent reachable. Gives the signal that came meanwhile, if any.
+async fn wait_for_the_first_release(
+    recovery: &Recovery,
+    wait: Duration,
     signal: impl Future<Output = &'static str>,
 ) -> Option<&'static str> {
-    let config = config.clone();
-    let mut release = tokio::task::spawn_blocking(move || release_after_a_crash(&config));
     tokio::select! {
-        released = &mut release => {
-            if let Err(error) = released {
-                error!("The release of a rig left on the air failed: {error}");
+        done = tokio::time::timeout(wait, recovery.first_attempt()) => {
+            if done.is_err() {
+                error!("The rig may still be on the air: it does not answer after {wait:?}. The agent starts anyway");
             }
             None
         }
         name = signal => {
             // The marker stays if it is not done by then
-            let _ = tokio::time::timeout(STOP_RELEASE_WAIT, release).await;
+            let _ = tokio::time::timeout(STOP_RELEASE_WAIT, recovery.first_attempt()).await;
             Some(name)
         }
     }
@@ -421,11 +440,15 @@ async fn run_until_stopped(
 
 async fn start_server(config: Configuration, band_memory: Arc<BandMemory>) -> Stop {
     let mut signal = std::pin::pin!(stop_signal());
-    if let Some(name) = release_the_rig_of_the_last_run(&config, &mut signal).await {
+    let port = Arc::new(RigPort::default());
+    // Goes on until the agent stops
+    let recovery = Recovery::start(&config, port.clone());
+    let stop = wait_for_the_first_release(&recovery, FIRST_RELEASE_WAIT, &mut signal).await;
+    if let Some(name) = stop {
         return Stop::Signal(name);
     }
 
-    let (audio, transceiver) = on_demand_resources(&config, band_memory);
+    let (audio, transceiver) = on_demand_resources(&config, band_memory, port);
     let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
         audio,
         transceiver.clone(),
@@ -468,7 +491,23 @@ mod tests {
 
 #[cfg(test)]
 mod exit_status_tests {
-    use super::{irrecoverable_exit_status, IrrecoverableError};
+    use super::{irrecoverable_exit_status, IrrecoverableError, EXIT_STATUS_RIG_STUCK};
+
+    #[test]
+    fn systemd_starts_the_agent_again_after_a_call_to_the_rig_that_never_returns() {
+        let unit = include_str!("../../package/systemd/qsp-agent.service");
+        let value = |key: &str| {
+            let mut values = unit.lines().filter_map(|line| line.strip_prefix(key));
+            values.next().expect(key).to_string()
+        };
+        assert_eq!(value("Restart="), "on-failure");
+        // on-failure: any status but 0 and those listed here
+        assert_ne!(EXIT_STATUS_RIG_STUCK, 0);
+        assert!(value("RestartPreventExitStatus=")
+            .split_whitespace()
+            .all(|status| status != EXIT_STATUS_RIG_STUCK.to_string()));
+        assert!(!unit.contains("SuccessExitStatus="));
+    }
 
     #[test]
     fn an_irrecoverable_error_gives_the_status_that_systemd_does_not_restart() {
@@ -485,8 +524,9 @@ mod exit_status_tests {
 #[cfg(test)]
 mod resources_tests {
     use super::{
-        on_demand_resources, release_the_rig_of_the_last_run, rig_resource, run_until_stopped, Arc,
-        BandMemory, Duration, IrrecoverableError, Stop, TransceiverManager, TransceiverResource,
+        on_demand_resources, rig_resource, run_until_stopped, wait_for_the_first_release, Arc,
+        BandMemory, Duration, IrrecoverableError, Recovery, Stop, TransceiverManager,
+        TransceiverResource, FIRST_RELEASE_WAIT,
     };
     use crate::configuration::Configuration;
     use crate::hardware::transceiver::transmit::{Activity, TransmitEnd};
@@ -518,6 +558,7 @@ mod resources_tests {
         let (audio, transceiver) = on_demand_resources(
             &configuration("model = 1\nidleDelaySeconds = 0"),
             Arc::new(BandMemory::in_memory()),
+            Arc::default(),
         );
         assert!(!audio.is_open() && !transceiver.is_open());
 
@@ -548,6 +589,7 @@ mod resources_tests {
             &configuration,
             Duration::ZERO,
             Arc::new(BandMemory::in_memory()),
+            Arc::default(),
         );
         let lease = transceiver.acquire().expect("the dummy rig opens");
         let manager: Arc<TransceiverManager> = (*lease).clone();
@@ -607,17 +649,33 @@ mod resources_tests {
     }
 
     #[tokio::test]
-    async fn the_start_releases_the_rig_of_the_last_run() {
+    async fn a_marker_left_by_a_crash_releases_the_rig_at_the_start() {
         let _guard = hamlib_test_guard().await;
         let state = TemporaryState::new();
         std::fs::write(state.marker(), "transmit").unwrap();
         let mut configuration = configuration("model = 1");
         configuration.state_directory = Some(state.path().to_path_buf());
 
-        let signal = release_the_rig_of_the_last_run(&configuration, std::future::pending()).await;
+        let recovery = Recovery::start(&configuration, Arc::default());
+        let signal =
+            wait_for_the_first_release(&recovery, FIRST_RELEASE_WAIT, std::future::pending()).await;
 
         assert_eq!(signal, None);
         assert!(!state.marker().exists());
+    }
+
+    #[tokio::test]
+    async fn the_marker_stays_when_the_rig_does_not_open_at_the_start() {
+        let _guard = hamlib_test_guard().await;
+        let state = TemporaryState::new();
+        std::fs::write(state.marker(), "transmit").unwrap();
+        let mut configuration = configuration("model = 99999");
+        configuration.state_directory = Some(state.path().to_path_buf());
+
+        let recovery = Recovery::start(&configuration, Arc::default());
+        recovery.first_attempt().await;
+
+        assert!(state.marker().exists());
     }
 
     #[tokio::test]
@@ -625,6 +683,7 @@ mod resources_tests {
         let (_, transceiver) = on_demand_resources(
             &configuration("model = 99999"),
             Arc::new(BandMemory::in_memory()),
+            Arc::default(),
         );
         assert!(transceiver.acquire().is_err());
     }

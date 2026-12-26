@@ -1,10 +1,12 @@
 //! On the dummy rig of hamlib only. The keying of the rig goes through `TestKeying`, which logs it and makes it fail.
 
+use super::super::super::band::BandMemory;
+use super::test_rig::{configuration, script, Order, Script, TestKeying};
 use super::*;
 use crate::hardware::transceiver::transceiver_state::TransceiverBand;
 use crate::webrtc::session_tests::{hamlib_test_guard, TemporaryState};
 use hamlib::rig::{RigLevel, RigPower};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -13,157 +15,16 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const LONG: Duration = Duration::from_secs(600);
 const FOR_EVER: u32 = u32::MAX;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Order {
-    PttOn,
-    PttOff,
-    Tune,
-    TunerOff,
-}
-
-/// An order as the rig got it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Logged {
-    order: Order,
-    marker: bool,
-    power: Option<RigPower>,
-}
-
-/// What the test makes the rig do.
-struct Script {
-    marker: PathBuf,
-    log: Mutex<Vec<Logged>>,
-    /// The orders to transmit or to tune wait for a message here, if any.
-    gate: Mutex<Option<mpsc::Receiver<()>>>,
-    refuse_start: AtomicBool,
-    ptt_off_failures: AtomicU32,
-    ptt_off_panics: AtomicU32,
-    tuner_status: AtomicI32,
-}
-
-impl Script {
-    fn log(&self, rig: &Rig, order: Order) {
-        self.log.lock().unwrap().push(Logged {
-            order,
-            marker: self.marker.exists(),
-            power: rig.get_power().ok(),
-        });
-    }
-
-    fn orders(&self) -> Vec<Order> {
-        self.log.lock().unwrap().iter().map(|l| l.order).collect()
-    }
-
-    fn count(&self, order: Order) -> usize {
-        self.orders().iter().filter(|o| **o == order).count()
-    }
-
-    /// The next order to transmit or to tune blocks until the sender is used or dropped.
-    fn block_the_start(&self) -> mpsc::Sender<()> {
-        let (sender, receiver) = mpsc::channel();
-        *self.gate.lock().unwrap() = Some(receiver);
-        sender
-    }
-
-    fn start(&self) -> Result<(), String> {
-        let gate = self.gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            let _ = gate.recv_timeout(TIMEOUT);
-        }
-        match self.refuse_start.load(Ordering::SeqCst) {
-            true => Err("refused".to_string()),
-            false => Ok(()),
-        }
-    }
-}
-
-/// One less of these, if there is any. Only called with the rig locked.
-fn take_one(count: &AtomicU32) -> bool {
-    match count.load(Ordering::SeqCst) {
-        0 => false,
-        FOR_EVER => true,
-        n => {
-            count.store(n - 1, Ordering::SeqCst);
-            true
-        }
-    }
-}
-
-struct TestKeying(Arc<Script>);
-
-impl Keying for TestKeying {
-    fn set_ptt(&self, rig: &Rig, on: bool) -> Result<(), String> {
-        self.0
-            .log(rig, if on { Order::PttOn } else { Order::PttOff });
-        if on {
-            self.0.start()?;
-        } else {
-            if take_one(&self.0.ptt_off_panics) {
-                panic!("asked by the test");
-            }
-            if take_one(&self.0.ptt_off_failures) {
-                return Err("busy".to_string());
-            }
-        }
-        Hamlib.set_ptt(rig, on)
-    }
-
-    fn start_tuning(&self, rig: &Rig) -> Result<(), String> {
-        self.0.log(rig, Order::Tune);
-        self.0.start()?;
-        Hamlib.start_tuning(rig)
-    }
-
-    fn tuner_off(&self, rig: &Rig) -> Result<(), String> {
-        self.0.log(rig, Order::TunerOff);
-        Hamlib.tuner_off(rig)
-    }
-
-    fn tuner_status(&self, _: &Rig) -> Result<i32, String> {
-        Ok(self.0.tuner_status.load(Ordering::SeqCst))
-    }
-}
-
-fn script(state: &TemporaryState) -> Arc<Script> {
-    Arc::new(Script {
-        marker: state.marker(),
-        log: Mutex::new(Vec::new()),
-        gate: Mutex::new(None),
-        refuse_start: AtomicBool::new(false),
-        ptt_off_failures: AtomicU32::new(0),
-        ptt_off_panics: AtomicU32::new(0),
-        tuner_status: AtomicI32::new(TUNER_TUNING),
-    })
-}
-
 fn setup(script: &Arc<Script>, time_limit: Duration) -> TransmitSetup {
     TransmitSetup {
         time_limit,
         tune_call_patience: Duration::from_millis(100),
         keying: Box::new(TestKeying(script.clone())),
+        supervision: Supervision {
+            give_up: Box::new(|| panic!("a test does not wait that long")),
+            ..Supervision::default()
+        },
     }
-}
-
-/// A rig that is not polled during a test.
-fn configuration(state: &std::path::Path, model: u32) -> Configuration {
-    toml::from_str(&format!(
-        r#"
-        name = "test agent"
-        description = "transmit test"
-        stateDirectory = "{}"
-
-        [signaling_server]
-        serverUrl = "http://localhost:1"
-        agentId = "test"
-        agentSecret = "test"
-
-        [transceiver]
-        model = {model}
-        statePollingInterval = 3600000
-        "#,
-        state.display()
-    ))
-    .unwrap()
 }
 
 fn open(
@@ -173,8 +34,9 @@ fn open(
 ) -> Arc<TransceiverManager> {
     TransceiverManager::open(
         configuration(state.path(), 1),
-        Arc::new(BandMemory::in_memory()),
+        script.band_memory.clone(),
         setup(script, time_limit),
+        None,
     )
     .expect("the dummy rig opens")
 }
@@ -387,6 +249,61 @@ async fn nobody_starts_while_the_rig_is_being_powered_off() {
 }
 
 #[tokio::test]
+async fn a_power_off_refuses_the_starts_until_the_rig_is_off() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig();
+    // Nobody is on the air: the power off waits for the rig only
+    let rig = manager.rig();
+    let powering_off = {
+        let manager = manager.clone();
+        thread::spawn(move || manager.set_power(RigPower::Off).map_err(|e| e.message))
+    };
+    wait_until("the starts refused", || {
+        manager.transmitter.shared.lock().power_offs == 1
+    });
+
+    // Whoever gets the rig before the power off
+    let late = manager.transmitter.begin(Uuid::new_v4());
+    assert_eq!(
+        manager.transmitter.accept(&late, Activity::Transmit),
+        Err(TransmitEnd::RigOff)
+    );
+    drop((late, rig));
+
+    assert_eq!(powering_off.join().unwrap(), Ok(()));
+    assert_eq!(manager.transmitter.shared.lock().power_offs, 0);
+    assert!(manager.is_off() && script.orders().is_empty());
+}
+
+#[tokio::test]
+async fn a_release_is_tried_again_as_soon_as_the_rig_is_on() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig();
+    script.ptt_off_failures.store(FOR_EVER, Ordering::SeqCst);
+    manager
+        .transmit(Uuid::new_v4(), Activity::Transmit)
+        .unwrap();
+    manager.set_power(RigPower::Off).unwrap();
+    // Off, the rig is asked less often
+    let next_try_in = |manager: &TransceiverManager| {
+        let state = manager.transmitter.shared.lock();
+        state
+            .release_retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    };
+    wait_until("a slow retry", || {
+        next_try_in(&manager) > Some(Duration::from_secs(4))
+    });
+    script.ptt_off_failures.store(0, Ordering::SeqCst);
+
+    let before = Instant::now();
+    manager.set_power(RigPower::On).unwrap();
+    wait_released(&manager);
+
+    assert!(before.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
 async fn closing_the_rig_releases_it_first() {
     let _guard = hamlib_test_guard().await;
     let (manager, script, state) = rig();
@@ -488,6 +405,33 @@ async fn a_change_of_frequency_that_waits_for_the_rig_is_refused_once_on_the_air
     assert_eq!(answer.recv_timeout(TIMEOUT), Ok(Ok(())));
     changing.join().unwrap();
     assert_eq!(manager.rig().get_freq(0).unwrap() as u64, before);
+}
+
+#[tokio::test]
+async fn a_change_already_waiting_for_the_rig_is_refused_when_a_start_gets_it_first() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _, _state) = rig();
+    let client = Uuid::new_v4();
+    let rig = manager.rig();
+    let before = rig.get_mode_and_width(0).unwrap();
+    let changing = {
+        let manager = manager.clone();
+        thread::spawn(move || manager.set_mode(0, TransceiverMode::Cw).is_err())
+    };
+    // Past the first check, it waits for the rig: nothing shows it, so it is given time
+    thread::sleep(Duration::from_millis(200));
+    assert!(!changing.is_finished());
+    let start = manager.transmitter.begin(client);
+    manager
+        .transmitter
+        .accept(&start, Activity::Transmit)
+        .unwrap();
+    drop((start, rig));
+
+    assert!(changing.join().unwrap(), "changed on the air");
+    assert_eq!(manager.rig().get_mode_and_width(0).unwrap(), before);
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_released(&manager);
 }
 
 #[tokio::test]
@@ -630,6 +574,7 @@ async fn a_marker_that_cannot_be_written_does_not_prevent_from_transmitting() {
         configuration(&state.path().join("missing"), 1),
         Arc::new(BandMemory::in_memory()),
         setup(&script, LONG),
+        None,
     )
     .unwrap();
     let client = Uuid::new_v4();
@@ -641,43 +586,20 @@ async fn a_marker_that_cannot_be_written_does_not_prevent_from_transmitting() {
 }
 
 #[tokio::test]
-async fn a_marker_left_by_a_crash_releases_the_rig_at_the_start() {
+async fn an_opening_releases_a_rig_left_on_the_air_before_it_reads_anything() {
     let _guard = hamlib_test_guard().await;
     let state = TemporaryState::new();
     fs::write(state.marker(), "").unwrap();
-    let mut configuration = configuration(state.path(), 1);
-    let port = &mut configuration.transceiver.port;
-    port.insert(AUTO_POWER_ON.to_string(), "1".to_string());
-    // The tuner is switched off only while it tunes
-    let expected: [(i32, &[Order]); 2] = [
-        (TUNER_TUNING, &[Order::TunerOff, Order::PttOff]),
-        (1, &[Order::PttOff]),
-    ];
-    for (status, orders) in expected {
-        let script = script(&state);
-        script.tuner_status.store(status, Ordering::SeqCst);
-        fs::write(state.marker(), "").unwrap();
+    let script = script(&state);
+    script.tuner_status.store(1, Ordering::SeqCst);
 
-        release_after_a_crash_with(&configuration, setup(&script, LONG));
+    let manager = open(&state, &script, LONG);
 
-        assert_eq!(script.orders(), orders);
-        assert!(!state.marker().exists());
-
-        // Nothing is opened without the marker
-        release_after_a_crash_with(&configuration, setup(&script, LONG));
-        assert_eq!(script.orders(), orders);
-    }
-}
-
-#[tokio::test]
-async fn the_marker_stays_when_the_rig_does_not_open_at_the_start() {
-    let _guard = hamlib_test_guard().await;
-    let state = TemporaryState::new();
-    fs::write(state.marker(), "").unwrap();
-
-    release_after_a_crash(&configuration(state.path(), 99_999));
-
-    assert!(state.marker().exists());
+    assert_eq!(script.orders(), [Order::PttOff]);
+    assert!(!script.log.lock().unwrap()[0].state_read);
+    assert!(!state.marker().exists() && !manager.transmitter.on_the_air());
+    // The state was read since
+    assert!(script.band_memory.recall(TransceiverBand::Band2m).is_some());
 }
 
 #[tokio::test]
@@ -921,6 +843,147 @@ async fn a_tuning_is_confirmed_before_the_end_of_a_call_that_lasts() {
             (None, Some(client), Some(TransmitEnd::Released))
         ]
     );
+}
+
+#[tokio::test]
+async fn a_client_silent_during_a_tune_call_that_lasts_is_cut_after_the_keep_alive() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig();
+    let client = Uuid::new_v4();
+    let go = script.block_the_start();
+    let answer = transmit_aside(&manager, client, Activity::Tune);
+
+    wait_until("the release due", || {
+        manager.transmitter.shared.lock().release_due()
+    });
+    let end = manager.transmitter.shared.lock().arbiter.release_pending();
+    assert_eq!(end, Some(TransmitEnd::KeepAliveLost));
+    go.send(()).unwrap();
+
+    assert_eq!(
+        answer.recv_timeout(TIMEOUT),
+        Ok(Err(TransmitEnd::KeepAliveLost))
+    );
+    wait_released(&manager);
+}
+
+/// A rig whose releases without an answer are given up after 300 ms, and whether it was.
+fn impatient_rig() -> (
+    Arc<TransceiverManager>,
+    Arc<Script>,
+    TemporaryState,
+    Arc<AtomicBool>,
+) {
+    let state = TemporaryState::new();
+    let script = script(&state);
+    let given_up = Arc::new(AtomicBool::new(false));
+    let told = given_up.clone();
+    let mut setup = setup(&script, LONG);
+    setup.supervision = Supervision {
+        log_after: Duration::from_millis(50),
+        log_every: Duration::from_millis(100),
+        give_up_after: Duration::from_millis(300),
+        give_up: Box::new(move || told.store(true, Ordering::SeqCst)),
+    };
+    let manager = TransceiverManager::open(
+        configuration(state.path(), 1),
+        script.band_memory.clone(),
+        setup,
+        None,
+    )
+    .unwrap();
+    (manager, script, state, given_up)
+}
+
+#[tokio::test]
+async fn the_agent_gives_up_when_a_call_to_the_rig_never_returns_and_keeps_the_marker() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, state, given_up) = impatient_rig();
+    let client = Uuid::new_v4();
+    manager.transmit(client, Activity::Transmit).unwrap();
+
+    // The call that never returns. The client goes silent: the limits are checked without the rig
+    let rig = manager.rig();
+    let before = Instant::now();
+    wait_until("given up", || given_up.load(Ordering::SeqCst));
+
+    assert!(before.elapsed() >= Duration::from_millis(300));
+    assert_eq!(script.orders(), [Order::PttOn]);
+    assert!(state.marker().exists());
+    drop(rig);
+    wait_released(&manager);
+}
+
+#[tokio::test]
+async fn the_agent_gives_up_when_the_order_to_transmit_or_the_release_never_returns() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state, given_up) = impatient_rig();
+    let client = Uuid::new_v4();
+    let go = script.block_the_start();
+    let answer = transmit_aside(&manager, client, Activity::Transmit);
+    wait_until("the PTT order", || script.count(Order::PttOn) == 1);
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_until("given up", || given_up.load(Ordering::SeqCst));
+    go.send(()).unwrap();
+    assert!(answer.recv_timeout(TIMEOUT).unwrap().is_err());
+    wait_released(&manager);
+}
+
+#[tokio::test]
+async fn the_agent_never_gives_up_a_rig_that_answers() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state, given_up) = impatient_rig();
+    let client = Uuid::new_v4();
+    // On the air without any release due
+    manager.transmit(client, Activity::Transmit).unwrap();
+    thread::sleep(Duration::from_millis(400));
+    assert!(!given_up.load(Ordering::SeqCst));
+
+    script.ptt_off_failures.store(FOR_EVER, Ordering::SeqCst);
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_until("many refusals", || script.count(Order::PttOff) >= 5);
+
+    assert!(!given_up.load(Ordering::SeqCst));
+    script.ptt_off_failures.store(0, Ordering::SeqCst);
+    wait_released(&manager);
+}
+
+#[tokio::test]
+async fn a_release_without_an_answer_is_logged_then_given_up() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _, _state) = rig();
+    let limits = Supervision::default();
+    let start = Instant::now();
+    let secs = Duration::from_secs;
+    let mut state = manager.transmitter.shared.lock();
+    assert_eq!(state.unanswered(start, &limits), None);
+    state.left_on_the_air = true;
+
+    let told = |state: &mut State, from: u64| {
+        (0..=15)
+            .map(|s| state.unanswered(start + secs(from + s), &limits))
+            .enumerate()
+            .filter_map(|(s, told)| told.map(|told| (s, told)))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        (1, Unanswered::Log(secs(1))),
+        (11, Unanswered::Log(secs(11))),
+        (15, Unanswered::GiveUp(secs(15))),
+    ];
+    assert_eq!(told(&mut state, 0), expected);
+    // A refusal is an answer, and a rig that is off is asked again after 5 s
+    state.release_failed(start + secs(15), RELEASE_RETRY_WHEN_OFF);
+    assert_eq!(
+        state.unanswered(start + secs(34), &limits).map(|_| ()),
+        Some(())
+    );
+    assert!(matches!(
+        state.unanswered(start + secs(35), &limits),
+        Some(Unanswered::GiveUp(_))
+    ));
+    state.released();
+    assert_eq!(state.unanswered(start + secs(99), &limits), None);
 }
 
 #[tokio::test]

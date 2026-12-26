@@ -796,10 +796,24 @@ unsafe fn with_power_on(
 /// The configuration that makes hamlib read the changes the rig sends by itself.
 const ASYNC_DATA: &str = "async";
 
+/// Opens the rig, freed when it does not open: it may be tried every few seconds.
 unsafe fn rig_open_with<'a>(
     rig: *mut hamlib_raw::RIG,
     config: HashMap<String, String>,
 ) -> Result<Rig, HamLibError<'a>> {
+    unsafe {
+        let opened = configure_and_open(rig, config);
+        if opened.is_err() && !rig.is_null() {
+            hamlib_raw::rig_cleanup(rig);
+        }
+        opened.map(|()| Rig::new(rig))
+    }
+}
+
+unsafe fn configure_and_open<'a>(
+    rig: *mut hamlib_raw::RIG,
+    config: HashMap<String, String>,
+) -> Result<(), HamLibError<'a>> {
     unsafe {
         for (key, value) in config {
             let token = rig_token_lookup(rig, &key)?;
@@ -808,7 +822,7 @@ unsafe fn rig_open_with<'a>(
 
         let open_result = hamlib_raw::rig_open(rig) as u32;
         if open_result == rig_errcode_e_RIG_OK {
-            return Ok(Rig::new(rig));
+            return Ok(());
         }
         Err(HamLibError::from_hamlib_error_code(open_result))
     }

@@ -43,9 +43,11 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use tracing::{debug, error, info, trace, warn};
 
+mod recovery;
 mod transmitter;
 
-pub use transmitter::{release_after_a_crash, RELEASE_WAIT};
+pub use recovery::{PortUse, Recovery, RigPort, PORT_WAIT};
+pub use transmitter::RELEASE_WAIT;
 use transmitter::{TransmitSetup, Transmitter};
 
 /// The levels are read once every this many state updates: each one is a request to the rig, and they move
@@ -159,25 +161,29 @@ thread_local! {
 }
 
 /// The rig, closed off the async runtime: closing a rig that may be on the air releases it first, with pauses.
-struct OpenRig(ManuallyDrop<Rig>);
+struct OpenRig {
+    rig: ManuallyDrop<Rig>,
+    /// Freed once the rig is closed: the next opening waits for it.
+    _port: Option<PortUse>,
+}
 
 impl Deref for OpenRig {
     type Target = Rig;
     fn deref(&self) -> &Rig {
-        &self.0
+        &self.rig
     }
 }
 
 impl DerefMut for OpenRig {
     fn deref_mut(&mut self) -> &mut Rig {
-        &mut self.0
+        &mut self.rig
     }
 }
 
 impl Drop for OpenRig {
     fn drop(&mut self) {
         // SAFETY: the rig is dropped here only, and not used after it
-        off_the_runtime(|| unsafe { ManuallyDrop::drop(&mut self.0) });
+        off_the_runtime(|| unsafe { ManuallyDrop::drop(&mut self.rig) });
     }
 }
 
@@ -201,6 +207,27 @@ impl Drop for RigCall<'_> {
     fn drop(&mut self) {
         CALLING_HAMLIB.with(|calling| calling.set(false));
     }
+}
+
+/// Hamlib logs with the agent, from this level. It is the same for the whole process.
+fn set_up_hamlib_logs(level: ConfigHamlibDebugLevel) {
+    Hamlib::rig_set_debug_callback(Some(Box::new(
+        |level: RigDebugLevel, message: &str| match level {
+            RigDebugLevel::None => trace!("hamlib: {}", message.trim_end()),
+            RigDebugLevel::Bug | RigDebugLevel::Err => {
+                error!("hamlib: {}", message.trim_end())
+            }
+            RigDebugLevel::Warn => warn!("hamlib: {}", message.trim_end()),
+            RigDebugLevel::Verbose => info!("hamlib: {}", message.trim_end()),
+            RigDebugLevel::Trace | RigDebugLevel::Cache => {
+                debug!("hamlib: {}", message.trim_end())
+            }
+            RigDebugLevel::Unknown(_) => debug!("hamlib: {}", message.trim_end()),
+        },
+    )));
+
+    debug!("Hamlib debug level: {}", level);
+    Hamlib::rig_set_debug(level.into());
 }
 
 pub struct TransceiverManager {
@@ -240,39 +267,25 @@ pub struct TransceiverManager {
 }
 
 impl TransceiverManager {
+    /// Opens the rig. `port` is freed once the rig is closed.
     pub fn new(
         configuration: Configuration,
         band_memory: Arc<BandMemory>,
+        port: Option<PortUse>,
     ) -> Result<Arc<TransceiverManager>, IOError> {
         let setup = TransmitSetup::from(&configuration);
-        Self::open(configuration, band_memory, setup)
+        Self::open(configuration, band_memory, setup, port)
     }
 
     fn open(
         configuration: Configuration,
         band_memory: Arc<BandMemory>,
         transmit: TransmitSetup,
+        port_use: Option<PortUse>,
     ) -> Result<Arc<TransceiverManager>, IOError> {
         debug!("Hamlib init");
         let mut hamlib = Hamlib::new();
-        Hamlib::rig_set_debug_callback(Some(Box::new(|level: RigDebugLevel, message: &str| {
-            match level {
-                RigDebugLevel::None => trace!("hamlib: {}", message.trim_end()),
-                RigDebugLevel::Bug | RigDebugLevel::Err => {
-                    error!("hamlib: {}", message.trim_end())
-                }
-                RigDebugLevel::Warn => warn!("hamlib: {}", message.trim_end()),
-                RigDebugLevel::Verbose => info!("hamlib: {}", message.trim_end()),
-                RigDebugLevel::Trace | RigDebugLevel::Cache => {
-                    debug!("hamlib: {}", message.trim_end())
-                }
-                RigDebugLevel::Unknown(_) => debug!("hamlib: {}", message.trim_end()),
-            }
-        })));
-
-        let level = configuration.transceiver.hamlib_debug_level;
-        debug!("Hamlib debug level: {}", level);
-        Hamlib::rig_set_debug(level.into());
+        set_up_hamlib_logs(configuration.transceiver.hamlib_debug_level);
 
         let force_polling = configuration.transceiver.force_polling;
         let sync_time = configuration.transceiver.sync_time;
@@ -298,7 +311,10 @@ impl TransceiverManager {
         let caps = without_transmit_settings(caps);
 
         let manager = Arc::new(TransceiverManager {
-            rig: Mutex::new(OpenRig(ManuallyDrop::new(rig))),
+            rig: Mutex::new(OpenRig {
+                rig: ManuallyDrop::new(rig),
+                _port: port_use,
+            }),
             transmitter,
             state: Mutex::new(TransceiverState {
                 main_vfo_freq: 0,
@@ -328,7 +344,8 @@ impl TransceiverManager {
             band_control: configuration.transceiver.band_control,
             band_memory,
         });
-        // Before anything else: a rig left on the air is released, and the thread that cuts runs
+        // Before anything else: a rig left on the air is released, and the threads that watch the cuts run
+        manager.start_supervising()?;
         manager.release_a_rig_left_on_the_air();
         manager.start_watching()?;
 
@@ -927,9 +944,7 @@ impl TransceiverManager {
             }
         }
 
-        self.rig
-            .lock()
-            .unwrap()
+        self.rig()
             .set_level(vfo_id, level, value)
             .map_err(|e| IOError {
                 message: e.message.to_string(),
@@ -1062,9 +1077,7 @@ impl TransceiverManager {
             });
         }
 
-        self.rig
-            .lock()
-            .unwrap()
+        self.rig()
             .set_function(vfo_id, function, enabled)
             .map_err(|e| IOError {
                 message: e.message.to_string(),

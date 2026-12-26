@@ -36,10 +36,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //!   locked, so that nobody goes on the air between the check and the call.
 //! - The marker is written and removed with the rig locked.
 //! - An update tells the state read with the receivers locked: the last one sent is never older than the state.
+//!
+//! # A cut that does not reach the rig
+//!
+//! A call to hamlib that never returns keeps the rig locked, and the thread that cuts waits. Another thread, which
+//! only takes the state of the transmitter, checks the limits too, logs a release that gets no answer, and ends the
+//! process after `RELEASE_GIVE_UP_AFTER`: systemd starts the agent again and the marker releases the rig. A rig that
+//! answers and refuses is not concerned: it is asked again.
 
 use super::{IOError, RigCall, TransceiverManager};
 use crate::configuration::Configuration;
-use crate::hardware::transceiver::band::{mode_offered_at, BandMemory};
+use crate::hardware::transceiver::band::mode_offered_at;
 use crate::hardware::transceiver::transceiver_state::{
     TransceiverMode, TransceiverParameter, TransceiverStateMessage, TransceiverSubsystem,
 };
@@ -61,12 +68,18 @@ use uuid::Uuid;
 pub const RELEASE_WAIT: Duration = Duration::from_secs(2);
 /// The limits are checked this often while a client is on the air.
 const CHECK_EVERY: Duration = Duration::from_millis(100);
+/// The releases without an answer are looked at this often.
+const SUPERVISE_EVERY: Duration = Duration::from_millis(50);
 /// A release the rig did not take is tried again after this long...
-const RELEASE_RETRY: Duration = Duration::from_millis(200);
+pub(super) const RELEASE_RETRY: Duration = Duration::from_millis(200);
 /// ...or this long when the rig is known to be off: each try waits for its timeout with the rig locked.
 const RELEASE_RETRY_WHEN_OFF: Duration = Duration::from_secs(5);
 /// After the first one, the failures of a release are logged this often.
 const RELEASE_LOG_EVERY: Duration = Duration::from_secs(10);
+/// A release that has no answer from the rig is logged after this long, then every `RELEASE_LOG_EVERY`...
+const RELEASE_UNANSWERED_AFTER: Duration = Duration::from_secs(1);
+/// ...and the process ends after this long.
+const RELEASE_GIVE_UP_AFTER: Duration = Duration::from_secs(15);
 /// The tuner is asked this often whether it still tunes.
 const TUNER_READ_EVERY: Duration = Duration::from_millis(500);
 /// The status of a tuner that tunes.
@@ -100,10 +113,41 @@ struct Hamlib;
 
 impl Keying for Hamlib {}
 
+pub(super) fn keying_of_hamlib() -> Box<dyn Keying> {
+    Box::new(Hamlib)
+}
+
+/// What is done with a release the rig does not answer.
+pub(super) struct Supervision {
+    pub log_after: Duration,
+    pub log_every: Duration,
+    pub give_up_after: Duration,
+    /// Ends the process, except in the tests.
+    pub give_up: Box<dyn Fn() + Send>,
+}
+
+impl Default for Supervision {
+    fn default() -> Self {
+        Self {
+            log_after: RELEASE_UNANSWERED_AFTER,
+            log_every: RELEASE_LOG_EVERY,
+            give_up_after: RELEASE_GIVE_UP_AFTER,
+            give_up: Box::new(end_the_process),
+        }
+    }
+}
+
+/// At once: the handlers of a normal exit could wait for the thread that is stuck.
+fn end_the_process() {
+    // SAFETY: _exit only ends the process
+    unsafe { nix::libc::_exit(i32::from(crate::EXIT_STATUS_RIG_STUCK)) }
+}
+
 pub(super) struct TransmitSetup {
     pub time_limit: Duration,
     pub tune_call_patience: Duration,
     pub keying: Box<dyn Keying>,
+    pub supervision: Supervision,
 }
 
 impl From<&Configuration> for TransmitSetup {
@@ -111,15 +155,16 @@ impl From<&Configuration> for TransmitSetup {
         Self {
             time_limit: Duration::from_secs(configuration.transceiver.transmit_time_limit_seconds),
             tune_call_patience: TUNE_CALL_PATIENCE,
-            keying: Box::new(Hamlib),
+            keying: keying_of_hamlib(),
+            supervision: Supervision::default(),
         }
     }
 }
 
 /// What the rig can do, read before the caps lose the transmit settings.
 #[derive(Clone, Copy)]
-struct Abilities {
-    ptt: bool,
+pub(super) struct Abilities {
+    pub ptt: bool,
     tune: bool,
     tuner_settable: bool,
     tuner_readable: bool,
@@ -142,9 +187,18 @@ impl From<&RigCaps> for Abilities {
 }
 
 /// The file that exists while the rig may be on the air: it outlives a crash of the agent.
-struct Marker(PathBuf);
+pub(super) struct Marker(PathBuf);
 
 impl Marker {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    /// Without a log, for who asks again and again.
+    pub fn is_there(&self) -> bool {
+        matches!(self.0.try_exists(), Ok(true))
+    }
+
     fn exists(&self) -> bool {
         self.0.try_exists().unwrap_or_else(|error| {
             warn!(
@@ -165,13 +219,17 @@ impl Marker {
         }
     }
 
-    fn remove(&self) {
+    /// Tells whether it is gone.
+    pub fn remove(&self) -> bool {
         match fs::remove_file(&self.0) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => error!(
-                "Failed to remove '{}', the rig is released again at its next opening: {error}",
-                self.0.display()
-            ),
-            _ => {}
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                error!(
+                    "Failed to remove '{}', the rig is released again at its next opening: {error}",
+                    self.0.display()
+                );
+                false
+            }
+            _ => true,
         }
     }
 }
@@ -208,9 +266,40 @@ struct State {
     release_retry_at: Option<Instant>,
     release_failures: u32,
     release_logged_at: Option<Instant>,
+    /// Since when the rig has not answered a release that is due. After a refusal, from the next try on.
+    unanswered_since: Option<Instant>,
+    unanswered_logged_at: Option<Instant>,
+}
+
+/// What to do about a release the rig does not answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Unanswered {
+    Log(Duration),
+    GiveUp(Duration),
 }
 
 impl State {
+    fn unanswered(&mut self, now: Instant, limits: &Supervision) -> Option<Unanswered> {
+        if !self.release_due() {
+            self.unanswered_since = None;
+            self.unanswered_logged_at = None;
+            return None;
+        }
+        let since = *self.unanswered_since.get_or_insert(now);
+        let waited = now.saturating_duration_since(since);
+        if waited >= limits.give_up_after {
+            return Some(Unanswered::GiveUp(waited));
+        }
+        let log = waited >= limits.log_after
+            && self
+                .unanswered_logged_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= limits.log_every);
+        log.then(|| {
+            self.unanswered_logged_at = Some(now);
+            Unanswered::Log(waited)
+        })
+    }
+
     fn may_be_on_the_air(&self) -> bool {
         self.arbiter.active().is_some() || self.left_on_the_air
     }
@@ -223,6 +312,7 @@ impl State {
     fn release_failed(&mut self, now: Instant, retry_after: Duration) -> bool {
         self.release_failures = self.release_failures.saturating_add(1);
         self.release_retry_at = Some(now + retry_after);
+        self.unanswered_since = Some(now + retry_after);
         let log = self
             .release_logged_at
             .is_none_or(|at| now.saturating_duration_since(at) >= RELEASE_LOG_EVERY);
@@ -242,6 +332,8 @@ impl State {
         self.release_retry_at = None;
         self.release_failures = 0;
         self.release_logged_at = None;
+        self.unanswered_since = None;
+        self.unanswered_logged_at = None;
     }
 }
 
@@ -322,6 +414,37 @@ impl Shared {
         }
     }
 
+    /// Watches the releases until the manager is gone, or the rig given up.
+    fn supervise(&self, supervision: &Supervision) {
+        let mut state = self.lock();
+        while !state.ended {
+            let now = Instant::now();
+            // The thread that cuts checks them too, but it may wait for the rig
+            state.arbiter.check(now);
+            match state.unanswered(now, supervision) {
+                Some(unanswered) => {
+                    drop(state);
+                    self.changed.notify_all();
+                    match unanswered {
+                        Unanswered::Log(waited) => error!(
+                            "The rig may still be on the air: a release has waited for {waited:?} behind a call to the rig"
+                        ),
+                        Unanswered::GiveUp(waited) => {
+                            error!("The rig may still be on the air and a call to it does not return, for {waited:?}: the agent ends, to be started again and release the rig");
+                            (supervision.give_up)();
+                            return;
+                        }
+                    }
+                    state = self.lock();
+                }
+                None => {
+                    let watched = state.may_be_on_the_air();
+                    state = self.wait(state, watched.then_some(SUPERVISE_EVERY));
+                }
+            }
+        }
+    }
+
     fn wait_for_the_release(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut state = self.lock();
@@ -343,6 +466,8 @@ pub(super) struct Transmitter {
     keying: Box<dyn Keying>,
     marker: Marker,
     abilities: Abilities,
+    /// Until the thread that supervises takes it.
+    supervision: Mutex<Option<Supervision>>,
 }
 
 /// A start in progress, forgotten when it ends.
@@ -396,13 +521,16 @@ impl Transmitter {
                     release_retry_at: None,
                     release_failures: 0,
                     release_logged_at: None,
+                    unanswered_since: None,
+                    unanswered_logged_at: None,
                 }),
                 changed: Condvar::new(),
                 tune_call_patience: setup.tune_call_patience,
             }),
             keying: setup.keying,
-            marker: Marker(marker),
+            marker: Marker::new(marker),
             abilities: caps.into(),
+            supervision: Mutex::new(Some(setup.supervision)),
         }
     }
 
@@ -563,38 +691,42 @@ impl Transmitter {
             },
         }
     }
+}
 
-    /// Takes the rig off the air. The result of the PTT-off is the only proof: hamlib may answer a reading of the
-    /// PTT from its cache.
-    fn release(&self, rig: &Rig, tuner: TunerRelease) -> Result<(), String> {
-        let status = || match self.abilities.tuner_readable {
-            true => self.keying.tuner_status(rig).ok(),
-            false => None,
-        };
-        let switched_off = match tuner {
-            _ if !self.abilities.tuner_settable => Ok(()),
-            TunerRelease::Leave => Ok(()),
-            TunerRelease::Off => match self.keying.tuner_off(rig) {
-                Err(error) if status().is_none_or(|status| status == TUNER_TUNING) => {
-                    Err(format!("tuner: {error}"))
-                }
-                _ => Ok(()),
-            },
-            TunerRelease::OffIfTuning if status() == Some(TUNER_TUNING) => self
-                .keying
-                .tuner_off(rig)
-                .map_err(|error| format!("tuner: {error}")),
-            TunerRelease::OffIfTuning => Ok(()),
-        };
-        // Whatever the tuner answers
-        self.keying.set_ptt(rig, false)?;
-        switched_off
-    }
+/// Takes the rig off the air. The result of the PTT-off is the only proof: hamlib may answer a reading of the PTT from
+/// its cache.
+pub(super) fn release(
+    keying: &dyn Keying,
+    abilities: Abilities,
+    rig: &Rig,
+    tuner: TunerRelease,
+) -> Result<(), String> {
+    let status = || match abilities.tuner_readable {
+        true => keying.tuner_status(rig).ok(),
+        false => None,
+    };
+    let switched_off = match tuner {
+        _ if !abilities.tuner_settable => Ok(()),
+        TunerRelease::Leave => Ok(()),
+        TunerRelease::Off => match keying.tuner_off(rig) {
+            Err(error) if status().is_none_or(|status| status == TUNER_TUNING) => {
+                Err(format!("tuner: {error}"))
+            }
+            _ => Ok(()),
+        },
+        TunerRelease::OffIfTuning if status() == Some(TUNER_TUNING) => keying
+            .tuner_off(rig)
+            .map_err(|error| format!("tuner: {error}")),
+        TunerRelease::OffIfTuning => Ok(()),
+    };
+    // Whatever the tuner answers
+    keying.set_ptt(rig, false)?;
+    switched_off
 }
 
 /// What a release does with the antenna tuner.
 #[derive(Clone, Copy)]
-enum TunerRelease {
+pub(super) enum TunerRelease {
     /// The client was transmitting, or the tuning is finished: the tuner stays in line.
     Leave,
     /// The tuning is cut.
@@ -785,16 +917,57 @@ impl TransceiverManager {
             })
     }
 
+    /// Ends with the manager only: a panic, wherever it comes from, is followed by another turn.
     fn watch(shared: &Shared, manager: &Weak<Self>) {
-        while let Some(work) = shared.next_work() {
+        let turn = || {
+            let Some(work) = shared.next_work() else {
+                return false;
+            };
             let Some(manager) = manager.upgrade() else {
-                return;
+                return false;
             };
             manager.do_work(work);
+            true
+        };
+        loop {
+            match catch_unwind(AssertUnwindSafe(turn)) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(panic) => {
+                    // Its drop may panic too
+                    std::mem::forget(panic);
+                    thread::sleep(RELEASE_RETRY);
+                }
+            }
         }
     }
 
-    /// Does it even after a panic, which counts as a failure: the thread that cuts never dies before the manager.
+    /// Starts the thread that watches the releases without an answer. It does not hold the manager.
+    pub(super) fn start_supervising(&self) -> Result<(), IOError> {
+        let mut supervision = self
+            .transmitter
+            .supervision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(supervision) = supervision.take() else {
+            return Ok(());
+        };
+        let shared = self.transmitter.shared.clone();
+        thread::Builder::new()
+            .name("transmit-guard".to_string())
+            .spawn(move || {
+                let supervise = || shared.supervise(&supervision);
+                while catch_unwind(AssertUnwindSafe(supervise)).is_err() {
+                    thread::sleep(RELEASE_RETRY);
+                }
+            })
+            .map(|_| ())
+            .map_err(|error| IOError {
+                message: format!("no thread to supervise the transmissions: {error}"),
+            })
+    }
+
+    /// A panic counts as a failure of the release.
     fn do_work(&self, work: Work) {
         let done = catch_unwind(AssertUnwindSafe(|| match work {
             Work::Release => self.cut(),
@@ -822,7 +995,8 @@ impl TransceiverManager {
             };
             (active, state.arbiter.release_pending(), tuner)
         };
-        if let Err(error) = self.transmitter.release(&rig, tuner) {
+        let keying = self.transmitter.keying.as_ref();
+        if let Err(error) = release(keying, self.transmitter.abilities, &rig, tuner) {
             self.release_failed(&error);
             return;
         }
@@ -890,42 +1064,29 @@ impl TransceiverManager {
         }
     }
 
+    /// The rig locked by a call that lasts until the sender is dropped, 5 s at most: a test that blocks the runtime
+    /// fails instead of hanging.
+    #[cfg(test)]
+    pub(crate) fn hold_the_rig(self: &Arc<Self>) -> std::sync::mpsc::Sender<()> {
+        let (held, gate) = std::sync::mpsc::channel::<()>();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let manager = self.clone();
+        thread::spawn(move || {
+            let _rig = manager.rig();
+            locked.send(()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+        });
+        is_locked.recv().unwrap();
+        held
+    }
+
     #[cfg(test)]
     pub(crate) fn ptt(&self) -> bool {
         self.rig().get_ptt(0).unwrap()
     }
 }
 
-/// At the start of the agent: releases the rig when the last run ended while it was on the air. The rig is opened
-/// for it, and never powered on: a rig that is off is off the air. A rig that does not open is released at its
-/// next opening. It blocks as long as the rig does.
-pub fn release_after_a_crash(configuration: &Configuration) {
-    release_after_a_crash_with(configuration, TransmitSetup::from(configuration));
-}
-
-fn release_after_a_crash_with(configuration: &Configuration, setup: TransmitSetup) {
-    let marker = Marker(configuration.transmit_marker_file());
-    if !marker.exists() {
-        return;
-    }
-    warn!("The last run of the agent left the rig on the air: the rig is opened to release it");
-    let mut configuration = configuration.clone();
-    configuration.transceiver.auto_power = false;
-    configuration.transceiver.port.remove(AUTO_POWER_ON);
-    configuration.transceiver.sync_time = false;
-    // Nothing is learnt from this opening
-    let band_memory = Arc::new(BandMemory::in_memory());
-    match TransceiverManager::open(configuration, band_memory, setup) {
-        Ok(manager) => manager.close_transmitter("the connection is closed", RELEASE_WAIT),
-        Err(error) => error!(
-            "The rig may still be on the air: it does not open ({}). It is released first at its next opening",
-            error.message
-        ),
-    }
-}
-
-/// The configuration that makes hamlib power the rig on when it opens it.
-const AUTO_POWER_ON: &str = "auto_power_on";
-
+#[cfg(test)]
+pub(super) mod test_rig;
 #[cfg(test)]
 mod tests;

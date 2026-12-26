@@ -228,7 +228,8 @@ impl BandMemory {
         }
     }
 
-    /// A memory kept nowhere: for the tests, and for an opening that only releases the rig.
+    /// A memory kept nowhere, for the tests.
+    #[cfg(test)]
     pub fn in_memory() -> Self {
         Self {
             path: None,

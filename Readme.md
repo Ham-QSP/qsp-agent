@@ -122,7 +122,7 @@ serial_speed = "115200"
 - `lockFile`: optional lock file path. Default: `qsp-agent.lock`
 - `stateDirectory`: optional folder where the agent keeps what it remembers between two runs, the band memory
   (`band-memory.json`), and the file `transmitting`, which exists only while the rig is on the air: found at the start,
-  after a crash, it makes the agent open the rig and release it. Default: the working directory, `/var/lib/qsp-agent` with the packaged systemd service
+  after a crash, it makes the agent open the rig and release it, again every 5 seconds until the rig confirms. Default: the working directory, `/var/lib/qsp-agent` with the packaged systemd service
 
 #### `[signaling_server]`
 

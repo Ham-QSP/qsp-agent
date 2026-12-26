@@ -110,7 +110,8 @@ impl CommandSession {
             }
             Some(Transceiver(transceiver_message)) if self.hello_done => {
                 if let Some(payload) = transceiver_message.transceiver_message.as_ref() {
-                    self.command_transceiver_received(payload);
+                    // Any of them may wait for the rig. One at a time, in the order they came
+                    off_the_runtime(|| self.command_transceiver_received(payload));
                 } else {
                     error!("AgentControlMessage transceiver payload is empty");
                 }
@@ -262,9 +263,7 @@ impl CommandSession {
                     return;
                 };
                 debug!("Power command received: {rig_power:?}");
-                // Powering off waits for the release of a rig on the air
-                let done = off_the_runtime(|| transceiver_manager.set_power(rig_power));
-                if let Err(error) = done {
+                if let Err(error) = transceiver_manager.set_power(rig_power) {
                     error!("Failed to power the rig {rig_power:?}: {}", error.message);
                 }
             }
