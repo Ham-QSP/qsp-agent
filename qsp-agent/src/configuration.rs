@@ -127,7 +127,10 @@ pub struct Transceiver {
     #[serde(rename = "bandControl", default)]
     pub band_control: BandControl,
     /// Seconds after which a transmission, or a tuning, is cut whatever the client does.
-    #[expect(dead_code, reason = "read by the transmit command; remove with it")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the transmit command; remove with it")
+    )]
     #[serde(
         rename = "transmitTimeLimitSeconds",
         default = "default_transmit_time_limit_seconds",
