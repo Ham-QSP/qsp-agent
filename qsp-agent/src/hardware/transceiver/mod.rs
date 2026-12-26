@@ -16,3 +16,8 @@ pub mod band;
 pub mod clock_sync;
 pub mod transceiver_manager;
 pub mod transceiver_state;
+#[expect(
+    dead_code,
+    reason = "nothing uses the arbiter until the transmit command; remove with it"
+)]
+pub mod transmit;

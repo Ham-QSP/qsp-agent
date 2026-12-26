@@ -126,6 +126,36 @@ pub struct Transceiver {
     /// Who changes the band: the rig, through hamlib, or the agent, by setting the frequency and the mode.
     #[serde(rename = "bandControl", default)]
     pub band_control: BandControl,
+    /// Seconds after which a transmission, or a tuning, is cut whatever the client does.
+    #[expect(dead_code, reason = "read by the transmit command; remove with it")]
+    #[serde(
+        rename = "transmitTimeLimitSeconds",
+        default = "default_transmit_time_limit_seconds",
+        deserialize_with = "deserialize_transmit_time_limit_seconds"
+    )]
+    pub transmit_time_limit_seconds: u64,
+}
+
+const TRANSMIT_TIME_LIMIT_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 10..=900;
+
+fn deserialize_transmit_time_limit_seconds<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let seconds = u64::deserialize(deserializer)?;
+    if TRANSMIT_TIME_LIMIT_SECONDS_RANGE.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "transmitTimeLimitSeconds must be between {} and {} seconds, got {seconds}",
+            TRANSMIT_TIME_LIMIT_SECONDS_RANGE.start(),
+            TRANSMIT_TIME_LIMIT_SECONDS_RANGE.end()
+        )))
+    }
+}
+
+fn default_transmit_time_limit_seconds() -> u64 {
+    180
 }
 
 /// Who changes the band, for the choice of a band and for the band up and down.
@@ -322,6 +352,36 @@ mod tests {
     fn auto_power_is_on_unless_the_configuration_turns_it_off() {
         assert!(transceiver("").auto_power);
         assert!(!transceiver("autoPower = false").auto_power);
+    }
+
+    #[test]
+    fn the_transmit_time_limit_is_three_minutes_unless_the_configuration_sets_it() {
+        assert_eq!(transceiver("").transmit_time_limit_seconds, 180);
+        assert_eq!(
+            transceiver("transmitTimeLimitSeconds = 60").transmit_time_limit_seconds,
+            60
+        );
+        assert_eq!(
+            transceiver("transmitTimeLimitSeconds = 10").transmit_time_limit_seconds,
+            10
+        );
+        assert_eq!(
+            transceiver("transmitTimeLimitSeconds = 900").transmit_time_limit_seconds,
+            900
+        );
+    }
+
+    #[test]
+    fn a_transmit_time_limit_out_of_range_is_refused_with_the_key_and_the_range() {
+        for value in ["0", "9", "901"] {
+            let error = toml::from_str::<Transceiver>(&format!(
+                "model = 1\ntransmitTimeLimitSeconds = {value}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("transmitTimeLimitSeconds"), "{error}");
+            assert!(error.contains("10") && error.contains("900"), "{error}");
+        }
     }
 
     #[test]
