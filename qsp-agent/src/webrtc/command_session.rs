@@ -44,9 +44,12 @@ use qsp_proto_files::qsp::message::v1::transceiver_message::TransceiverMessage::
 use qsp_proto_files::qsp::message::v1::{
     AgentControlMessage, Band, RigFrequencyRangeMessage as ProtoRigFrequencyRange,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{
+    channel, unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender,
+};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tracing::{debug, error, info, warn};
@@ -62,6 +65,9 @@ pub struct CommandSession {
     service: Option<Service>,
 }
 
+/// The commands of a client that wait for the rig, at most.
+pub const QUEUED_COMMANDS: usize = 256;
+
 /// What may wait for the rig.
 type Command = Box<dyn FnOnce() + Send>;
 
@@ -69,14 +75,19 @@ type Command = Box<dyn FnOnce() + Send>;
 struct Service {
     /// What the rig tells this client, in order: the changes of its state, and the answers to its own requests.
     updates: UnboundedSender<TransceiverStateMessage>,
-    /// The commands go on until the last one when the session ends; its starts are cancelled.
-    commands: UnboundedSender<Command>,
+    /// Bounded: a command that finds it full is dropped, and the reader never waits.
+    commands: Sender<Command>,
+    /// The client has gone: its commands still queued are dropped.
+    gone: Arc<AtomicBool>,
     /// What the session sends to the client, stopped when the command session is dropped.
     sender: AbortHandle,
 }
 
 impl Drop for CommandSession {
     fn drop(&mut self) {
+        if let Some(service) = &self.service {
+            service.gone.store(true, Ordering::SeqCst);
+        }
         // The starts still queued are cancelled too
         if let Some(transceiver_manager) = self.transceiver_manager() {
             transceiver_manager
@@ -147,8 +158,9 @@ impl CommandSession {
 
     fn start_service(&self) -> Service {
         let (updates, updates_to_send) = unbounded_channel();
-        let (commands, commands_to_run) = unbounded_channel();
-        tokio::spawn(run_commands(commands_to_run));
+        let (commands, commands_to_run) = channel(QUEUED_COMMANDS);
+        let gone = Arc::new(AtomicBool::new(false));
+        tokio::spawn(run_commands(commands_to_run, gone.clone()));
         let sender = tokio::spawn(CommandSession::serve_hello(
             self.data_channel.clone(),
             self.resources.clone(),
@@ -158,6 +170,7 @@ impl CommandSession {
         Service {
             updates,
             commands,
+            gone,
             sender: sender.abort_handle(),
         }
     }
@@ -173,8 +186,10 @@ impl CommandSession {
             warn!("Transceiver command ignored: the transceiver is not ready");
             return;
         };
-        let payload = payload.clone();
-        service.queue(move || run_command(&transceiver_manager, client, &payload));
+        let (queued, manager) = (payload.clone(), transceiver_manager.clone());
+        if !service.queue(move || run_command(&manager, client, &queued)) {
+            tell_current_setting(&transceiver_manager, client, payload);
+        }
     }
 
     /// Handled at once, whatever the rig does: only the start itself waits for the rig, with the commands. It is known
@@ -228,10 +243,14 @@ impl CommandSession {
             return;
         }
         let start = transceiver_manager.ask_to_transmit(client.id, activity);
-        service.queue(move || {
-            // The manager tells the client the outcome
-            let _ = transceiver_manager.start_transmitting(start);
+        let manager = transceiver_manager.clone();
+        // The manager tells the client the outcome
+        let queued = service.queue(move || {
+            let _ = manager.start_transmitting(start);
         });
+        if !queued {
+            let _ = transceiver_manager.refuse(client.id, TransmitEnd::Busy);
+        }
     }
 
     fn agent_control_payload_type(message: &AgentControlMessage) -> &'static str {
@@ -421,17 +440,47 @@ impl CommandSession {
 const NO_RIGHT_TO_TRANSMIT: &str = "the client has no right to transmit";
 
 impl Service {
-    fn queue(&self, command: impl FnOnce() + Send + 'static) {
-        if self.commands.send(Box::new(command)).is_err() {
-            error!("Command dropped: the commands of this client are over");
+    /// Never waits. False when the command is dropped: too many wait already.
+    fn queue(&self, command: impl FnOnce() + Send + 'static) -> bool {
+        let queued = self.commands.try_send(Box::new(command));
+        if let Err(error) = &queued {
+            warn!("Command dropped: {error}");
         }
+        queued.is_ok()
     }
 }
 
-/// Runs the commands of a client out of the runtime, one at a time, in the order they came.
-async fn run_commands(mut commands: UnboundedReceiver<Command>) {
+/// Tells the client the value of the setting it asked, when that one is not applied as asked: it shows what it asked.
+fn tell_current_setting(
+    transceiver_manager: &TransceiverManager,
+    client: ClientAccess,
+    payload: &TransceiverPayload,
+) {
+    match payload {
+        TransceiverPayload::LevelMessage(message) => {
+            if let Some(level) = proto_level_to_rig_level(message.level()) {
+                transceiver_manager.tell_level(client.id, level);
+            }
+        }
+        TransceiverPayload::FunctionMessage(message) => {
+            if let Some(function) = proto_function_to_rig_function(message.function()) {
+                transceiver_manager.tell_function(client.id, function);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Runs the commands of a client out of the runtime, one at a time, in the order they came, until the client has gone.
+async fn run_commands(mut commands: Receiver<Command>, gone: Arc<AtomicBool>) {
     while let Some(command) = commands.recv().await {
-        if let Err(error) = tokio::task::spawn_blocking(command).await {
+        let gone = gone.clone();
+        let run = move || {
+            if !gone.load(Ordering::SeqCst) {
+                command();
+            }
+        };
+        if let Err(error) = tokio::task::spawn_blocking(run).await {
             error!("A command of the client failed: {error}");
         }
     }
@@ -520,12 +569,14 @@ fn run_command(
                     .set_level(level.vfo_id, rig_level, level.value)
                     .map_err(|error| error.message.to_string())
             };
-            if let Err(error) = set {
+            if let Err(error) = &set {
                 error!(
                     "Failed to set VFO {} level {:?}: {}",
                     level.vfo_id, rig_level, error
                 );
-                transceiver_manager.tell_level(client.id, rig_level);
+            }
+            if set != Ok(level.value) {
+                tell_current_setting(transceiver_manager, client, payload);
             }
         }
         TransceiverPayload::FunctionMessage(function) => {
@@ -556,7 +607,7 @@ fn run_command(
                     "Failed to set VFO {} function {:?}: {}",
                     function.vfo_id, rig_function, error
                 );
-                transceiver_manager.tell_function(client.id, rig_function);
+                tell_current_setting(transceiver_manager, client, payload);
             }
         }
         TransceiverPayload::FilterMessage(filter) => {

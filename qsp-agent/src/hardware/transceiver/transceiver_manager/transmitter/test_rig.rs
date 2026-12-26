@@ -234,9 +234,16 @@ pub fn open(
 
 /// The rig, its script and its state directory.
 pub fn rig() -> (Arc<TransceiverManager>, Arc<Script>, TemporaryState) {
+    rig_limited_to(LONG)
+}
+
+/// `rig`, whose transmissions last this long at most.
+pub fn rig_limited_to(
+    time_limit: Duration,
+) -> (Arc<TransceiverManager>, Arc<Script>, TemporaryState) {
     let state = TemporaryState::new();
     let script = script(&state);
-    (open(&state, &script, LONG), script, state)
+    (open(&state, &script, time_limit), script, state)
 }
 
 /// A rig that is not polled during a test.

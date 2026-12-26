@@ -934,8 +934,8 @@ impl TransceiverManager {
             })
     }
 
-    /// Sets a level of the rig, within the range it offers, and tells the clients the value now in force.
-    pub fn set_level(&self, vfo_id: u32, level: RigLevel, value: f32) -> Result<(), IOError> {
+    /// Sets a level of the rig, within the range it offers, and tells the clients the value now in force. Returns it.
+    pub fn set_level(&self, vfo_id: u32, level: RigLevel, value: f32) -> Result<f32, IOError> {
         self.ensure_on()?;
         let caps = self
             .caps
@@ -984,7 +984,7 @@ impl TransceiverManager {
                 parameter: TransceiverParameter::Level { level, value },
             });
         }
-        Ok(())
+        Ok(value)
     }
 
     /// Sets the RIT of the rig and tells the clients the state now in force. A rig with a switch of the RIT keeps

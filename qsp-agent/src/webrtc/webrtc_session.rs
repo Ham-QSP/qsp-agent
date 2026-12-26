@@ -109,12 +109,13 @@ impl PeerConnectionEventHandler for SessionEventHandler {
         // Note that the PeerConnection may come back from PeerConnectionStateDisconnected.
         if s == RTCPeerConnectionState::Failed {
             info!("Peer Connection has gone to failed exiting");
-            self.connected.store(false, Ordering::SeqCst);
         }
         if matches!(
             s,
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
         ) {
+            // First, so that no data channel starts another command session
+            self.connected.store(false, Ordering::SeqCst);
             // At once: the session may not be removed by whoever holds it
             take_command_session(&self.command_session_store);
             self.ended.notify_one();
@@ -477,7 +478,7 @@ mod tests {
             transceiver: watch::channel(Some(transceiver.clone())).1,
             audio: watch::channel(None).1,
         };
-        let handler = SessionEventHandler {
+        let new_handler = || SessionEventHandler {
             audio_start: Arc::default(),
             connected: Arc::new(AtomicBool::new(true)),
             gathering_complete: Arc::default(),
@@ -490,6 +491,7 @@ mod tests {
             RTCPeerConnectionState::Failed,
             RTCPeerConnectionState::Closed,
         ] {
+            let handler = new_handler();
             *lock(&handler.command_session_store) =
                 Some(CommandSession::new(data_channel.clone(), resources.clone()));
             transceiver.transmit(client.id, Activity::Transmit).unwrap();
@@ -510,11 +512,15 @@ mod tests {
                 assert!(Instant::now() < deadline, "never cut");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+
+            // Nor does a data channel that comes too late start anything
+            handler.on_data_channel(data_channel.clone()).await;
+            assert!(
+                lock(&handler.command_session_store).is_none(),
+                "after {state}"
+            );
         }
 
-        // Nor does a data channel that comes too late start anything
-        handler.on_data_channel(data_channel).await;
-        assert!(lock(&handler.command_session_store).is_none());
         peer_connection.close().await.unwrap();
     }
 }

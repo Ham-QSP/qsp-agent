@@ -1,7 +1,9 @@
 //! The transmit commands of the clients, on a dummy rig whose keying is scripted.
 
 use super::*;
-use crate::hardware::transceiver::transceiver_manager::test_rig::{rig, Order};
+use crate::hardware::transceiver::transceiver_manager::test_rig::{
+    rig, rig_limited_to, Order, Script,
+};
 use proto::RigTransmitAction as Action;
 use proto::RigTransmitEnd as End;
 use proto::RigTransmitState as State;
@@ -637,4 +639,313 @@ async fn a_start_is_refused_while_the_rig_is_off_or_not_ready() {
         early.send(transmit(Action::Start)).await;
         assert_eq!(next_told(&early).await, expected);
     }
+}
+
+/// Puts the client on the air, then stops it: the rig does not answer the release until the sender is dropped.
+async fn stop_with_the_release_blocked(
+    transceiver: &Arc<TransceiverManager>,
+    script: &Arc<Script>,
+    client: &TestClient,
+) -> std::sync::mpsc::Sender<()> {
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(next_told(client).await, ON_THE_AIR);
+    assert_soon(|| transceiver.starts() == (0, 0), "the start over").await;
+    let release = script.block_the_release();
+    client.send(transmit(Action::Stop)).await;
+    assert_soon(|| script.count(Order::PttOff) == 1, "the release").await;
+    release
+}
+
+#[tokio::test]
+async fn a_start_after_the_stop_of_the_client_waits_for_the_release() {
+    let _guard = hamlib_test_guard().await;
+    for (action, state, order) in [
+        (Action::Start, State::Transmit, Order::PttOn),
+        (Action::Tune, State::Tune, Order::Tune),
+    ] {
+        let (transceiver, script, _state) = rig();
+        let (_session, client) = client_of(&transceiver, true).await;
+        let release = stop_with_the_release_blocked(&transceiver, &script, &client).await;
+
+        client.send(transmit(action)).await;
+        assert_soon(|| transceiver.starts() == (1, 0), "the start waits").await;
+        drop(release);
+
+        assert_eq!(next_told(&client).await, RELEASED);
+        assert_eq!(next_told(&client).await, (state, true, End::Unspecified));
+        assert_eq!(script.orders(), [Order::PttOn, Order::PttOff, order]);
+        client.send(transmit(Action::Stop)).await;
+        assert_eq!(next_told(&client).await, RELEASED);
+        assert_eq!(told_so_far(&client, 0.5).await, []);
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_waits_for_the_release_is_ended_by_a_stop() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, script, _state) = rig();
+    let (_session, client) = client_of(&transceiver, true).await;
+    let release = stop_with_the_release_blocked(&transceiver, &script, &client).await;
+    client.send(transmit(Action::Start)).await;
+    assert_soon(|| transceiver.starts() == (1, 0), "the start waits").await;
+
+    let stopped = Instant::now();
+    client.send(transmit(Action::Stop)).await;
+
+    // At once, while the release is still blocked
+    assert_soon(|| transceiver.starts() == (0, 0), "the start over").await;
+    assert!(stopped.elapsed() < Duration::from_secs(1));
+    assert!(transceiver.release_due());
+    drop(release);
+    // One end for each
+    assert_eq!(next_told(&client).await, RELEASED);
+    assert_eq!(next_told(&client).await, RELEASED);
+    assert_eq!(told_so_far(&client, 0.5).await, []);
+    assert_eq!(script.orders(), [Order::PttOn, Order::PttOff]);
+}
+
+/// Its end cannot be told as a receive state: the rig is still on the air.
+#[tokio::test]
+async fn a_start_stopped_during_a_release_that_fails_is_busy() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, script, _state) = rig();
+    let (_session, client) = client_of(&transceiver, true).await;
+    script.ptt_off_failures.store(1, Ordering::SeqCst);
+    let release = stop_with_the_release_blocked(&transceiver, &script, &client).await;
+    client.send(transmit(Action::Start)).await;
+    assert_soon(|| transceiver.starts() == (1, 0), "the start waits").await;
+    client.send(transmit(Action::Stop)).await;
+    assert_soon(|| transceiver.starts() == (0, 0), "the start over").await;
+
+    drop(release);
+
+    assert_eq!(
+        next_told(&client).await,
+        (State::Transmit, true, End::RefusedBusy)
+    );
+    assert_eq!(next_told(&client).await, RELEASED);
+    assert_eq!(told_so_far(&client, 0.5).await, []);
+}
+
+#[tokio::test]
+async fn a_start_is_busy_when_the_release_lasts_or_has_failed() {
+    let _guard = hamlib_test_guard().await;
+    let busy = (State::Transmit, true, End::RefusedBusy);
+    let (transceiver, script, _state) = rig();
+    let (_session, client) = client_of(&transceiver, true).await;
+    let release = stop_with_the_release_blocked(&transceiver, &script, &client).await;
+    let asked = Instant::now();
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(next_told(&client).await, busy);
+    let waited = asked.elapsed();
+    assert!(
+        waited >= Duration::from_secs(2) && waited < Duration::from_secs(3),
+        "{waited:?}: the web client gives up after 3 s"
+    );
+
+    // Once a release has failed, at once
+    script.ptt_off_failures.store(u32::MAX, Ordering::SeqCst);
+    drop(release);
+    assert_soon(|| script.count(Order::PttOff) >= 2, "a failure").await;
+    let asked = Instant::now();
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(next_told(&client).await, busy);
+    assert!(asked.elapsed() < Duration::from_secs(1));
+
+    script.ptt_off_failures.store(0, Ordering::SeqCst);
+    assert_eq!(next_told(&client).await, RELEASED);
+    assert_eq!(told_so_far(&client, 0.5).await, []);
+    assert_eq!(script.count(Order::PttOn), 1);
+}
+
+#[tokio::test]
+async fn the_starts_that_waited_for_a_release_that_lasts_each_have_an_answer() {
+    let _guard = hamlib_test_guard().await;
+    let busy = (State::Transmit, true, End::RefusedBusy);
+    let (transceiver, script, _state) = rig();
+    let (_session, client) = client_of(&transceiver, true).await;
+    let release = stop_with_the_release_blocked(&transceiver, &script, &client).await;
+    client.send(transmit(Action::Start)).await;
+    assert_soon(|| transceiver.starts() == (1, 0), "the start waits").await;
+    client.send(transmit(Action::Stop)).await;
+    assert_soon(|| transceiver.starts() == (0, 0), "the start over").await;
+
+    client.send(transmit(Action::Start)).await;
+
+    // The one stopped, then the one that waited too long
+    assert_eq!(next_told(&client).await, busy);
+    assert_eq!(next_told(&client).await, busy);
+    drop(release);
+    assert_eq!(next_told(&client).await, RELEASED);
+    assert_eq!(told_so_far(&client, 0.5).await, []);
+    assert_eq!(script.orders(), [Order::PttOn, Order::PttOff]);
+}
+
+#[tokio::test]
+async fn a_start_that_waits_for_the_release_is_ended_with_the_session() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, script, _state) = rig();
+    let (session, client) = client_of(&transceiver, true).await;
+    let release = stop_with_the_release_blocked(&transceiver, &script, &client).await;
+    client.send(transmit(Action::Start)).await;
+    assert_soon(|| transceiver.starts() == (1, 0), "the start waits").await;
+
+    let gone = Instant::now();
+    drop(session);
+
+    // At once, while the release is still blocked
+    assert_soon(|| transceiver.starts() == (0, 0), "the start over").await;
+    assert!(gone.elapsed() < Duration::from_secs(1));
+    assert!(transceiver.release_due());
+    drop(release);
+    assert_soon(|| !transceiver.release_due(), "released").await;
+    assert_eq!(script.orders(), [Order::PttOn, Order::PttOff]);
+}
+
+#[tokio::test]
+async fn a_start_during_the_release_of_another_client_is_busy_at_once() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, script, _state) = rig();
+    let (_first, client) = client_of(&transceiver, true).await;
+    let (_second, other) = client_of(&transceiver, true).await;
+    let release = stop_with_the_release_blocked(&transceiver, &script, &client).await;
+    assert_eq!(next_told(&other).await, ANOTHER_ON_THE_AIR);
+
+    let asked = Instant::now();
+    other.send(transmit(Action::Start)).await;
+
+    assert_eq!(
+        next_told(&other).await,
+        (State::Transmit, false, End::RefusedBusy)
+    );
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    drop(release);
+    assert_eq!(next_told(&other).await, RELEASED);
+}
+
+#[tokio::test]
+async fn a_start_stopped_while_another_client_transmits_has_one_answer() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, script, _state) = rig();
+    let (_first, client) = client_of(&transceiver, true).await;
+    let (_second, other) = client_of(&transceiver, true).await;
+    client.send(transmit(Action::Start)).await;
+    let _alive = KeepAlive::of(&client);
+    assert_eq!(next_told(&other).await, ANOTHER_ON_THE_AIR);
+    // The start waits behind a command
+    let held = transceiver.hold_the_rig();
+    other.send(level(proto::RigLevel::Squelch, 0.5)).await;
+    other.send(transmit(Action::Start)).await;
+    other.send(transmit(Action::Stop)).await;
+    assert_soon(|| transceiver.starts() == (1, 1), "the stop handled").await;
+
+    drop(held);
+
+    assert_eq!(
+        next_told(&other).await,
+        (State::Transmit, false, End::RefusedBusy)
+    );
+    assert_eq!(told_so_far(&other, 0.25).await, []);
+    assert!(transceiver.ptt());
+    assert_eq!(script.orders(), [Order::PttOn]);
+}
+
+#[tokio::test]
+async fn the_time_limit_is_told_once_even_when_a_stop_crosses_it() {
+    let _guard = hamlib_test_guard().await;
+    let time_limit = (State::Receive, false, End::TimeLimit);
+    let (transceiver, script, _state) = rig_limited_to(Duration::from_millis(300));
+    let (_session, client) = client_of(&transceiver, true).await;
+    let release = script.block_the_release();
+    client.send(transmit(Action::Start)).await;
+    let _alive = KeepAlive::of(&client);
+    assert_eq!(next_told(&client).await, ON_THE_AIR);
+    assert_soon(|| script.count(Order::PttOff) == 1, "the limit").await;
+
+    client.send(transmit(Action::Stop)).await;
+    // Known once the stop has been handled
+    client.send(transmit(Action::Start)).await;
+    assert_soon(|| transceiver.starts() == (1, 0), "the next start").await;
+    let released = Instant::now();
+    drop(release);
+
+    assert_eq!(next_told(&client).await, time_limit);
+    // With a time limit of its own
+    assert_eq!(next_told(&client).await, ON_THE_AIR);
+    assert_eq!(next_told(&client).await, time_limit);
+    assert!(released.elapsed() >= Duration::from_millis(300));
+    assert_eq!(told_so_far(&client, 0.5).await, []);
+}
+
+#[tokio::test]
+async fn the_commands_of_a_client_that_has_gone_are_not_run() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, _, _state) = rig();
+    let (session, client) = client_of(&transceiver, true).await;
+    let held = transceiver.hold_the_rig();
+    client.send(level(proto::RigLevel::Squelch, 0.5)).await;
+    assert_soon(|| transceiver.rig_waiters() == 1, "the command waits").await;
+    client.send(level(proto::RigLevel::RfPower, 0.875)).await;
+    client.send(power(proto::RigPowerState::Off)).await;
+    // The last one: it is over when the others are
+    client.send(transmit(Action::Start)).await;
+    assert_soon(|| transceiver.starts() == (1, 0), "all queued").await;
+
+    drop(session);
+    drop(held);
+
+    assert_soon(|| transceiver.starts() == (0, 0), "the queue over").await;
+    assert!(!transceiver.is_off());
+    assert_ne!(
+        transceiver.read_level(hamlib::rig::RigLevel::RfPower),
+        0.875
+    );
+}
+
+#[tokio::test]
+async fn a_stop_and_a_keep_alive_pass_a_full_queue() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, _, _state) = rig();
+    let (_session, client) = client_of(&transceiver, true).await;
+    client.send(transmit(Action::Start)).await;
+    let alive = KeepAlive::of(&client);
+    assert_eq!(next_told(&client).await, ON_THE_AIR);
+    let rf_power = transceiver.read_level(hamlib::rig::RigLevel::RfPower);
+    assert_ne!(rf_power, 0.875);
+    let held = transceiver.hold_the_rig();
+    for _ in 0..crate::webrtc::command_session::QUEUED_COMMANDS + 10 {
+        client.send(level(proto::RigLevel::Squelch, 0.5)).await;
+    }
+
+    // No room for a start: it has its answer all the same
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(
+        next_told(&client).await,
+        (State::Transmit, true, End::RefusedBusy)
+    );
+    // Nor for a setting: the client shows the one of the rig again
+    client.send(level(proto::RigLevel::RfPower, 0.875)).await;
+    wait_for_level(&client, proto::RigLevel::RfPower, rf_power).await;
+    // Longer than the keep-alive is waited for
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!transceiver.release_due(), "a keep-alive was lost");
+    client.send(transmit(Action::Stop)).await;
+    assert_soon(|| transceiver.release_due(), "the stop handled").await;
+    drop((held, alive));
+
+    assert_eq!(next_told(&client).await, RELEASED);
+    assert_eq!(told_so_far(&client, 0.25).await, []);
+}
+
+#[tokio::test]
+async fn a_level_brought_back_into_its_range_is_told_even_when_it_does_not_change() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, _, _state) = rig();
+    let (_session, client) = client_of(&transceiver, true).await;
+    client.send(level(proto::RigLevel::RfPower, 1.0)).await;
+    wait_for_level(&client, proto::RigLevel::RfPower, 1.0).await;
+
+    client.send(level(proto::RigLevel::RfPower, 7.0)).await;
+
+    wait_for_level(&client, proto::RigLevel::RfPower, 1.0).await;
 }
