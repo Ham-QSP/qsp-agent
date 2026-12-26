@@ -26,7 +26,7 @@ use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
 use crate::subsystem_status::SubsystemStatus;
 use crate::webrtc::session_resources::{
-    ClientAccess, ResourcePreparation, AUDIO_RETRY_DELAYS, OUTPUT_RETRY,
+    ClientAccess, ResourcePreparation, AUDIO_RETRY_DELAYS, OUTPUT_RETRY, OUTPUT_RETRY_AT_MOST,
 };
 use crate::webrtc::webrtc_session::WebrtcSession;
 
@@ -77,6 +77,7 @@ impl WebrtcSessionManager {
             preparation: ResourcePreparation {
                 audio_retry_delays: AUDIO_RETRY_DELAYS.to_vec(),
                 output_retry: OUTPUT_RETRY,
+                output_retry_at_most: OUTPUT_RETRY_AT_MOST,
                 auto_power,
             },
             error_close_delay: TRANSCEIVER_ERROR_CLOSE_DELAY,
@@ -96,11 +97,20 @@ impl WebrtcSessionManager {
             preparation: ResourcePreparation {
                 audio_retry_delays,
                 output_retry: Duration::from_millis(50),
+                output_retry_at_most: Duration::from_millis(50),
                 auto_power,
             },
             error_close_delay,
             ..Self::new(audio, output, transceiver, auto_power)
         }
+    }
+
+    /// The audio output is tried again after this long only.
+    #[cfg(test)]
+    pub(crate) fn with_output_retry(mut self, retry: Duration) -> Self {
+        self.preparation.output_retry = retry;
+        self.preparation.output_retry_at_most = retry;
+        self
     }
 
     /// A manager sending the given encoded audio and using the given rig, both always open (no audio device). Nobody

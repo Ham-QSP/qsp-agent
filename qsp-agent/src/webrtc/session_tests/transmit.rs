@@ -612,6 +612,7 @@ async fn a_tuning_is_told_until_the_tuner_has_finished() {
         next_told(&other).await,
         (State::Tune, false, End::Unspecified)
     );
+    assert!(until(|| script.tuner_readings.load(Ordering::SeqCst) > 0).await);
     script.tuner_status.store(1, Ordering::SeqCst);
 
     assert_eq!(next_told(&client).await, RELEASED);

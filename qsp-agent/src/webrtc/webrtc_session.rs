@@ -523,6 +523,7 @@ mod tests {
             transceiver: watch::channel(Some(transceiver.clone())).1,
             audio: watch::channel(None).1,
             voice: watch::channel(None).1,
+            output_wanted: Arc::default(),
         };
         let new_handler = || SessionEventHandler {
             audio_start: Arc::default(),

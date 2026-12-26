@@ -1,6 +1,8 @@
 //! On the dummy rig of hamlib only. The keying of the rig goes through `TestKeying`, which logs it and makes it fail.
 
-use super::test_rig::{configuration, open, rig, script, setup, Order, Script, LONG};
+use super::test_rig::{
+    configuration, open, rig, rig_limited_to, script, setup, Order, Script, LONG, TUNER_UNREADABLE,
+};
 use super::*;
 use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverStateMessage};
@@ -748,6 +750,7 @@ async fn a_tuning_ends_when_the_tuner_has_finished_and_leaves_it_in_line() {
     let client = Uuid::new_v4();
     manager.transmit(client, Activity::Tune).unwrap();
     let _alive = KeepAlive::of(&manager, client);
+    wait_tuner_read(&script, 1);
     script.tuner_status.store(1, Ordering::SeqCst);
 
     assert_eq!(
@@ -758,6 +761,155 @@ async fn a_tuning_ends_when_the_tuner_has_finished_and_leaves_it_in_line() {
         ]
     );
     assert_eq!(script.orders(), [Order::Tune, Order::PttOff]);
+}
+
+/// The tuner is read this many more times.
+#[track_caller]
+fn wait_tuner_read(script: &Script, times: u32) {
+    let wanted = script.tuner_readings.load(Ordering::SeqCst) + times;
+    wait_until("the tuner read", || {
+        script.tuner_readings.load(Ordering::SeqCst) >= wanted
+    });
+}
+
+/// What hamlib answers for most rigs, whether the tuner tunes or not.
+const STATUSES_THAT_TELL_NOTHING: [i32; 3] = [1, 0, TUNER_UNREADABLE];
+
+#[tokio::test]
+async fn a_tuner_never_seen_tuning_does_not_end_the_tuning() {
+    let _guard = hamlib_test_guard().await;
+    for status in STATUSES_THAT_TELL_NOTHING {
+        let (manager, script, _state) = rig();
+        let mut updates = manager.add_state_update_receiver();
+        script.tuner_status.store(status, Ordering::SeqCst);
+        let client = Uuid::new_v4();
+        manager.transmit(client, Activity::Tune).unwrap();
+        let _alive = KeepAlive::of(&manager, client);
+
+        wait_tuner_read(&script, 6);
+        assert!(manager.transmitter.on_the_air(), "{status}");
+        assert_eq!(script.orders(), [Order::Tune], "{status}");
+
+        manager.stop_transmitting(client, TransmitEnd::Released);
+        assert_eq!(
+            wait_told_end(&mut updates).last(),
+            Some(&(None, Some(client), Some(TransmitEnd::Released)))
+        );
+        assert_eq!(
+            script.orders(),
+            [Order::Tune, Order::TunerOff, Order::PttOff],
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tuner_never_seen_tuning_is_cut_by_the_limits() {
+    let _guard = hamlib_test_guard().await;
+    for (status, alive, limit, end) in [
+        (1, true, Duration::from_millis(900), TransmitEnd::TimeLimit),
+        (1, false, LONG, TransmitEnd::KeepAliveLost),
+    ] {
+        let (manager, script, _state) = rig_limited_to(limit);
+        let mut updates = manager.add_state_update_receiver();
+        script.tuner_status.store(status, Ordering::SeqCst);
+        let client = Uuid::new_v4();
+        manager.transmit(client, Activity::Tune).unwrap();
+        let _alive = alive.then(|| KeepAlive::of(&manager, client));
+
+        assert_eq!(
+            wait_told_end(&mut updates).last(),
+            Some(&(None, Some(client), Some(end)))
+        );
+        assert_eq!(
+            script.orders(),
+            [Order::Tune, Order::TunerOff, Order::PttOff]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tuner_seen_tuning_does_not_count_for_the_next_tuning() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig();
+    let client = Uuid::new_v4();
+    let _alive = KeepAlive::of(&manager, client);
+    manager.transmit(client, Activity::Tune).unwrap();
+    wait_tuner_read(&script, 1);
+    script.tuner_status.store(1, Ordering::SeqCst);
+    wait_released(&manager);
+
+    manager.transmit(client, Activity::Tune).unwrap();
+    wait_tuner_read(&script, 6);
+
+    assert_eq!(
+        script.orders(),
+        [Order::Tune, Order::PttOff, Order::Tune],
+        "the second one goes on"
+    );
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_released(&manager);
+}
+
+#[tokio::test]
+async fn a_short_tuning_is_not_missed() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig();
+    let client = Uuid::new_v4();
+    let _alive = KeepAlive::of(&manager, client);
+    let before = Instant::now();
+    manager.transmit(client, Activity::Tune).unwrap();
+    wait_tuner_read(&script, 1);
+
+    assert!(before.elapsed() < Duration::from_millis(400), "read late");
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_released(&manager);
+}
+
+#[tokio::test]
+async fn a_tuning_that_waited_for_the_release_is_confirmed_without_more_patience() {
+    let _guard = hamlib_test_guard().await;
+    let state = TemporaryState::new();
+    let script = script(&state);
+    let mut setup = setup(&script, LONG);
+    setup.tune_call_patience = Duration::from_secs(1);
+    let manager = TransceiverManager::open(
+        configuration(state.path(), 1),
+        script.band_memory.clone(),
+        setup,
+        None,
+    )
+    .unwrap();
+    let client = Uuid::new_v4();
+    manager.transmit(client, Activity::Transmit).unwrap();
+    let release = script.block_the_release();
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_until("the release", || script.count(Order::PttOff) == 1);
+    let go = script.block_the_start();
+
+    let asked = Instant::now();
+    let request = manager.ask_to_transmit(client, Activity::Tune);
+    let tuning = {
+        let manager = manager.clone();
+        thread::spawn(move || manager.start_transmitting(request, None))
+    };
+    // All the patience, spent before the order to the rig
+    thread::sleep(Duration::from_secs(1));
+    release.send(()).unwrap();
+    wait_until("the tuning is told", || {
+        manager.transmitter.shared.lock().on_the_air && script.count(Order::Tune) == 1
+    });
+
+    assert!(
+        asked.elapsed() < Duration::from_millis(1600),
+        "told after {:?}",
+        asked.elapsed()
+    );
+    go.send(()).unwrap();
+    // Silent since the tuning was told, for less than the keep-alive
+    assert_eq!(tuning.join().unwrap(), Ok(()));
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_released(&manager);
 }
 
 #[tokio::test]
@@ -882,6 +1034,10 @@ async fn a_rig_without_a_ptt_does_not_transmit_and_loses_the_marker_of_another_o
     assert!(!state.marker().exists() && !manager.transmitter.on_the_air());
     for activity in [Activity::Transmit, Activity::Tune] {
         let answer = manager.transmit(Uuid::new_v4(), activity);
+        assert_eq!(answer, Err(TransmitEnd::RigError), "{activity:?}");
+        // No audio output is open for such a rig: this is not the reason
+        let start = manager.ask_to_transmit(Uuid::new_v4(), activity);
+        let answer = manager.start_transmitting(start, None);
         assert_eq!(answer, Err(TransmitEnd::RigError), "{activity:?}");
     }
     assert!(!state.marker().exists());

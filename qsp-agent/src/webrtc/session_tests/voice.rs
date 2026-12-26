@@ -20,7 +20,7 @@ use super::*;
 use crate::audio::test_voice::{loudness_at, tone_packets};
 use crate::hardware::transceiver::transceiver_manager::test_rig::{rig, Order};
 use proto::{RigTransmitAction as Action, RigTransmitEnd as End};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Says a tone, for ever, until it is dropped.
 struct Speaking(tokio::task::JoinHandle<()>);
@@ -224,6 +224,52 @@ async fn an_output_is_not_opened_for_a_client_not_allowed() {
     assert!(resources.audio.is_open());
     assert_eq!(resources.output_starts.load(Ordering::SeqCst), 1);
     drop((listener, client));
+}
+
+/// The next attempt is far away, unless a start asks for it.
+#[tokio::test]
+async fn a_start_refused_without_an_output_has_it_tried_again_at_once() {
+    let _guard = hamlib_test_guard().await;
+    let present = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (card, counted) = (present.clone(), attempts.clone());
+    let output = crate::on_demand::OnDemand::new(
+        "Test audio output",
+        move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            match card.load(Ordering::SeqCst) {
+                true => Ok(Box::new(TestSink::default()) as Box<dyn AudioSink>),
+                false => Err(anyhow::anyhow!("no audio output device")),
+            }
+        },
+        Duration::ZERO,
+    );
+    let resources = resources(true, true);
+    let manager = WebrtcSessionManager::with_delays(
+        resources.audio.clone(),
+        output.clone(),
+        resources.transceiver.clone(),
+        false,
+        Vec::new(),
+        Duration::from_millis(300),
+    )
+    .with_output_retry(Duration::from_secs(3600));
+    let manager = Arc::new(manager);
+    let (client, _) = connect_client_that(&manager, true).await;
+    let client = Arc::new(client);
+    greet(&client).await;
+    assert!(until(|| attempts.load(Ordering::SeqCst) == 1).await);
+
+    // The sound card is plugged back in
+    present.store(true, Ordering::SeqCst);
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(next_told(&client).await.2, End::RefusedNoAudio);
+    assert!(until(|| output.is_open()).await);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    let _alive = KeepAlive::of(&client);
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(next_told(&client).await, ON_THE_AIR);
 }
 
 #[tokio::test]

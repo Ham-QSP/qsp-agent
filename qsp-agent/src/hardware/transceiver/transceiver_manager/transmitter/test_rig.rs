@@ -61,6 +61,8 @@ pub struct Logged {
     pub state_read: bool,
 }
 
+pub const TUNER_UNREADABLE: i32 = -1;
+
 /// What the test makes the rig do.
 pub struct Script {
     pub marker_file: PathBuf,
@@ -77,7 +79,9 @@ pub struct Script {
     pub refuse_start: AtomicBool,
     pub ptt_off_failures: AtomicU32,
     pub ptt_off_panics: AtomicU32,
+    /// `TUNER_UNREADABLE`: the reading fails.
     pub tuner_status: AtomicI32,
+    pub tuner_readings: AtomicU32,
     /// Hamlib does not tell the type of the PTT.
     pub ptt_type_unreadable: AtomicBool,
 }
@@ -196,7 +200,12 @@ impl Keying for TestKeying {
 
     fn tuner_status(&self, _: &Rig) -> Result<i32, String> {
         self.0.call_of_a_release();
-        Ok(self.0.tuner_status.load(Ordering::SeqCst))
+        let status = self.0.tuner_status.load(Ordering::SeqCst);
+        self.0.tuner_readings.fetch_add(1, Ordering::SeqCst);
+        match status {
+            TUNER_UNREADABLE => Err("no answer".to_string()),
+            status => Ok(status),
+        }
     }
 }
 
@@ -213,6 +222,7 @@ pub fn script(state: &TemporaryState) -> Arc<Script> {
         ptt_off_failures: AtomicU32::new(0),
         ptt_off_panics: AtomicU32::new(0),
         tuner_status: AtomicI32::new(TUNER_TUNING),
+        tuner_readings: AtomicU32::new(0),
         ptt_type_unreadable: AtomicBool::new(false),
     })
 }

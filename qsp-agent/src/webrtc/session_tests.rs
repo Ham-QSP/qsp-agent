@@ -131,6 +131,18 @@ pub(crate) fn dummy_transceiver_configured(
     polling_interval_ms: u64,
     transceiver_configuration: &str,
 ) -> Arc<TransceiverManager> {
+    dummy_transceiver_on("RIG", polling_interval_ms, transceiver_configuration)
+}
+
+pub(crate) fn dummy_transceiver_without_a_ptt() -> Arc<TransceiverManager> {
+    dummy_transceiver_on("None", 100, "")
+}
+
+fn dummy_transceiver_on(
+    ptt_type: &str,
+    polling_interval_ms: u64,
+    transceiver_configuration: &str,
+) -> Arc<TransceiverManager> {
     let configuration: Configuration = toml::from_str(&format!(
         r#"
         name = "test agent"
@@ -144,7 +156,7 @@ pub(crate) fn dummy_transceiver_configured(
         [transceiver]
         model = {DUMMY_RIG_MODEL}
         statePollingInterval = {polling_interval_ms}
-        port = {{ ptt_type = "RIG" }}
+        port = {{ ptt_type = "{ptt_type}" }}
         {transceiver_configuration}
         "#
     ))
@@ -217,6 +229,7 @@ impl TestResources {
             transceiver: self.transceiver.subscribe(),
             audio: self.audio.subscribe(),
             voice: self.voice.subscribe(),
+            output_wanted: Arc::default(),
         }
     }
 }

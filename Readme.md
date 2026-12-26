@@ -165,6 +165,9 @@ default, with a warning in the log):
 - `autoPower`: powers the rig on when the first client connects and off, just before the connection closes, once the
   last client has been gone for `idleDelaySeconds`. `false` leaves the power of the rig alone. Default: `true`
 - `transmitTimeLimitSeconds`: seconds after which the agent ends any transmission, from `10` to `900`. Default: `180`.
+  A tuning is cut after 20 seconds, or after this limit if it is shorter. It ends by itself when the antenna tuner has
+  finished, if Hamlib tells a tuner that tunes from one in line, as it does for the Icom rigs; otherwise the client stops
+  it.
   Only the clients the signaling server says may transmit (`canTransmit` of `CLIENT_INIT`) can put the rig on the air
   or change its power, its compressor and its antenna tuner; without this field, nobody can
 - `bandControl`: who changes the band when a client chooses one, or asks for the band up or down. `auto`: the rig,
@@ -195,9 +198,11 @@ Use the appropriate Hamlib parameters for your hardware.
   `plughw:CARD=CODEC,DEV=0`. Default: the default input device of the system.
 - `outputDevice`: optional ALSA name of the device that plays the voice of the client that transmits into the rig, as
   listed by `aplay -L`, e.g. `plughw:CARD=CODEC,DEV=0`. It may be the sound card of the capture. Default: the default
-  output device of the system. It is open only while a client allowed to transmit is connected; without any audio
-  output, the agent still receives, and refuses to transmit. So it does until the device has started to play, which
-  takes about 2 seconds on PulseAudio, and a moment with a `plughw` device. When the device starts
+  output device of the system. It is open only while a client allowed to transmit is connected, once the rig is open and
+  if the agent can put it on the air; without any audio output, the agent still receives, and refuses to transmit. So
+  it does until the device has started to play, which takes about 2 seconds on PulseAudio, and a moment with a `plughw`
+  device. A device that does not open is tried again after 1, 2, 4, 8 and 15 seconds, then less and less often, up to
+  every 5 minutes, and at once when the rig is powered on or when a client is refused for that reason. When it starts
   again after an underrun, the next transmission waits up to 2 seconds for the end of the previous voice.
 - `idleDelaySeconds`: seconds the audio capture stays open once the last client has gone. `0` closes it as soon as
   the last client leaves. Default: `30`

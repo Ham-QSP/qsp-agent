@@ -64,6 +64,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! The next start of the client waits until that is told (`start_transmitting`). The release is noted and
 //! the end sent with the receivers locked: no client gets the receive state before the end.
 //!
+//! # The end of a tuning
+//!
+//! The rig is released when the tuner says that it has finished, which stays in line. Hamlib tells a tuner that tunes from
+//! one in line for the Icom rigs only: a tuner that was not seen tuning since the start of the tuning is not believed.
+//! The client then stops the tuning, or the keep-alive or the time limit does, and the tuner is switched off as in any
+//! tuning that is cut.
+//!
 //! # A cut that does not reach the rig
 //!
 //! A call to hamlib that never returns keeps the rig locked, and the thread that cuts waits. Another thread, which
@@ -114,12 +121,17 @@ const RELEASE_LOG_EVERY: Duration = Duration::from_secs(10);
 const RELEASE_UNANSWERED_AFTER: Duration = Duration::from_secs(1);
 /// ...and the process ends after this long.
 const RELEASE_GIVE_UP_AFTER: Duration = Duration::from_secs(15);
-/// The tuner is asked this often whether it still tunes.
+/// The tuner is asked this often whether it still tunes...
 const TUNER_READ_EVERY: Duration = Duration::from_millis(500);
-/// The status of a tuner that tunes.
+/// ...after some readings closer together, unless it is seen tuning before: a tuner can take less than half a second.
+const FIRST_TUNER_READINGS: u32 = 5;
+const FIRST_TUNER_READING_AFTER: Duration = Duration::from_millis(100);
+const FIRST_TUNER_READINGS_EVERY: Duration = Duration::from_millis(200);
+/// The status of a tuner that tunes. Hamlib gives it for the Icom rigs only: it answers 0 or 1 for the others, tuning
+/// or not.
 const TUNER_TUNING: i32 = 2;
-/// A call that starts a tuning and has not returned after this long lasts as long as the tuning: the rig is on the
-/// air. The web client gives up after 3 s.
+/// A call that starts a tuning lasts as long as the tuning when it has not returned this long after the client asked for
+/// it: the rig is on the air. The web client gives up after 3 s, whatever the start waited for before the call.
 const TUNE_CALL_PATIENCE: Duration = Duration::from_secs(1);
 
 /// What puts the rig on the air and takes it off, replaced in the tests.
@@ -337,10 +349,14 @@ struct State {
     closed: bool,
     /// The manager is gone.
     ended: bool,
-    /// When the call that starts a tuning was made, until it returns.
-    tune_call_since: Option<Instant>,
+    /// When the client asked for the tuning, while the call that starts it has not returned.
+    tune_call_asked_at: Option<Instant>,
     /// The next reading of the tuner, for a tuning in progress.
     tuner_read_at: Option<Instant>,
+    /// The readings of the tuner made or due since the tuning started.
+    tuner_readings: u32,
+    /// The tuner was seen tuning since the tuning started: only then does another status mean that it has finished.
+    tuner_seen_tuning: bool,
     /// The tuner has finished by itself: it stays in line.
     tuning_finished: bool,
     release_retry_at: Option<Instant>,
@@ -440,8 +456,10 @@ impl State {
         self.arbiter.released();
         self.on_the_air = false;
         self.left_on_the_air = false;
-        self.tune_call_since = None;
+        self.tune_call_asked_at = None;
         self.tuner_read_at = None;
+        self.tuner_readings = 0;
+        self.tuner_seen_tuning = false;
         self.tuning_finished = false;
         self.release_retry_at = None;
         self.release_failures = 0;
@@ -583,13 +601,20 @@ impl Shared {
                 }
             } else if state.arbiter.active().is_some() {
                 let call_lasts = state
-                    .tune_call_since
-                    .is_some_and(|since| now - since >= self.tune_call_patience);
+                    .tune_call_asked_at
+                    .is_some_and(|asked| now - asked >= self.tune_call_patience);
                 if call_lasts && !state.on_the_air {
                     return Some(Work::TellTuning);
                 }
                 if state.tuner_read_at.is_some_and(|at| at <= now) {
-                    state.tuner_read_at = Some(now + TUNER_READ_EVERY);
+                    state.tuner_readings += 1;
+                    let first =
+                        !state.tuner_seen_tuning && state.tuner_readings < FIRST_TUNER_READINGS;
+                    let every = match first {
+                        true => FIRST_TUNER_READINGS_EVERY,
+                        false => TUNER_READ_EVERY,
+                    };
+                    state.tuner_read_at = Some(now + every);
                     return Some(Work::ReadTuner);
                 }
                 Some(CHECK_EVERY)
@@ -724,6 +749,7 @@ pub struct StartRequest {
     id: u64,
     client: Uuid,
     activity: Activity,
+    asked_at: Instant,
 }
 
 impl Drop for StartRequest {
@@ -764,8 +790,10 @@ impl Transmitter {
                     power_offs: 0,
                     closed: false,
                     ended: false,
-                    tune_call_since: None,
+                    tune_call_asked_at: None,
                     tuner_read_at: None,
+                    tuner_readings: 0,
+                    tuner_seen_tuning: false,
                     tuning_finished: false,
                     release_retry_at: None,
                     release_failures: 0,
@@ -834,6 +862,7 @@ impl Transmitter {
             id,
             client,
             activity,
+            asked_at: Instant::now(),
         }
     }
 
@@ -884,13 +913,13 @@ impl Transmitter {
     }
 
     /// The last check before the order to the rig, which is locked.
-    fn about_to_key(&self, activity: Activity) -> Result<(), TransmitEnd> {
+    fn about_to_key(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
         let mut state = self.shared.lock();
         if let Some(end) = state.arbiter.release_pending() {
             return Err(end);
         }
-        if activity == Activity::Tune {
-            state.tune_call_since = Some(Instant::now());
+        if start.activity == Activity::Tune {
+            state.tune_call_asked_at = Some(start.asked_at);
         }
         Ok(())
     }
@@ -899,7 +928,7 @@ impl Transmitter {
     /// not on the air, or no longer for long.
     fn keyed(&self, client: Uuid, activity: Activity, taken: bool) -> Result<bool, TransmitEnd> {
         let mut state = self.shared.lock();
-        state.tune_call_since = None;
+        state.tune_call_asked_at = None;
         if !taken {
             // The rig may have heard the order: it is released as if it had
             state.arbiter.stop_any(TransmitEnd::RigError);
@@ -911,7 +940,7 @@ impl Transmitter {
         let now = Instant::now();
         state.arbiter.keyed(client, now);
         if activity == Activity::Tune && self.abilities.tuner_readable {
-            state.tuner_read_at = Some(now + TUNER_READ_EVERY);
+            state.tuner_read_at = Some(now + FIRST_TUNER_READING_AFTER);
         }
         let already_told = std::mem::replace(&mut state.on_the_air, true);
         Ok(!already_told)
@@ -1051,6 +1080,12 @@ impl TransceiverManager {
         if self.is_off() {
             return self.refuse(client, TransmitEnd::RigOff);
         }
+        let abilities = self.transmitter.abilities;
+        // The PTT ends a tuning too
+        if !abilities.ptt || (activity == Activity::Tune && !abilities.tune) {
+            warn!("{activity:?} refused: hamlib cannot do it with this rig");
+            return self.refuse(client, TransmitEnd::RigError);
+        }
 
         // A tuning has no voice, and needs no output. One just opened that has not played anything yet is none.
         let output = voice.filter(|output| output.plays());
@@ -1066,12 +1101,6 @@ impl TransceiverManager {
         // Nobody is on the air, nor goes there while the rig is locked: a refusal tells the receive state
         if self.is_off() {
             return self.refuse(client, TransmitEnd::RigOff);
-        }
-        let abilities = self.transmitter.abilities;
-        // The PTT ends a tuning too
-        if !abilities.ptt || (activity == Activity::Tune && !abilities.tune) {
-            warn!("{activity:?} refused: hamlib cannot do it with this rig");
-            return self.refuse(client, TransmitEnd::RigError);
         }
         if !self.may_transmit_here(&rig) {
             return self.refuse(client, TransmitEnd::Frequency);
@@ -1091,7 +1120,7 @@ impl TransceiverManager {
         // From here on, the thread that cuts tells the end, whatever it is
         self.transmitter.marker.write();
         // A stop that came since the acceptance: the thread that cuts waits for the rig, and removes the marker
-        self.transmitter.about_to_key(activity)?;
+        self.transmitter.about_to_key(start)?;
         let keying = &self.transmitter.keying;
         let ordered = catch_unwind(AssertUnwindSafe(|| match activity {
             Activity::Transmit => keying.set_ptt(&rig, true),
@@ -1233,7 +1262,7 @@ impl TransceiverManager {
                 return;
             };
             // The call has returned, or a release is due: they tell it
-            if state.tune_call_since.is_none() || state.on_the_air || state.release_due() {
+            if state.tune_call_asked_at.is_none() || state.on_the_air || state.release_due() {
                 return;
             }
             state.on_the_air = true;
@@ -1429,7 +1458,8 @@ impl TransceiverManager {
         }
     }
 
-    /// Ends a tuning the tuner has finished. A failed reading is made again: the tuning has a limit.
+    /// Ends a tuning the tuner has finished, if it was seen tuning. Otherwise nothing tells when it finishes: the client
+    /// stops, or the limit cuts it. A failed reading is made again, less often.
     fn read_tuner(&self) {
         let rig = self.rig();
         let tuning = {
@@ -1440,14 +1470,21 @@ impl TransceiverManager {
             return;
         }
         match self.transmitter.keying.tuner_status(&rig) {
-            Ok(status) if status != TUNER_TUNING => {
+            Ok(TUNER_TUNING) => self.transmitter.shared.lock().tuner_seen_tuning = true,
+            Ok(_) => {
                 let mut state = self.transmitter.shared.lock();
-                // Cut meanwhile or not, the tuner has finished
-                state.tuning_finished = true;
-                state.arbiter.stop_any(TransmitEnd::Released);
+                if state.tuner_seen_tuning {
+                    // Cut meanwhile or not, the tuner has finished
+                    state.tuning_finished = true;
+                    state.arbiter.stop_any(TransmitEnd::Released);
+                }
             }
-            Ok(_) => {}
-            Err(error) => warn!("Unable to read the antenna tuner: {error}"),
+            Err(error) => {
+                warn!("Unable to read the antenna tuner: {error}");
+                // It may have lasted until its timeout, with the rig locked
+                let mut state = self.transmitter.shared.lock();
+                state.tuner_read_at = Some(Instant::now() + TUNER_READ_EVERY);
+            }
         }
     }
 

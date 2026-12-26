@@ -112,7 +112,8 @@ syncTime = true
 #bandControl = "auto"
 
 # How long a client may transmit without a break, in seconds: the agent then
-# takes the rig off the air. From 10 to 900.
+# takes the rig off the air. From 10 to 900. A tuning is cut after 20 seconds,
+# or after this limit if it is shorter.
 #transmitTimeLimitSeconds = 180
 
 ###############################################################################
