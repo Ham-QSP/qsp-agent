@@ -65,8 +65,6 @@ const COMMAND_QUIET_MS: u64 = 500;
 /// No frequency command was received yet.
 const NO_COMMAND: u64 = u64::MAX;
 
-/// What to write to the rig to set the RIT: the offset, and the state of the switch when the rig has one. A rig
-/// without a switch is turned off with an offset of 0. The offset must be within the range the rig offers.
 /// The transmit levels and functions are left out of the caps: the manager never reads, sets or reports them, so
 /// that no client sees or commands them until the right to transmit is checked.
 fn without_transmit_settings(mut caps: RigCaps) -> RigCaps {
@@ -77,6 +75,8 @@ fn without_transmit_settings(mut caps: RigCaps) -> RigCaps {
     caps
 }
 
+/// What to write to the rig to set the RIT: the offset, and the state of the switch when the rig has one. A rig
+/// without a switch is turned off with an offset of 0. The offset must be within the range the rig offers.
 fn rit_writes(caps: Option<RigRitCaps>, rit: RigRit) -> Result<(i32, Option<bool>), IOError> {
     let caps = caps.filter(|caps| caps.settable).ok_or(IOError {
         message: "the transceiver cannot set the RIT".to_string(),

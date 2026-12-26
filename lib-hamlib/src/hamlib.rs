@@ -47,7 +47,7 @@ pub struct RigCaps {
 /// What the rig offers to transmit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RigTransmitCaps {
-    /// Hamlib can switch the PTT of the rig.
+    /// Hamlib can switch the PTT of the rig by CAT. A rig keyed by DTR, RTS or GPIO is reported as unable.
     pub ptt: bool,
     /// The rig can start its antenna tuner cycle (RIG_OP_TUNE).
     pub tune: bool,

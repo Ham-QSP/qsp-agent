@@ -53,6 +53,11 @@ fn rig_power_from_hamlib(status: powerstat_t) -> Option<RigPower> {
     }
 }
 
+/// A rig that is closed while it transmits is released this many times at most...
+const RELEASE_TRIES: u32 = 3;
+/// ...this long apart.
+const RELEASE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
 const RIG_VFO_CURR: u32 = 1 << 29;
 pub(crate) const RIG_PARM_BANDSELECT: u64 = 1024;
 pub struct Rig {
@@ -167,7 +172,8 @@ impl RigFunction {
         ]
     }
 
-    /// The hamlib bit of the function (RIG_FUNC_NB is bit 1, RIG_FUNC_NR bit 9).
+    /// The hamlib bit of the function (RIG_FUNC_NB is bit 1, RIG_FUNC_NR bit 9, RIG_FUNC_COMP bit 2, RIG_FUNC_TUNER
+    /// bit 30).
     pub(crate) fn setting(self) -> setting_t {
         match self {
             Self::NoiseBlanker => 1u64 << 1,
@@ -290,7 +296,7 @@ impl Drop for Rig {
             }
         }
         // A rig that is closed while it transmits stays on the air: it is released first
-        self.release_if_transmitting();
+        self.release_before_closing();
         // Frees the port, so that the rig can be connected again
         unsafe {
             hamlib_raw::rig_close(self.rig);
@@ -572,6 +578,22 @@ impl Rig {
             return false;
         }
         self.set_ptt(0, false).is_ok()
+    }
+
+    /// Takes the PTT off before the rig is closed: up to `RELEASE_TRIES` tries, `RELEASE_RETRY_PAUSE` apart. Does
+    /// not wait when the first try works or when the rig was not transmitting.
+    fn release_before_closing(&self) {
+        for attempt in 1..=RELEASE_TRIES {
+            if !self.transmitting.load(Ordering::SeqCst) || self.release_if_transmitting() {
+                return;
+            }
+            if attempt < RELEASE_TRIES {
+                std::thread::sleep(RELEASE_RETRY_PAUSE);
+            }
+        }
+        eprintln!(
+            "The PTT of the rig could not be released after {RELEASE_TRIES} tries: the rig may still be on the air"
+        );
     }
 
     /// Selects a band on the rig by its hamlib name (BAND20M). BANDSELECT is a parameter of the string list of
