@@ -38,8 +38,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //!   locked, so that nobody goes on the air between the check and the call.
 //! - The marker is written and removed with the rig locked.
 //! - The voice of the client goes to the rig from the answer of the rig to the PTT-on, before the client is told, until
-//!   a release is due. What is not played yet is dropped with the PTT-off, before the end is told. Both happen with the
-//!   rig locked.
+//!   a release is due. What is not played yet is dropped with the PTT-off, before the end is told, even if the session
+//!   of the client is over. The next order to transmit or to tune waits for what the sound card still holds. All this
+//!   happens with the rig locked.
 //! - A change of the state that makes something to do wakes the sleeping threads when the state is unlocked
 //!   (`LockedState`), whoever makes it.
 //! - An update tells the state read with the receivers locked: the last one sent is never older than the state.
@@ -966,7 +967,7 @@ impl TransceiverManager {
     }
 
     /// Puts the client on the air, or starts a tuning, and tells it the outcome through its updates: see the module.
-    /// `voice` is where its voice goes, for a transmission: without it, the start is refused.
+    /// `voice` is where its voice goes: without it, a transmission is refused. A tuning only clears it.
     /// It waits for the rig: not to be called from an async task. `Ok` means that the rig took the order; the client is
     /// then cut without `keep_transmitting`, at the time limit, or by `stop_transmitting`, even when that one comes
     /// before this call returns. After an error, it returns once the client knows it: the starts of a client called one
@@ -1007,14 +1008,11 @@ impl TransceiverManager {
             return self.refuse(client, TransmitEnd::RigOff);
         }
 
-        // A tuning has no voice
-        let voice = match activity {
-            Activity::Transmit => match voice.filter(|voice| !voice.is_lost()) {
-                None => return self.refuse(client, TransmitEnd::NoAudio),
-                voice => voice,
-            },
-            Activity::Tune => None,
-        };
+        // A tuning has no voice, and needs no output
+        let output = voice.filter(|output| !output.is_lost());
+        if output.is_none() && activity == Activity::Transmit {
+            return self.refuse(client, TransmitEnd::NoAudio);
+        }
 
         // Held until the rig has answered: see the orderings of the module
         let rig = self.rig();
@@ -1034,9 +1032,11 @@ impl TransceiverManager {
         if !self.may_transmit_here(&rig) {
             return self.refuse(client, TransmitEnd::Frequency);
         }
-        if voice.is_some() {
-            self.transmitter.voice.wait_for_the_tail();
+        // Nobody is on the air: whatever is left there is nobody's
+        if let Some(output) = &output {
+            output.clear();
         }
+        self.transmitter.voice.wait_for_the_tail();
         if let Err(end) = self.transmitter.accept(start) {
             return self.refuse(client, end);
         }
@@ -1057,8 +1057,8 @@ impl TransceiverManager {
             let mut receivers = self.update_receivers();
             let tell = self.transmitter.keyed(client, activity, ordered.is_ok())?;
             // Before the client is told: from then on it is heard
-            if let Some(voice) = voice {
-                self.transmitter.voice.open(client, voice);
+            if let (Activity::Transmit, Some(output)) = (activity, output) {
+                self.transmitter.voice.open(client, output);
             }
             if tell {
                 send_parameter(&mut receivers, None, self.transmitter.status(None));

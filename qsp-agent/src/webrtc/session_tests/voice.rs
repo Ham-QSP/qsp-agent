@@ -27,6 +27,10 @@ struct Speaking(tokio::task::JoinHandle<()>);
 
 impl Speaking {
     fn of(client: &Arc<TestClient>, tone: f64) -> Self {
+        Self::with(client, 0, tone)
+    }
+
+    fn with(client: &Arc<TestClient>, microphone: usize, tone: f64) -> Self {
         let client = client.clone();
         Self(tokio::spawn(async move {
             // A whole number of periods: it goes on without a break
@@ -34,7 +38,7 @@ impl Speaking {
             let mut clock = tokio::time::interval(Duration::from_millis(20));
             for packet in packets.iter().cycle() {
                 clock.tick().await;
-                client.speak(packet).await;
+                client.speak_into(microphone, packet).await;
             }
         }))
     }
@@ -321,4 +325,143 @@ async fn a_session_that_ends_leaves_nothing_that_listens() {
         "the rig released",
     )
     .await;
+}
+
+/// A manager of this rig whose sessions share one sound card.
+fn station(
+    transceiver: &Arc<TransceiverManager>,
+    output: &Arc<TestSink>,
+) -> (Arc<WebrtcSessionManager>, Resources) {
+    let transceiver = transceiver.clone();
+    let mut resources = resources_with(true, move || Ok(transceiver.clone()));
+    let card = output.clone();
+    resources.output = crate::on_demand::OnDemand::new(
+        "Test audio output",
+        move || Ok(Box::new(card.clone()) as Box<dyn AudioSink>),
+        Duration::ZERO,
+    );
+    (
+        manager_of(&resources, Duration::from_millis(300)),
+        resources,
+    )
+}
+
+/// A client of the station that may transmit, whose voice has an output.
+async fn joins(manager: &Arc<WebrtcSessionManager>) -> (Arc<TestClient>, String) {
+    let (client, uuid) = connect_client_that(manager, true).await;
+    greet(&client).await;
+    // Refused until the output is open for this session
+    for _ in 0..100 {
+        client.send(transmit(Action::Start)).await;
+        let told = next_told(&client).await;
+        if told == ON_THE_AIR {
+            client.send(transmit(Action::Stop)).await;
+            assert_eq!(next_told(&client).await, RELEASED);
+            return (Arc::new(client), uuid);
+        }
+        assert_eq!(told.2, End::RefusedNoAudio);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no output");
+}
+
+/// The other client keeps the sound card open.
+#[tokio::test]
+async fn nothing_is_left_in_the_card_by_a_session_that_ends_on_the_air() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, _, _state) = rig();
+    let output = Arc::default();
+    let (manager, resources) = station(&transceiver, &output);
+    let (other, _) = joins(&manager).await;
+    // Another squelch each time: the settings are told again to everyone when a client comes
+    for (action, squelch) in [(Action::Start, 0.25), (Action::Tune, 0.75)] {
+        let (client, uuid) = joins(&manager).await;
+        told_so_far(&other, squelch).await;
+        let speaking = Speaking::of(&client, 1000.0);
+        let _alive = [&client, &other].map(|client| KeepAlive::of(client));
+        client.send(transmit(Action::Start)).await;
+        assert_eq!(next_told(&other).await, ANOTHER_ON_THE_AIR);
+        hear_more(&output).await;
+
+        manager.delete_session(uuid).await;
+
+        assert_eq!(next_told(&other).await.2, End::ClientGone);
+        assert!(resources.output.is_open());
+        assert!(output.is_clear(), "the voice of the client gone is left");
+        drop(speaking);
+
+        other.send(transmit(action)).await;
+        assert!(next_told(&other).await.1, "on the air");
+        assert!(output.is_clear());
+        if action == Action::Start {
+            let _speaking = Speaking::of(&other, 2000.0);
+            let heard = hear_more(&output).await;
+            assert!(loudness_at(2000.0, &heard) > 0.3);
+            assert!(loudness_at(1000.0, &heard) < 0.01);
+        }
+        other.send(transmit(Action::Stop)).await;
+        assert_eq!(next_told(&other).await, RELEASED);
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_ends_does_not_touch_the_voice_of_another() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, _, _state) = rig();
+    let output: Arc<TestSink> = Arc::default();
+    let (manager, _resources) = station(&transceiver, &output);
+    let (client, _) = joins(&manager).await;
+    let (_other, uuid) = joins(&manager).await;
+    told_so_far(&client, 0.5).await;
+    let _speaking = Speaking::of(&client, 1000.0);
+    let _alive = KeepAlive::of(&client);
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(next_told(&client).await, ON_THE_AIR);
+    hear_more(&output).await;
+    let clears = output.overs.lock().unwrap().len();
+
+    manager.delete_session(uuid).await;
+
+    let heard = hear_more(&output).await;
+    assert!(loudness_at(1000.0, &heard) > 0.3);
+    assert_eq!(output.overs.lock().unwrap().len(), clears);
+}
+
+/// A client may offer several audio tracks: one is its microphone.
+#[tokio::test]
+async fn only_one_track_of_a_client_is_played() {
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, _, _state) = rig();
+    let output: Arc<TestSink> = Arc::default();
+    let mut resources = TestResources::ready(transceiver.clone(), flume::unbounded().1);
+    resources.client.can_transmit = true;
+    resources.voice.send_replace(Some(output.clone()));
+    let view = resources.view();
+    let (client, _session) = TestClient::connect_with(None, 2, |offer| async move {
+        let session = WebrtcSession::create_session(offer, view, Vec::new()).await?;
+        let agent_sdp = session.agent_sdp.as_ref().clone();
+        Ok((session, agent_sdp))
+    })
+    .await;
+    greet(&client).await;
+    let client = Arc::new(client);
+    let _speaking = [
+        Speaking::with(&client, 0, 1000.0),
+        Speaking::with(&client, 1, 2000.0),
+    ];
+    let _alive = KeepAlive::of(&client);
+    client.send(transmit(Action::Start)).await;
+    assert_eq!(next_told(&client).await, ON_THE_AIR);
+
+    let before = Instant::now();
+    let sound = output.heard().len();
+    hear_more(&output).await;
+    hear_more(&output).await;
+    // Two tracks give twice the sound
+    let heard = output.heard().len() - sound;
+    let elapsed = before.elapsed().as_secs_f64();
+    assert!((heard as f64) < 48_000.0 * (elapsed + 0.3) * 1.3);
+    let heard = hear_more(&output).await;
+    let tones = [1000.0, 2000.0].map(|tone| loudness_at(tone, &heard) > 0.05);
+    assert_eq!(tones.iter().filter(|heard| **heard).count(), 1);
 }

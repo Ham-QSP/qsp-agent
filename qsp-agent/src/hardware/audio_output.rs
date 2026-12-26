@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! The sound card that plays the voice of the client on the air into the rig. What needs the card itself (the opening
 //! and the stream) is not covered by the tests, which run without one.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,7 +28,7 @@ use cpal::{
 use tracing::{debug, info, warn};
 
 use crate::audio::playout::{Playout, SAMPLE_RATE};
-use crate::audio::AudioSink;
+use crate::audio::{AudioSink, SHORTEST_TAIL};
 use crate::configuration::Audio;
 use crate::hardware::audio_device::device_id;
 use crate::hardware::audio_io::{capture_buffer_sizes, find_named};
@@ -41,8 +40,17 @@ const FORMATS: [SampleFormat; 4] = [
     SampleFormat::I24,
     SampleFormat::I16,
 ];
-/// The sound card asks for samples every 21 ms: one that has asked for nothing for this long is gone.
+/// The sound card asks for samples every 21 ms: one that has played nothing for this long, or for three of its periods,
+/// is gone.
 const SILENT_CARD: Duration = Duration::from_secs(1);
+
+/// An xrun that comes this soon after the card asked for a buffer is the failure to write it.
+const WRITE_FAILED_WITHIN: Duration = Duration::from_millis(10);
+const XRUN_LOG_EVERY: Duration = Duration::from_secs(10);
+/// Added to what the card is known to hold.
+const TAIL_MARGIN: Duration = Duration::from_millis(17);
+/// No card is waited for longer: a start must be answered.
+const LONGEST_TAIL: Duration = Duration::from_millis(500);
 
 /// The loudest sample: 1.0 is one too many for the integer formats.
 const LOUDEST: f32 = 1.0 - f32::EPSILON;
@@ -66,6 +74,10 @@ impl AudioSink for AudioOutput {
     fn is_lost(&self) -> bool {
         self.health.is_lost(Instant::now())
     }
+
+    fn tail(&self) -> Duration {
+        self.health.tail()
+    }
 }
 
 /// Even after a panic elsewhere: the thread of the sound card never panics. It is never locked for long.
@@ -77,7 +89,7 @@ impl AudioOutput {
     pub fn new(configuration: &Audio) -> Result<Self> {
         let host = cpal::default_host();
         let device = output_device(&host, configuration.output_device.as_deref())?;
-        info!(
+        debug!(
             "Audio output device: {} ({})",
             device
                 .description()
@@ -106,7 +118,8 @@ impl AudioOutput {
         device: &Device,
         config: &SupportedStreamConfig,
     ) -> Result<Self> {
-        let channels = usize::from(config.channels());
+        let channels = usize::from(config.channels()).max(1);
+        let rate = f64::from(config.sample_rate().max(1));
         let mut last_error = None;
         for buffer_size in capture_buffer_sizes() {
             let mut stream_config = config.config();
@@ -117,13 +130,18 @@ impl AudioOutput {
             let stream = device
                 .build_output_stream(
                     stream_config,
-                    move |out: &mut [T], _| {
-                        called.called(Instant::now());
+                    move |out: &mut [T], info| {
+                        let frames = out.len() / channels;
+                        let period = Duration::from_secs_f64(frames as f64 / rate);
+                        let times = info.timestamp();
+                        let queued = times.playback.saturating_duration_since(times.callback);
+                        called.called(Instant::now(), period, queued);
                         lock(&played).fill(out, channels);
                     },
                     move |error| {
-                        warn!("An error occurred on the audio output: {error}");
-                        failing.error(error.kind());
+                        if failing.error(error.kind(), Instant::now()) {
+                            warn!("An error occurred on the audio output: {error}");
+                        }
                     },
                     None,
                 )
@@ -131,11 +149,12 @@ impl AudioOutput {
             match stream {
                 Ok(stream) => {
                     info!(
-                        "Audio output: {} Hz, {channels} channels, {:?}, buffer size {buffer_size:?}",
+                        "Audio output on {}: {} Hz, {channels} channels, {:?}, buffer size {buffer_size:?}",
+                        device_id(device).unwrap_or_default(),
                         config.sample_rate(),
                         config.sample_format()
                     );
-                    health.called(Instant::now());
+                    health.opened(Instant::now());
                     return Ok(Self {
                         _stream: Mutex::new(stream),
                         player,
@@ -210,50 +229,101 @@ impl Player {
     }
 }
 
-/// Whether the sound card still plays.
-struct Health {
-    opened: Instant,
-    /// The last time it asked for samples, in milliseconds since the opening.
-    last_call: AtomicU64,
-    failed: AtomicBool,
+/// Whether the sound card still plays, and what it holds.
+struct Health(Mutex<Card>);
+
+struct Card {
+    /// The last time it is known to have played.
+    played: Instant,
+    called: Instant,
+    /// The buffers it asked for since the last xrun.
+    calls: u32,
+    failed: bool,
+    period: Duration,
+    /// The longest it was known to hold.
+    held: Duration,
+    xrun_logged: Option<Instant>,
+    tail_logged: bool,
 }
 
 impl Health {
     fn new(now: Instant) -> Self {
-        Self {
-            opened: now,
-            last_call: AtomicU64::new(0),
-            failed: AtomicBool::new(false),
+        Self(Mutex::new(Card {
+            played: now,
+            called: now,
+            calls: 0,
+            failed: false,
+            period: Duration::ZERO,
+            held: Duration::ZERO,
+            xrun_logged: None,
+            tail_logged: false,
+        }))
+    }
+
+    /// The time of its opening does not count.
+    fn opened(&self, now: Instant) {
+        self.lock().played = now;
+    }
+
+    /// Even after a panic elsewhere. Never locked for long: the thread of the sound card needs it.
+    fn lock(&self) -> MutexGuard<'_, Card> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The card asks for a buffer that lasts `period`, while it still holds `queued`.
+    fn called(&self, now: Instant, period: Duration, queued: Duration) {
+        let mut card = self.lock();
+        card.called = now;
+        card.period = period;
+        card.held = card.held.max(period * 2).max(queued + period);
+        // It holds two: a third one has room only once it has played
+        card.calls = card.calls.saturating_add(1);
+        if card.calls > 2 {
+            card.played = now;
         }
     }
 
-    fn called(&self, now: Instant) {
-        self.last_call.store(self.since(now), Ordering::Relaxed);
-    }
-
-    fn since(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.opened).as_millis() as u64
-    }
-
-    fn error(&self, kind: ErrorKind) {
+    /// Tells whether to log it.
+    fn error(&self, kind: ErrorKind, now: Instant) -> bool {
+        let mut card = self.lock();
+        if kind == ErrorKind::Xrun {
+            // At once after a call, the buffer was not taken. Later, the card has played it, and run dry.
+            if card.calls > 0 && now.saturating_duration_since(card.called) >= WRITE_FAILED_WITHIN {
+                card.played = now;
+            }
+            card.calls = 0;
+            let log = card
+                .xrun_logged
+                .is_none_or(|at| now.saturating_duration_since(at) >= XRUN_LOG_EVERY);
+            if log {
+                card.xrun_logged = Some(now);
+            }
+            return log;
+        }
         // The card goes on after these ones. An end it does not tell is seen by its silence.
         let harmless = matches!(
             kind,
-            ErrorKind::Xrun
-                | ErrorKind::DeviceChanged
-                | ErrorKind::RealtimeDenied
-                | ErrorKind::DeviceBusy
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied | ErrorKind::DeviceBusy
         );
-        if !harmless {
-            self.failed.store(true, Ordering::Relaxed);
-        }
+        card.failed |= !harmless;
+        true
     }
 
     fn is_lost(&self, now: Instant) -> bool {
-        let silent = self
-            .since(now)
-            .saturating_sub(self.last_call.load(Ordering::Relaxed));
-        self.failed.load(Ordering::Relaxed) || silent > SILENT_CARD.as_millis() as u64
+        let card = self.lock();
+        let limit = SILENT_CARD.max(card.period * 3);
+        card.failed || now.saturating_duration_since(card.played) > limit
+    }
+
+    /// How long the card may play after the last sample it was given.
+    fn tail(&self) -> Duration {
+        let mut card = self.lock();
+        let held = card.held + TAIL_MARGIN;
+        let tail = held.clamp(SHORTEST_TAIL, LONGEST_TAIL);
+        if tail > SHORTEST_TAIL && !std::mem::replace(&mut card.tail_logged, true) {
+            info!("The sound card holds {held:?} of sound: {tail:?} between two transmissions");
+        }
+        tail
     }
 }
 
@@ -429,18 +499,30 @@ mod tests {
         assert_eq!(out, [0.0; 500]);
     }
 
+    const PERIOD: Duration = Duration::from_micros(21_333);
+
+    /// A card opened at the instant returned, that has played for `ms`.
+    fn playing_for(ms: u64) -> (Health, Instant) {
+        let opened = Instant::now();
+        let health = Health::new(opened);
+        for at in (0..=ms).step_by(20) {
+            health.called(opened + Duration::from_millis(at), PERIOD, PERIOD);
+        }
+        (health, opened)
+    }
+
     #[test]
     fn a_card_that_fails_or_stops_asking_is_lost() {
+        let after = |opened: Instant, ms| opened + Duration::from_millis(ms);
         let opened = Instant::now();
-        let after = |ms| opened + Duration::from_millis(ms);
         let health = Health::new(opened);
-        assert!(!health.is_lost(after(900)));
-        assert!(health.is_lost(after(1100)));
-        health.called(after(5000));
-        assert!(!health.is_lost(after(5900)));
+        assert!(!health.is_lost(after(opened, 900)));
+        assert!(health.is_lost(after(opened, 1100)));
+        let (health, opened) = playing_for(5000);
+        assert!(!health.is_lost(after(opened, 5900)));
         // A clock read before the call
-        assert!(!health.is_lost(after(4000)));
-        assert!(health.is_lost(after(6100)));
+        assert!(!health.is_lost(after(opened, 4000)));
+        assert!(health.is_lost(after(opened, 6100)));
 
         for harmless in [
             ErrorKind::Xrun,
@@ -449,13 +531,93 @@ mod tests {
             ErrorKind::DeviceBusy,
         ] {
             let health = Health::new(opened);
-            health.error(harmless);
+            health.error(harmless, opened);
             assert!(!health.is_lost(opened), "{harmless:?}");
         }
         for fatal in [ErrorKind::DeviceNotAvailable, ErrorKind::StreamInvalidated] {
             let health = Health::new(opened);
-            health.error(fatal);
+            assert!(health.error(fatal, opened));
             assert!(health.is_lost(opened), "{fatal:?}");
         }
+    }
+
+    /// A card with long buffers asks less often than the limit of the others.
+    #[test]
+    fn a_slow_card_is_not_lost() {
+        let opened = Instant::now();
+        let health = Health::new(opened);
+        for call in 0..5 {
+            let now = opened + Duration::from_millis(call * 800);
+            assert!(!health.is_lost(now), "call {call}");
+            health.called(now, Duration::from_millis(800), Duration::ZERO);
+        }
+        assert!(!health.is_lost(opened + Duration::from_millis(3200 + 1500)));
+        assert!(health.is_lost(opened + Duration::from_millis(3200 + 2500)));
+    }
+
+    /// cpal asks for a buffer, then fails to write it: the card asks and plays nothing.
+    #[test]
+    fn a_card_whose_writes_all_fail_is_lost() {
+        // Each write, or every other one: the card holds two buffers before it starts
+        for writes_between in [1, 2] {
+            let (health, opened) = playing_for(1000);
+            let mut lost_at = None;
+            for call in 0..200u64 {
+                let now = opened + Duration::from_millis(1020 + call * 10);
+                health.called(now, PERIOD, Duration::ZERO);
+                if call % writes_between == 0 {
+                    health.error(ErrorKind::Xrun, now + Duration::from_micros(200));
+                }
+                if lost_at.is_none() && health.is_lost(now) {
+                    lost_at = Some(call * 10);
+                }
+            }
+            let lost_at = lost_at.expect("lost");
+            assert!((900..1200).contains(&lost_at), "{lost_at} ms");
+        }
+    }
+
+    #[test]
+    fn a_card_that_only_runs_dry_now_and_then_is_not_lost() {
+        // Isolated failures, then one after each two buffers it has played
+        for (between, xrun_after_ms) in [(10, 0), (2, 21)] {
+            let (health, opened) = playing_for(1000);
+            for call in 0..500u64 {
+                let now = opened + Duration::from_millis(1021 + call * 21);
+                health.called(now, PERIOD, Duration::ZERO);
+                if call % between == 0 {
+                    health.error(ErrorKind::Xrun, now + Duration::from_millis(xrun_after_ms));
+                }
+                assert!(!health.is_lost(now), "call {call}, one of {between}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_of_xruns_does_not_fill_the_log() {
+        let (health, opened) = playing_for(0);
+        let logged = (0..3000u64)
+            .filter(|n| health.error(ErrorKind::Xrun, opened + Duration::from_millis(n * 10)))
+            .count();
+        assert_eq!(logged, 3, "every 10 s");
+    }
+
+    #[test]
+    fn the_tail_is_what_the_card_holds() {
+        let ms = Duration::from_millis;
+        let tail = |period, queued| {
+            let health = Health::new(Instant::now());
+            health.called(Instant::now(), period, queued);
+            health.called(Instant::now(), period, Duration::ZERO);
+            health.tail()
+        };
+        // Not asked for anything yet
+        assert_eq!(Health::new(Instant::now()).tail(), ms(60));
+        assert_eq!(tail(PERIOD, PERIOD), ms(60));
+        assert_eq!(tail(ms(5), ms(5)), ms(60));
+        // Two periods of 100 ms, then more periods than two
+        assert_eq!(tail(ms(100), ms(100)), ms(217));
+        assert_eq!(tail(ms(50), ms(150)), ms(217));
+        assert_eq!(tail(ms(2000), ms(0)), ms(500));
     }
 }

@@ -58,6 +58,9 @@ impl AudioSource for AudioBroadcast {
     }
 }
 
+/// The two periods of 1024 frames a sound card holds, and a margin.
+pub const SHORTEST_TAIL: Duration = Duration::from_millis(60);
+
 /// Where the voice of the client on the air goes: the audio input of the rig. Mono samples at 48 kHz.
 pub trait AudioSink: Send + Sync {
     /// Never waits.
@@ -65,6 +68,11 @@ pub trait AudioSink: Send + Sync {
 
     /// Forgets what is not played yet.
     fn clear(&self);
+
+    /// How long the sound card may still play what it holds after a `clear`.
+    fn tail(&self) -> Duration {
+        SHORTEST_TAIL
+    }
 
     /// Nothing is played anymore: it must be opened again.
     fn is_lost(&self) -> bool {

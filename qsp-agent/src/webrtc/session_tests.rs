@@ -1506,8 +1506,8 @@ pub(crate) struct TestClient {
     last_audio_payload_type: Arc<std::sync::Mutex<Option<u8>>>,
     /// Answer SDP of the agent.
     answer_sdp: String,
-    /// The microphone of the client, unless it only listens.
-    microphone: Option<Microphone>,
+    /// The microphones of the client: none when it only listens.
+    microphones: Vec<Microphone>,
     /// Decoded messages received on the data channel.
     messages: Receiver<AgentControlMessage>,
 }
@@ -1562,7 +1562,7 @@ impl Microphone {
             std::time::Instant::now(),
             MediaStreamTrack::new(
                 "client".to_owned(),
-                "microphone".to_owned(),
+                format!("microphone-{ssrc}"),
                 "microphone".to_owned(),
                 RtpCodecKind::Audio,
                 vec![RTCRtpEncodingParameters {
@@ -1598,13 +1598,24 @@ impl TestClient {
     where
         Fut: Future<Output = Result<(T, String)>>,
     {
-        Self::connect_with_opus_payload_type(None, agent).await
+        Self::connect_with(None, 1, agent).await
     }
 
     /// `connect`, with the client offering only Opus under `opus_payload_type`
     /// when given, and without a microphone (default codecs otherwise).
     async fn connect_with_opus_payload_type<T, Fut>(
         opus_payload_type: Option<u8>,
+        agent: impl FnOnce(String) -> Fut,
+    ) -> (TestClient, T)
+    where
+        Fut: Future<Output = Result<(T, String)>>,
+    {
+        Self::connect_with(opus_payload_type, 0, agent).await
+    }
+
+    async fn connect_with<T, Fut>(
+        opus_payload_type: Option<u8>,
+        microphone_count: usize,
         agent: impl FnOnce(String) -> Fut,
     ) -> (TestClient, T)
     where
@@ -1655,22 +1666,22 @@ impl TestClient {
                 .unwrap(),
         );
 
-        let microphone = match opus_payload_type {
-            None => Some(Microphone::of(&peer_connection).await),
-            Some(_) => {
-                peer_connection
-                    .add_transceiver_from_kind(
-                        RtpCodecKind::Audio,
-                        Some(RTCRtpTransceiverInit {
-                            direction: RTCRtpTransceiverDirection::Recvonly,
-                            ..Default::default()
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                None
-            }
-        };
+        let mut microphones = Vec::new();
+        for _ in 0..microphone_count {
+            microphones.push(Microphone::of(&peer_connection).await);
+        }
+        if microphones.is_empty() {
+            peer_connection
+                .add_transceiver_from_kind(
+                    RtpCodecKind::Audio,
+                    Some(RTCRtpTransceiverInit {
+                        direction: RTCRtpTransceiverDirection::Recvonly,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+        }
 
         let data_channel = peer_connection
             .create_data_channel("qsp-control", None)
@@ -1716,7 +1727,7 @@ impl TestClient {
                 audio_payloads,
                 last_audio_payload_type,
                 answer_sdp: agent_sdp,
-                microphone,
+                microphones,
                 messages,
             },
             agent_value,
@@ -1730,7 +1741,11 @@ impl TestClient {
 
     /// Sends a packet of 20 ms of its voice.
     async fn speak(&self, packet: &[u8]) {
-        let microphone = self.microphone.as_ref().expect("a microphone");
+        self.speak_into(0, packet).await;
+    }
+
+    async fn speak_into(&self, microphone: usize, packet: &[u8]) {
+        let microphone = &self.microphones[microphone];
         let sample = rtc::media::Sample {
             data: Bytes::copy_from_slice(packet),
             duration: Duration::from_millis(20),

@@ -24,7 +24,7 @@ use hamlib::rig::{Rig, RigPower};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 pub const LONG: Duration = Duration::from_secs(600);
@@ -53,6 +53,7 @@ pub enum Order {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Logged {
     pub order: Order,
+    pub at: Instant,
     pub marker: bool,
     pub power: Option<RigPower>,
     /// The state of the rig was read already.
@@ -82,6 +83,7 @@ impl Script {
     fn log(&self, rig: &Rig, order: Order) {
         self.log.lock().unwrap().push(Logged {
             order,
+            at: Instant::now(),
             marker: self.marker_file.exists(),
             power: rig.get_power().ok(),
             // The dummy rig starts on 145 MHz

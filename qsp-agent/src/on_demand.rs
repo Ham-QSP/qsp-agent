@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 use anyhow::{anyhow, Result};
 use std::ops::Deref;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -284,6 +284,11 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
 }
 
 impl<R: Send + Sync + 'static> Lease<R> {
+    /// The shared resource as long as somebody holds it open, without holding it open.
+    pub fn downgrade(&self) -> Weak<R> {
+        Arc::downgrade(&self.resource)
+    }
+
     /// The shared resource, for the tests that check it is the same one.
     #[cfg(test)]
     pub fn resource(&self) -> Arc<R> {

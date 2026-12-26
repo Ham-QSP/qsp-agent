@@ -46,14 +46,13 @@ pub async fn play_voice(
     client: Uuid,
     transceiver: watch::Receiver<Option<Arc<TransceiverManager>>>,
 ) {
-    let mut decoder = match VoiceDecoder::new() {
-        Ok(decoder) => decoder,
+    let mut voice = match Voice::new() {
+        Ok(voice) => voice,
         Err(error) => {
             error!("The voice of the client {client} is not played: {error}");
             return drain(track).await;
         }
     };
-    let mut transmission = None;
     let mut source = None;
     while let Some(event) = track.poll().await {
         let TrackRemoteEvent::OnRtpPacket(packet) = event else {
@@ -78,14 +77,39 @@ pub async fn play_voice(
         let Some(current) = manager.voice_on_the_air(client) else {
             continue;
         };
-        if transmission.replace(current) != Some(current) {
-            // It owes nothing to the transmission before
-            decoder.restart();
-        }
-        let samples = decoder.decode(packet.header.sequence_number, &packet.payload);
+        let header = &packet.header;
+        let samples = voice.decode(
+            (current, header.ssrc),
+            header.sequence_number,
+            &packet.payload,
+        );
         manager.play_voice(client, current, &samples);
     }
     debug!("The audio track of the client {client} ended");
+}
+
+/// The voice of a client, one transmission after the other.
+struct Voice {
+    decoder: VoiceDecoder,
+    /// The transmission and the source (SSRC) of the last packet.
+    from: Option<(u64, u32)>,
+}
+
+impl Voice {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            decoder: VoiceDecoder::new()?,
+            from: None,
+        })
+    }
+
+    /// The sound of a packet, which owes nothing to another transmission, nor to another source.
+    fn decode(&mut self, from: (u64, u32), sequence: u16, payload: &[u8]) -> Vec<f32> {
+        if self.from.replace(from) != Some(from) {
+            self.decoder.restart();
+        }
+        self.decoder.decode(sequence, payload)
+    }
 }
 
 /// Decodes the Opus packets of a voice into mono samples at 48 kHz. Nothing in the packets is trusted.
@@ -269,6 +293,57 @@ mod tests {
         let mut decoder = self::decoder();
         assert_eq!(decoder.decode(65535, &packets[0]).len(), PACKET);
         assert_eq!(decoder.decode(1, &packets[2]).len(), 2 * PACKET);
+    }
+
+    /// The numbers of the packets go on while the client is off the air: its first packet back is no loss.
+    #[test]
+    fn a_transmission_and_a_source_owe_nothing_to_the_one_before() {
+        let first = tone_packets(1000.0, 10, 1);
+        let next = tone_packets(400.0, 10, 1);
+        let alone = decode_all(&mut decoder(), &numbered(0, &next));
+        for (from, sequence) in [((2, 7), 13), ((2, 7), 5), ((1, 8), 13), ((1, 8), 9)] {
+            let mut voice = Voice::new().unwrap();
+            for (sequence, packet) in numbered(0, &first) {
+                assert_eq!(voice.decode((1, 7), sequence, packet).len(), PACKET);
+            }
+            let heard: Vec<f32> = numbered(sequence, &next)
+                .into_iter()
+                .flat_map(|(sequence, packet)| voice.decode(from, sequence, packet))
+                .collect();
+            assert_eq!(heard, alone, "{from:?} at {sequence}");
+        }
+    }
+
+    /// A sound that starts in the packet lost cannot be guessed from those before it.
+    #[test]
+    fn the_packet_that_follows_a_lost_one_brings_its_copy() {
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        encoder.set_inband_fec(true).unwrap();
+        encoder.set_packet_loss_perc(30).unwrap();
+        encoder.set_bitrate(opus::Bitrate::Bits(24_000)).unwrap();
+        let packets: Vec<Vec<u8>> = (0..40)
+            .map(|packet| {
+                let tone = if packet < 20 { 300.0 } else { 900.0 };
+                let samples: Vec<f32> = (packet * PACKET..(packet + 1) * PACKET)
+                    .map(|n| {
+                        (std::f64::consts::TAU * tone * n as f64 / 48_000.0).sin() as f32 * 0.5
+                    })
+                    .collect();
+                encoder.encode_vec_float(&samples, 1275).unwrap()
+            })
+            .collect();
+        let mut received = numbered(0, &packets);
+        received.remove(21);
+
+        let samples = decode_all(&mut decoder(), &received[..22]);
+        let made_up = &samples[21 * PACKET..22 * PACKET];
+        // As if it had not been lost
+        let whole = decode_all(&mut decoder(), &numbered(0, &packets));
+        let sent = &whole[21 * PACKET..22 * PACKET];
+        let difference: f32 = made_up.iter().zip(sent).map(|(a, b)| (a - b).powi(2)).sum();
+        let energy: f32 = sent.iter().map(|a| a * a).sum();
+        assert!(difference < 0.1 * energy, "{}", difference / energy);
     }
 
     #[test]

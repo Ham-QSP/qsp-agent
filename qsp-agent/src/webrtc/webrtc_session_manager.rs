@@ -25,7 +25,9 @@ use crate::audio::{AudioSink, AudioSource};
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
 use crate::subsystem_status::SubsystemStatus;
-use crate::webrtc::session_resources::{ClientAccess, ResourcePreparation, AUDIO_RETRY_DELAYS};
+use crate::webrtc::session_resources::{
+    ClientAccess, ResourcePreparation, AUDIO_RETRY_DELAYS, OUTPUT_RETRY,
+};
 use crate::webrtc::webrtc_session::WebrtcSession;
 
 const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
@@ -74,6 +76,7 @@ impl WebrtcSessionManager {
             transceiver,
             preparation: ResourcePreparation {
                 audio_retry_delays: AUDIO_RETRY_DELAYS.to_vec(),
+                output_retry: OUTPUT_RETRY,
                 auto_power,
             },
             error_close_delay: TRANSCEIVER_ERROR_CLOSE_DELAY,
@@ -92,6 +95,7 @@ impl WebrtcSessionManager {
         Self {
             preparation: ResourcePreparation {
                 audio_retry_delays,
+                output_retry: Duration::from_millis(50),
                 auto_power,
             },
             error_close_delay,

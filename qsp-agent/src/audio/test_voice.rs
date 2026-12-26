@@ -16,10 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! A voice for the tests: what a client sends, and what is heard of it.
 
 use std::f64::consts::TAU;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use super::AudioSink;
+use super::{AudioSink, SHORTEST_TAIL};
 
 /// An audio output that keeps what it gets.
 #[derive(Default)]
@@ -27,6 +28,8 @@ pub(crate) struct TestSink {
     /// The samples between two `clear`.
     pub overs: Mutex<Vec<Vec<f32>>>,
     pub lost: AtomicBool,
+    /// `SHORTEST_TAIL` when it is 0.
+    pub tail_ms: AtomicU64,
 }
 
 impl AudioSink for TestSink {
@@ -42,6 +45,13 @@ impl AudioSink for TestSink {
         self.overs.lock().unwrap().push(Vec::new());
     }
 
+    fn tail(&self) -> Duration {
+        match self.tail_ms.load(Ordering::SeqCst) {
+            0 => SHORTEST_TAIL,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
     fn is_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
     }
@@ -54,6 +64,10 @@ impl<T: AudioSink + ?Sized> AudioSink for Arc<T> {
 
     fn clear(&self) {
         (**self).clear();
+    }
+
+    fn tail(&self) -> Duration {
+        (**self).tail()
     }
 
     fn is_lost(&self) -> bool {

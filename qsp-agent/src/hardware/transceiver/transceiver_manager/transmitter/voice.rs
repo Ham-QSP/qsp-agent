@@ -20,11 +20,8 @@ use crate::audio::AudioSink;
 use crate::hardware::transceiver::transmit::{Activity, TransmitEnd};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use uuid::Uuid;
-
-/// What the sound card may still play once the output is cleared: the two periods of 1024 frames it holds, and a margin.
-const SOUND_CARD_TAIL: Duration = Duration::from_millis(60);
 
 /// Open from the PTT-on to the PTT-off of a transmission, to its client only.
 #[derive(Default)]
@@ -35,8 +32,8 @@ struct Gate {
     open: Option<OpenGate>,
     /// The transmissions with a voice so far.
     transmissions: u64,
-    /// When the last transmission that was heard ended.
-    last_heard: Option<Instant>,
+    /// When the sound card has played all it held of the last transmission.
+    silent_at: Option<Instant>,
 }
 
 struct OpenGate {
@@ -71,16 +68,17 @@ impl VoiceGate {
         if let Some(open) = gate.open.take() {
             open.output.clear();
             if open.heard {
-                gate.last_heard = Some(Instant::now());
+                gate.silent_at = Some(Instant::now() + open.output.tail());
             }
         }
     }
 
-    /// Waits until the sound card has played what it held of the last transmission: it is not heard in the next one.
+    /// Waits until the sound card has played what it held of the last transmission, which cannot be cleared: it is not
+    /// heard with the next client on the air.
     pub fn wait_for_the_tail(&self) {
-        let last_heard = self.lock().last_heard;
-        if let Some(left) = last_heard.and_then(|at| SOUND_CARD_TAIL.checked_sub(at.elapsed())) {
-            thread::sleep(left);
+        let silent_at = self.lock().silent_at;
+        if let Some(silent_at) = silent_at {
+            thread::sleep(silent_at.saturating_duration_since(Instant::now()));
         }
     }
 }
@@ -142,6 +140,7 @@ mod tests {
     };
     use crate::webrtc::session_tests::hamlib_test_guard;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     #[track_caller]
@@ -317,23 +316,62 @@ mod tests {
         assert!(sink.heard().is_empty());
     }
 
-    /// What the sound card has already taken cannot be cleared: it is played before the rig is keyed again.
+    /// What the sound card has already taken cannot be cleared: it is played before the rig is on the air again, to
+    /// transmit or to tune, with an output or not.
     #[tokio::test]
-    async fn the_next_transmission_waits_for_the_end_of_the_sound_card() {
+    async fn the_next_on_the_air_waits_for_the_end_of_the_sound_card() {
         let _guard = hamlib_test_guard().await;
-        let (manager, _, _state) = rig();
-        let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
-        let sink = Arc::new(TestSink::default());
-        start(&manager, client, Activity::Transmit, Some(&sink)).unwrap();
-        let transmission = manager.voice_on_the_air(client).unwrap();
-        manager.play_voice(client, transmission, &[0.5; 10]);
-        let before = Instant::now();
-        stop(&manager, client);
+        for (activity, order, output, tail_ms) in [
+            (Activity::Transmit, Order::PttOn, true, 0),
+            (Activity::Transmit, Order::PttOn, true, 300),
+            (Activity::Tune, Order::Tune, true, 300),
+            (Activity::Tune, Order::Tune, false, 300),
+        ] {
+            let (manager, script, _state) = rig();
+            let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+            let sink = Arc::new(TestSink::default());
+            sink.tail_ms.store(tail_ms, Ordering::SeqCst);
+            start(&manager, client, Activity::Transmit, Some(&sink)).unwrap();
+            let transmission = manager.voice_on_the_air(client).unwrap();
+            manager.play_voice(client, transmission, &[0.5; 10]);
+            stop(&manager, client);
 
-        start(&manager, other, Activity::Transmit, Some(&sink)).unwrap();
+            start(&manager, other, activity, output.then_some(&sink)).unwrap();
 
-        assert!(before.elapsed() >= SOUND_CARD_TAIL);
-        stop(&manager, other);
+            let at = |order| {
+                let log = script.log.lock().unwrap();
+                log.iter().rfind(|logged| logged.order == order).unwrap().at
+            };
+            // The last PTT-off, then the last order
+            let waited = at(order) - at(Order::PttOff);
+            assert!(waited >= sink.tail(), "{order:?} after {waited:?}");
+            stop(&manager, other);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_output_is_cleared_before_the_rig_goes_on_the_air() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, script, _state) = rig();
+        let client = Uuid::new_v4();
+        for activity in [Activity::Transmit, Activity::Tune] {
+            let sink = Arc::new(TestSink::default());
+            // Whatever it comes from
+            sink.push(&[1.0; 10]);
+            let orders = script.orders().len();
+            let gate = script.block_the_start();
+            let starting = {
+                let (manager, sink) = (manager.clone(), sink.clone());
+                thread::spawn(move || start(&manager, client, activity, Some(&sink)))
+            };
+            wait_until("the order", || script.orders().len() > orders);
+
+            let clear = sink.is_clear();
+            drop(gate);
+            starting.join().unwrap().unwrap();
+            stop(&manager, client);
+            assert!(clear, "{activity:?}");
+        }
     }
 
     #[tokio::test]
