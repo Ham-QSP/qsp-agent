@@ -19,6 +19,10 @@ use bytes::Bytes;
 use flume::{Receiver, Sender, TrySendError};
 use tokio::time::Duration;
 
+pub mod playout;
+#[cfg(test)]
+pub(crate) mod test_voice;
+
 /// The encoded frames a subscriber may be late by before its next ones are dropped: 100 ms.
 const SUBSCRIBER_FRAMES: usize = 5;
 
@@ -51,6 +55,20 @@ pub trait AudioSource: Send + Sync {
 impl AudioSource for AudioBroadcast {
     fn subscribe(&self) -> Receiver<AudioEncodedFrame> {
         AudioBroadcast::subscribe(self)
+    }
+}
+
+/// Where the voice of the client on the air goes: the audio input of the rig. Mono samples at 48 kHz.
+pub trait AudioSink: Send + Sync {
+    /// Never waits.
+    fn push(&self, samples: &[f32]);
+
+    /// Forgets what is not played yet.
+    fn clear(&self);
+
+    /// Nothing is played anymore: it must be opened again.
+    fn is_lost(&self) -> bool {
+        false
     }
 }
 

@@ -190,6 +190,10 @@ Use the appropriate Hamlib parameters for your hardware.
 
 - `inputDevice`: optional ALSA name of the capture device, as listed by `arecord -L`, e.g.
   `plughw:CARD=CODEC,DEV=0`. Default: the default input device of the system.
+- `outputDevice`: optional ALSA name of the device that plays the voice of the client that transmits into the rig, as
+  listed by `aplay -L`, e.g. `plughw:CARD=CODEC,DEV=0`. It may be the sound card of the capture. Default: the default
+  output device of the system. It is open only while a client allowed to transmit is connected; without any audio
+  output, the agent still receives, and refuses to transmit.
 - `idleDelaySeconds`: seconds the audio capture stays open once the last client has gone. `0` closes it as soon as
   the last client leaves. Default: `30`
 

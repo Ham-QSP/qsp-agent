@@ -43,6 +43,10 @@ pub struct Audio {
     /// The ALSA name of the capture device (`arecord -L`), the default one of the system when absent.
     #[serde(rename = "inputDevice", default)]
     pub input_device: Option<String>,
+    /// The ALSA name of the device that plays the voice of the clients into the rig (`aplay -L`), the default one of the
+    /// system when absent.
+    #[serde(rename = "outputDevice", default)]
+    pub output_device: Option<String>,
     /// Seconds the audio capture stays open once the last client has gone.
     #[serde(
         rename = "idleDelaySeconds",
@@ -55,6 +59,7 @@ impl Default for Audio {
     fn default() -> Self {
         Self {
             input_device: None,
+            output_device: None,
             idle_delay_seconds: default_audio_idle_delay_seconds(),
         }
     }
@@ -358,6 +363,41 @@ mod tests {
     fn auto_power_is_on_unless_the_configuration_turns_it_off() {
         assert!(transceiver("").auto_power);
         assert!(!transceiver("autoPower = false").auto_power);
+    }
+
+    #[test]
+    fn the_output_device_is_the_default_one_unless_the_audio_section_names_one() {
+        assert_eq!(transceiver("").audio.output_device, None);
+        assert_eq!(transceiver("[audio]").audio.output_device, None);
+        let audio = transceiver("[audio]\noutputDevice = \"plughw:CARD=CODEC,DEV=0\"").audio;
+        assert_eq!(
+            audio.output_device.as_deref(),
+            Some("plughw:CARD=CODEC,DEV=0")
+        );
+        assert_eq!(audio.input_device, None);
+    }
+
+    /// Once their line is uncommented.
+    #[test]
+    fn the_packaged_configuration_shows_the_transmit_settings_in_their_section() {
+        let packaged = include_str!("../../package/config.toml");
+        let read = |text: &str| toml::from_str::<Configuration>(text).unwrap().transceiver;
+        let defaults = read(packaged);
+        assert_eq!(defaults.transmit_time_limit_seconds, 180);
+        assert_eq!(defaults.audio.output_device, None);
+
+        let uncommented = packaged
+            .replace(
+                "#transmitTimeLimitSeconds = 180",
+                "transmitTimeLimitSeconds = 42",
+            )
+            .replace("#outputDevice =", "outputDevice =");
+        let set = read(&uncommented);
+        assert_eq!(set.transmit_time_limit_seconds, 42);
+        assert_eq!(
+            set.audio.output_device.as_deref(),
+            Some("plughw:CARD=CODEC,DEV=0")
+        );
     }
 
     #[test]

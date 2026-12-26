@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::audio::AudioSource;
+use crate::audio::{AudioSink, AudioSource};
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
 use crate::subsystem_status::SubsystemStatus;
@@ -35,12 +35,15 @@ pub const TRANSCEIVER_ERROR_CLOSE_DELAY: Duration = Duration::from_secs(5);
 
 /// The audio capture, open while a session needs it.
 pub type AudioResource = Arc<OnDemand<Box<dyn AudioSource>>>;
+/// The audio input of the rig, open while a client allowed to transmit is there.
+pub type AudioOutputResource = Arc<OnDemand<Box<dyn AudioSink>>>;
 /// The rig, open while a session needs it.
 pub type TransceiverResource = Arc<OnDemand<Arc<TransceiverManager>>>;
 
 pub struct WebrtcSessionManager {
     sessions: Arc<Mutex<Vec<WebrtcSession>>>,
     audio: AudioResource,
+    output: AudioOutputResource,
     transceiver: TransceiverResource,
     preparation: ResourcePreparation,
     /// The wait before a session whose rig is in error is closed.
@@ -58,10 +61,16 @@ impl Drop for PreparationTask {
 
 impl WebrtcSessionManager {
     /// `auto_power`: a client that joins finds the rig on, it is powered on if it was turned off meanwhile.
-    pub fn new(audio: AudioResource, transceiver: TransceiverResource, auto_power: bool) -> Self {
+    pub fn new(
+        audio: AudioResource,
+        output: AudioOutputResource,
+        transceiver: TransceiverResource,
+        auto_power: bool,
+    ) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(Vec::new())),
             audio,
+            output,
             transceiver,
             preparation: ResourcePreparation {
                 audio_retry_delays: AUDIO_RETRY_DELAYS.to_vec(),
@@ -74,6 +83,7 @@ impl WebrtcSessionManager {
     #[cfg(test)]
     pub(crate) fn with_delays(
         audio: AudioResource,
+        output: AudioOutputResource,
         transceiver: TransceiverResource,
         auto_power: bool,
         audio_retry_delays: Vec<Duration>,
@@ -85,11 +95,12 @@ impl WebrtcSessionManager {
                 auto_power,
             },
             error_close_delay,
-            ..Self::new(audio, transceiver, auto_power)
+            ..Self::new(audio, output, transceiver, auto_power)
         }
     }
 
-    /// A manager sending the given encoded audio and using the given rig, both always open (no audio device).
+    /// A manager sending the given encoded audio and using the given rig, both always open (no audio device). Nobody
+    /// hears what its clients say.
     #[cfg(test)]
     pub(crate) fn with_audio(
         audio: crate::audio::AudioBroadcast,
@@ -102,6 +113,14 @@ impl WebrtcSessionManager {
                 Duration::ZERO,
             ),
             OnDemand::new(
+                "Test audio output",
+                || {
+                    let output = crate::audio::test_voice::TestSink::default();
+                    Ok(Box::new(output) as Box<dyn AudioSink>)
+                },
+                Duration::ZERO,
+            ),
+            OnDemand::new(
                 "Test transceiver",
                 move || Ok(transceiver_manager.clone()),
                 Duration::ZERO,
@@ -111,7 +130,8 @@ impl WebrtcSessionManager {
     }
 
     /// Answers the client at once; the rig and the audio capture are prepared afterwards, the session following
-    /// where they stand. They open for the first client and stay open while a session holds them.
+    /// where they stand. They open for the first client and stay open while a session holds them; the audio output
+    /// opens for a client that may transmit only.
     /// `can_transmit` is the right the signaling server gives to this client.
     pub async fn add_session(
         &self,
@@ -122,9 +142,12 @@ impl WebrtcSessionManager {
             id: Uuid::new_v4(),
             can_transmit,
         };
-        let (view, preparation) =
-            self.preparation
-                .start(self.audio.clone(), self.transceiver.clone(), client);
+        let (view, preparation) = self.preparation.start(
+            self.audio.clone(),
+            self.output.clone(),
+            self.transceiver.clone(),
+            client,
+        );
         // Dropped with the session, or here if the session cannot be created
         let preparation = PreparationTask(preparation);
         let statuses = view.statuses.clone();

@@ -26,11 +26,13 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::media_stream::MediaStreamTrack;
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
@@ -40,6 +42,7 @@ use webrtc::peer_connection::{
 
 use crate::webrtc::command_session::CommandSession;
 use crate::webrtc::session_resources::SessionResourcesView;
+use crate::webrtc::voice_receiver::{drain, play_voice};
 
 /// Upper bound of the ICE gathering before the answer is returned.
 const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -55,6 +58,7 @@ pub struct WebrtcSession {
     ended: Arc<Notify>,
     /// Stopped with the session, also while it waits for an audio capture.
     audio_sender: Option<tokio::task::AbortHandle>,
+    voice: Arc<VoiceTasks>,
     /// What the session uses (the audio capture, the rig): it stays open as long as the session lives.
     resources: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -72,6 +76,20 @@ fn take_command_session(store: &CommandSessionStore) {
     drop(ended);
 }
 
+/// The tasks that read the audio tracks of the client.
+#[derive(Default)]
+struct VoiceTasks {
+    tasks: Mutex<JoinSet<()>>,
+    /// The client has one microphone: the other tracks are not listened to.
+    listened: AtomicBool,
+}
+
+impl VoiceTasks {
+    fn lock(&self) -> MutexGuard<'_, JoinSet<()>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Receives the events of the agent peer connection (the callbacks of webrtc 0.17).
 struct SessionEventHandler {
     /// Wakes the audio sender once the ICE connection is established.
@@ -83,6 +101,7 @@ struct SessionEventHandler {
     /// Signalled when the peer connection fails or is closed.
     ended: Arc<Notify>,
     command_session_store: Arc<Mutex<Option<CommandSession>>>,
+    voice: Arc<VoiceTasks>,
     resources: SessionResourcesView,
 }
 
@@ -118,7 +137,29 @@ impl PeerConnectionEventHandler for SessionEventHandler {
             self.connected.store(false, Ordering::SeqCst);
             // At once: the session may not be removed by whoever holds it
             take_command_session(&self.command_session_store);
+            self.voice.lock().abort_all();
             self.ended.notify_one();
+        }
+    }
+
+    /// Runs on the peer connection driver: the track is read in its own task.
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let client = self.resources.client;
+        let audio = track.kind().await == RtpCodecKind::Audio;
+        let mut tasks = self.voice.lock();
+        // Dropped or failed meanwhile: nobody would end this one
+        if !self.connected.load(Ordering::SeqCst) {
+            return;
+        }
+        if client.can_transmit && audio && !self.voice.listened.swap(true, Ordering::SeqCst) {
+            debug!("The client {} has a microphone", client.id);
+            tasks.spawn(play_voice(
+                track,
+                client.id,
+                self.resources.transceiver.clone(),
+            ));
+        } else {
+            tasks.spawn(drain(track));
         }
     }
 
@@ -221,12 +262,14 @@ impl WebrtcSession {
         let gathering_complete = Arc::new(Notify::new());
         let ended = Arc::new(Notify::new());
         let command_session = Arc::new(Mutex::new(None));
+        let voice = Arc::new(VoiceTasks::default());
         let handler = Arc::new(SessionEventHandler {
             audio_start: audio_start.clone(),
             connected: connected.clone(),
             gathering_complete: gathering_complete.clone(),
             ended: ended.clone(),
             command_session_store: Arc::clone(&command_session),
+            voice: voice.clone(),
             resources: resources.clone(),
         });
 
@@ -254,6 +297,7 @@ impl WebrtcSession {
             connected: connected.clone(),
             ended,
             audio_sender: None,
+            voice,
             resources: None,
         };
 
@@ -418,6 +462,7 @@ impl Drop for WebrtcSession {
         if let Some(audio_sender) = self.audio_sender.take() {
             audio_sender.abort();
         }
+        self.voice.lock().abort_all();
         self.ended.notify_one();
         // The event handler (owned by the connection) holds the command session, which
         // holds the data channel (which refers to the connection): break this cycle.
@@ -477,6 +522,7 @@ mod tests {
             statuses: watch::channel(SubsystemStatuses::default()).1,
             transceiver: watch::channel(Some(transceiver.clone())).1,
             audio: watch::channel(None).1,
+            voice: watch::channel(None).1,
         };
         let new_handler = || SessionEventHandler {
             audio_start: Arc::default(),
@@ -484,6 +530,7 @@ mod tests {
             gathering_complete: Arc::default(),
             ended: Arc::default(),
             command_session_store: Arc::default(),
+            voice: Arc::default(),
             resources: resources.clone(),
         };
 

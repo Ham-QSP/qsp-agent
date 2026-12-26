@@ -1,0 +1,396 @@
+/*
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License,
+or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>
+ */
+
+//! The voice of the client on the air: what separates the clients from the audio input of the rig.
+
+use super::TransceiverManager;
+use crate::audio::AudioSink;
+use crate::hardware::transceiver::transmit::{Activity, TransmitEnd};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// What the sound card may still play once the output is cleared: the two periods of 1024 frames it holds, and a margin.
+const SOUND_CARD_TAIL: Duration = Duration::from_millis(60);
+
+/// Open from the PTT-on to the PTT-off of a transmission, to its client only.
+#[derive(Default)]
+pub(super) struct VoiceGate(Mutex<Gate>);
+
+#[derive(Default)]
+struct Gate {
+    open: Option<OpenGate>,
+    /// The transmissions with a voice so far.
+    transmissions: u64,
+    /// When the last transmission that was heard ended.
+    last_heard: Option<Instant>,
+}
+
+struct OpenGate {
+    client: Uuid,
+    transmission: u64,
+    output: Arc<dyn AudioSink>,
+    heard: bool,
+}
+
+impl VoiceGate {
+    /// Even after a panic elsewhere with the lock held.
+    fn lock(&self) -> MutexGuard<'_, Gate> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The rig is on the air with this client.
+    pub fn open(&self, client: Uuid, output: Arc<dyn AudioSink>) {
+        output.clear();
+        let mut gate = self.lock();
+        gate.transmissions += 1;
+        gate.open = Some(OpenGate {
+            client,
+            transmission: gate.transmissions,
+            output,
+            heard: false,
+        });
+    }
+
+    /// The transmission is over: what is not played yet never is.
+    pub fn close(&self) {
+        let mut gate = self.lock();
+        if let Some(open) = gate.open.take() {
+            open.output.clear();
+            if open.heard {
+                gate.last_heard = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Waits until the sound card has played what it held of the last transmission: it is not heard in the next one.
+    pub fn wait_for_the_tail(&self) {
+        let last_heard = self.lock().last_heard;
+        if let Some(left) = last_heard.and_then(|at| SOUND_CARD_TAIL.checked_sub(at.elapsed())) {
+            thread::sleep(left);
+        }
+    }
+}
+
+impl TransceiverManager {
+    /// The number of the transmission of this client whose voice is played now, if any.
+    pub fn voice_on_the_air(&self, client: Uuid) -> Option<u64> {
+        let gate = self.transmitter.voice.lock();
+        let open = gate.open.as_ref().filter(|open| open.client == client)?;
+        self.no_release_due().then_some(open.transmission)
+    }
+
+    /// Plays the voice of a client into the rig, if it is still in this transmission. Never waits for the rig.
+    pub fn play_voice(&self, client: Uuid, transmission: u64, samples: &[f32]) {
+        // Locked until the samples are pushed: the end of the transmission clears them
+        let mut gate = self.transmitter.voice.lock();
+        let Some(open) = gate
+            .open
+            .as_mut()
+            .filter(|open| (open.client, open.transmission) == (client, transmission))
+        else {
+            return;
+        };
+        if self.no_release_due() {
+            open.heard = true;
+            open.output.push(samples);
+        }
+    }
+
+    /// From the order to stop on, the client is not heard, even if the rig has not released the PTT yet.
+    fn no_release_due(&self) -> bool {
+        !self.transmitter.shared.lock().release_due()
+    }
+
+    /// The audio output of this client is lost. Its transmission ends, rather than go on in silence, and so do the
+    /// starts that wait. A tuning goes on. Never waits for the rig.
+    pub fn stop_without_audio(&self, client: Uuid) {
+        let mut state = self.transmitter.shared.lock();
+        for start in &mut state.starting {
+            if (start.client, start.activity) == (client, Activity::Transmit) {
+                start.cancelled.get_or_insert(TransmitEnd::NoAudio);
+            }
+        }
+        if state.arbiter.active() == Some((client, Activity::Transmit)) {
+            // Everyone on the frequency is told this end. `NoAudio` is a refusal: another client that waits for the
+            // answer to its own start would take it for that.
+            state.arbiter.stop(client, TransmitEnd::RigError);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_rig::{rig, Order};
+    use super::*;
+    use crate::audio::test_voice::TestSink;
+    use crate::hardware::transceiver::transceiver_state::{
+        TransceiverParameter, TransceiverStateMessage,
+    };
+    use crate::webrtc::session_tests::hamlib_test_guard;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    #[track_caller]
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn start(
+        manager: &TransceiverManager,
+        client: Uuid,
+        activity: Activity,
+        sink: Option<&Arc<TestSink>>,
+    ) -> Result<(), TransmitEnd> {
+        let voice = sink.map(|sink| sink.clone() as Arc<dyn AudioSink>);
+        manager.start_transmitting(manager.ask_to_transmit(client, activity), voice)
+    }
+
+    fn stop(manager: &TransceiverManager, client: Uuid) {
+        manager.stop_transmitting(client, TransmitEnd::Released);
+        wait_until("released", || !manager.transmitter.on_the_air());
+    }
+
+    /// The ends told so far, with those they are about.
+    fn ends(
+        updates: &mut UnboundedReceiver<TransceiverStateMessage>,
+    ) -> Vec<(Option<Uuid>, TransmitEnd)> {
+        std::iter::from_fn(|| updates.try_recv().ok())
+            .filter_map(|update| match update.parameter {
+                TransceiverParameter::Transmit { client, end, .. } => Some((client, end?)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_client_on_the_air_is_heard_and_only_then() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, script, _state) = rig();
+        let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let sink = Arc::new(TestSink::default());
+        let play = |client, transmission, sample| {
+            manager.play_voice(client, transmission, &[sample; 10]);
+        };
+        assert_eq!(manager.voice_on_the_air(client), None);
+        for transmission in 0..3 {
+            play(client, transmission, 0.1);
+        }
+
+        // Not before the rig has taken the PTT
+        let gate = script.block_the_start();
+        let starting = {
+            let (manager, sink) = (manager.clone(), sink.clone());
+            thread::spawn(move || start(&manager, client, Activity::Transmit, Some(&sink)))
+        };
+        wait_until("the PTT asked", || script.count(Order::PttOn) == 1);
+        assert_eq!(manager.voice_on_the_air(client), None);
+        for transmission in 0..3 {
+            play(client, transmission, 0.2);
+        }
+        drop(gate);
+        starting.join().unwrap().unwrap();
+
+        let first = manager.voice_on_the_air(client).expect("on the air");
+        assert_eq!(manager.voice_on_the_air(other), None);
+        play(other, first, 0.3);
+        play(client, first, 0.4);
+        assert_eq!(sink.heard(), [0.4; 10]);
+
+        // Nor once the release is asked, even if the rig has not taken it yet
+        let held = manager.hold_the_rig();
+        manager.stop_transmitting(client, TransmitEnd::Released);
+        assert_eq!(manager.voice_on_the_air(client), None);
+        play(client, first, 0.5);
+        drop(held);
+        wait_until("released", || !manager.transmitter.on_the_air());
+        play(client, first, 0.6);
+        assert_eq!(sink.heard(), [0.4; 10]);
+        wait_until("cleared", || sink.is_clear());
+
+        // A sample of the first transmission does not go into the next one
+        start(&manager, client, Activity::Transmit, Some(&sink)).unwrap();
+        let second = manager.voice_on_the_air(client).expect("on the air");
+        assert_ne!(first, second);
+        play(client, first, 0.7);
+        assert!(sink.is_clear());
+        play(client, second, 0.8);
+        assert_eq!(sink.heard()[10..], [0.8; 10]);
+        stop(&manager, client);
+    }
+
+    #[tokio::test]
+    async fn the_output_is_cleared_when_a_transmission_starts_and_before_its_end_is_told() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, _, _state) = rig();
+        let client = Uuid::new_v4();
+        let sink = Arc::new(TestSink::default());
+        // Whatever it comes from
+        sink.push(&[1.0; 10]);
+        start(&manager, client, Activity::Transmit, Some(&sink)).unwrap();
+        assert!(sink.is_clear());
+
+        for _ in 0..20 {
+            let mut updates = manager.add_state_update_receiver();
+            let transmission = manager.voice_on_the_air(client).unwrap();
+            manager.play_voice(client, transmission, &[0.5; 10]);
+            manager.stop_transmitting(client, TransmitEnd::Released);
+            wait_until("the end told", || !ends(&mut updates).is_empty());
+            assert!(sink.is_clear());
+            start(&manager, client, Activity::Transmit, Some(&sink)).unwrap();
+        }
+        stop(&manager, client);
+    }
+
+    #[tokio::test]
+    async fn a_tuning_has_no_voice_and_needs_no_output() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, _, _state) = rig();
+        let client = Uuid::new_v4();
+        let sink = Arc::new(TestSink::default());
+        for output in [None, Some(&sink)] {
+            start(&manager, client, Activity::Tune, output).unwrap();
+            assert_eq!(manager.voice_on_the_air(client), None);
+            for transmission in 0..3 {
+                manager.play_voice(client, transmission, &[0.5; 10]);
+            }
+            stop(&manager, client);
+        }
+        assert!(sink.heard().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_without_an_output_is_refused_once_and_nothing_is_keyed() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, script, _state) = rig();
+        let client = Uuid::new_v4();
+        let mut updates = manager.add_state_update_receiver();
+
+        let answer = start(&manager, client, Activity::Transmit, None);
+
+        assert_eq!(answer, Err(TransmitEnd::NoAudio));
+        assert_eq!(
+            ends(&mut updates),
+            [(Some(client), TransmitEnd::NoAudio)],
+            "told once"
+        );
+        // One already lost is none
+        let sink = Arc::new(TestSink::default());
+        sink.lost.store(true, Ordering::SeqCst);
+        let answer = start(&manager, client, Activity::Transmit, Some(&sink));
+        assert_eq!(answer, Err(TransmitEnd::NoAudio));
+        assert!(script.orders().is_empty() && !manager.ptt());
+    }
+
+    #[tokio::test]
+    async fn a_start_the_rig_refuses_has_no_voice() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, script, _state) = rig();
+        let client = Uuid::new_v4();
+        let sink = Arc::new(TestSink::default());
+        script.refuse_start.store(true, Ordering::SeqCst);
+
+        let answer = start(&manager, client, Activity::Transmit, Some(&sink));
+
+        assert_eq!(answer, Err(TransmitEnd::RigError));
+        assert_eq!(manager.voice_on_the_air(client), None);
+        for transmission in 0..3 {
+            manager.play_voice(client, transmission, &[0.5; 10]);
+        }
+        assert!(sink.heard().is_empty());
+    }
+
+    /// What the sound card has already taken cannot be cleared: it is played before the rig is keyed again.
+    #[tokio::test]
+    async fn the_next_transmission_waits_for_the_end_of_the_sound_card() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, _, _state) = rig();
+        let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let sink = Arc::new(TestSink::default());
+        start(&manager, client, Activity::Transmit, Some(&sink)).unwrap();
+        let transmission = manager.voice_on_the_air(client).unwrap();
+        manager.play_voice(client, transmission, &[0.5; 10]);
+        let before = Instant::now();
+        stop(&manager, client);
+
+        start(&manager, other, Activity::Transmit, Some(&sink)).unwrap();
+
+        assert!(before.elapsed() >= SOUND_CARD_TAIL);
+        stop(&manager, other);
+    }
+
+    #[tokio::test]
+    async fn a_lost_output_ends_the_transmission_but_not_a_tuning() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, _, _state) = rig();
+        let (client, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let sink = Arc::new(TestSink::default());
+        let mut updates = manager.add_state_update_receiver();
+
+        start(&manager, client, Activity::Tune, None).unwrap();
+        manager.stop_without_audio(client);
+        assert!(!manager.release_due());
+        stop(&manager, client);
+        ends(&mut updates);
+
+        start(&manager, client, Activity::Transmit, Some(&sink)).unwrap();
+        // The output of another session
+        manager.stop_without_audio(other);
+        assert!(!manager.release_due());
+        manager.stop_without_audio(client);
+        wait_until("released", || !manager.transmitter.on_the_air());
+        // Not a refusal: the others are told too, and none of them has asked anything
+        let mut told = Vec::new();
+        wait_until("the end told", || {
+            told.extend(ends(&mut updates));
+            !told.is_empty()
+        });
+        assert_eq!(told, [(Some(client), TransmitEnd::RigError)]);
+        assert!(!manager.ptt());
+    }
+
+    #[tokio::test]
+    async fn a_lost_output_ends_the_start_that_waits_for_the_rig() {
+        let _guard = hamlib_test_guard().await;
+        let (manager, script, _state) = rig();
+        let client = Uuid::new_v4();
+        let sink = Arc::new(TestSink::default());
+        let mut updates = manager.add_state_update_receiver();
+        for (activity, answer) in [
+            (Activity::Transmit, Err(TransmitEnd::NoAudio)),
+            (Activity::Tune, Ok(())),
+        ] {
+            let held = manager.hold_the_rig();
+            let start = {
+                let (manager, sink) = (manager.clone(), sink.clone());
+                thread::spawn(move || start(&manager, client, activity, Some(&sink)))
+            };
+            wait_until("the start waits", || manager.rig_waiters() == 1);
+
+            manager.stop_without_audio(client);
+            drop(held);
+
+            assert_eq!(start.join().unwrap(), answer);
+        }
+        assert_eq!(ends(&mut updates), [(Some(client), TransmitEnd::NoAudio)]);
+        assert_eq!(script.count(Order::PttOn), 0);
+        stop(&manager, client);
+    }
+}

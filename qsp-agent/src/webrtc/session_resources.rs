@@ -13,23 +13,25 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
-//! The preparation of the resources of a session: the rig and the audio capture open in parallel, and the session
-//! follows where each one stands.
+//! The preparation of the resources of a session: the rig, the audio capture and, for a client that may transmit, the
+//! audio output open in parallel, and the session follows where each one stands.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use hamlib::rig::RigPower;
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::audio::{AudioEncodedFrame, AudioSource};
+use crate::audio::{AudioEncodedFrame, AudioSink, AudioSource};
 use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::{Availability, Lease, OnDemand};
 use crate::subsystem_status::{SubsystemStatus, SubsystemStatuses, SubsystemStep};
-use crate::webrtc::webrtc_session_manager::{AudioResource, TransceiverResource};
+use crate::webrtc::webrtc_session_manager::{
+    AudioOutputResource, AudioResource, TransceiverResource,
+};
 
 /// The waits before each new attempt to open the audio once the rig is ready (a USB sound card appears a few
 /// seconds after the rig is powered on).
@@ -39,6 +41,9 @@ pub const AUDIO_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_secs(4),
     Duration::from_secs(8),
 ];
+
+/// An audio output in use is checked this often: its loss cuts the client on the air.
+const OUTPUT_CHECK: Duration = Duration::from_millis(200);
 
 /// Who the client of a session is for the agent, and what it may do.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +62,8 @@ pub struct SessionResourcesView {
     pub transceiver: watch::Receiver<Option<Arc<TransceiverManager>>>,
     /// The encoded audio of the capture; replaced when the capture is opened again.
     pub audio: watch::Receiver<Option<flume::Receiver<AudioEncodedFrame>>>,
+    /// Where the voice of the client goes while it is on the air; `None` while no audio output is open for it.
+    pub voice: watch::Receiver<Option<Arc<dyn AudioSink>>>,
 }
 
 pub struct ResourcePreparation {
@@ -70,6 +77,7 @@ impl ResourcePreparation {
     pub fn start(
         &self,
         audio: AudioResource,
+        output: AudioOutputResource,
         transceiver: TransceiverResource,
         client: ClientAccess,
     ) -> (SessionResourcesView, tokio::task::JoinHandle<()>) {
@@ -77,6 +85,7 @@ impl ResourcePreparation {
             statuses: watch::channel(SubsystemStatuses::default()).0,
             transceiver: watch::channel(None).0,
             audio: watch::channel(None).0,
+            voice: watch::channel(None).0,
             audio_retry_delays: self.audio_retry_delays.clone(),
             auto_power: self.auto_power,
         };
@@ -85,14 +94,16 @@ impl ResourcePreparation {
             statuses: preparation.statuses.subscribe(),
             transceiver: preparation.transceiver.subscribe(),
             audio: preparation.audio.subscribe(),
+            voice: preparation.voice.subscribe(),
         };
         let task = tokio::spawn(async move {
-            // Both leases stay in this task, which ends only when it is aborted: the resources are held as long as
+            // The leases stay in this task, which ends only when it is aborted: the resources are held as long as
             // the session lives. A lease an aborted `acquire` returns later is dropped with the output of its
             // blocking task, that nobody waits for anymore.
             let _leases = tokio::join!(
                 preparation.prepare_transceiver(transceiver),
-                preparation.prepare_audio(audio)
+                preparation.prepare_audio(audio),
+                preparation.keep_output(output, client)
             );
             std::future::pending::<()>().await
         });
@@ -105,11 +116,13 @@ struct Preparation {
     statuses: watch::Sender<SubsystemStatuses>,
     transceiver: watch::Sender<Option<Arc<TransceiverManager>>>,
     audio: watch::Sender<Option<flume::Receiver<AudioEncodedFrame>>>,
+    voice: watch::Sender<Option<Arc<dyn AudioSink>>>,
     audio_retry_delays: Vec<Duration>,
     auto_power: bool,
 }
 
 type AudioLease = Lease<Box<dyn AudioSource>>;
+type OutputLease = Lease<Box<dyn AudioSink>>;
 type TransceiverLease = Lease<Arc<TransceiverManager>>;
 
 /// A lease on the resource, taken out of the runtime as the opening blocks.
@@ -118,6 +131,56 @@ async fn acquire<R: Send + Sync + 'static>(resource: &Arc<OnDemand<R>>) -> Resul
     tokio::task::spawn_blocking(move || resource.acquire())
         .await
         .unwrap_or_else(|error| Err(anyhow!("the opening failed: {error}")))
+}
+
+/// The audio output as a session sees it. It is closed with the session, whoever still holds this one.
+struct SessionOutput(Mutex<Option<OutputLease>>);
+
+impl SessionOutput {
+    fn lock(&self) -> MutexGuard<'_, Option<OutputLease>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl AudioSink for SessionOutput {
+    fn push(&self, samples: &[f32]) {
+        if let Some(output) = self.lock().as_ref() {
+            output.push(samples);
+        }
+    }
+
+    fn clear(&self) {
+        if let Some(output) = self.lock().as_ref() {
+            output.clear();
+        }
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lock().as_ref().is_none_or(|output| output.is_lost())
+    }
+}
+
+/// The audio output published to the session, until it is dropped.
+struct PublishedOutput<'a> {
+    voice: &'a watch::Sender<Option<Arc<dyn AudioSink>>>,
+    output: Arc<SessionOutput>,
+}
+
+impl<'a> PublishedOutput<'a> {
+    fn new(voice: &'a watch::Sender<Option<Arc<dyn AudioSink>>>, lease: OutputLease) -> Self {
+        let output = Arc::new(SessionOutput(Mutex::new(Some(lease))));
+        voice.send_replace(Some(output.clone()));
+        Self { voice, output }
+    }
+}
+
+impl Drop for PublishedOutput<'_> {
+    fn drop(&mut self) {
+        self.voice.send_replace(None);
+        // Unlocked first: the closing of the sound card may take a while
+        let lease = self.output.lock().take();
+        drop(lease);
+    }
 }
 
 impl Preparation {
@@ -162,18 +225,61 @@ impl Preparation {
         Some(lease)
     }
 
-    /// Opens the audio at once, then, if it fails, again once the rig is ready (a sound card of the rig appears
-    /// after it), and again each time the rig is powered on while the audio is in error.
+    /// Opens the audio capture; once open, its encoded frames are published and it is ready.
     async fn prepare_audio(&self, audio: AudioResource) -> Option<AudioLease> {
-        self.set_audio(SubsystemStatus::Initialization(SubsystemStep::AudioOpening));
-        let error = match self.open_audio(&audio).await {
+        let lease = self
+            .open_sound(&audio, "audio", |status| self.set_audio(status))
+            .await?;
+        self.audio.send_replace(Some(lease.subscribe()));
+        self.set_audio(SubsystemStatus::Ready);
+        Some(lease)
+    }
+
+    /// Holds the audio output open for a client that may transmit, and opens it again when it is lost. The clients are
+    /// not told of its state: a start without it is refused.
+    async fn keep_output(&self, output: AudioOutputResource, client: ClientAccess) {
+        if !client.can_transmit {
+            return;
+        }
+        while let Some(lease) = self.open_sound(&output, "audio output", |_| {}).await {
+            let published = PublishedOutput::new(&self.voice, lease);
+            while !published.output.is_lost() {
+                tokio::time::sleep(OUTPUT_CHECK).await;
+            }
+            error!(
+                "The audio output is lost: the client {} does not transmit until it is open again",
+                client.id
+            );
+            // First: no start gets it from now on
+            self.voice.send_replace(None);
+            let manager = self.transceiver.borrow().clone();
+            if let Some(manager) = manager {
+                manager.stop_without_audio(client.id);
+            }
+            drop(published);
+            let wait = self.audio_retry_delays.first().copied();
+            tokio::time::sleep(wait.unwrap_or(OUTPUT_CHECK)).await;
+        }
+    }
+
+    /// Opens a sound card at once, then, if it fails, again once the rig is ready (a sound card of the rig appears
+    /// after it), and again each time the rig is powered on while it does not open. `tell` gets where it stands, until
+    /// it is open.
+    async fn open_sound<R: Send + Sync + 'static>(
+        &self,
+        sound: &Arc<OnDemand<R>>,
+        name: &str,
+        tell: impl Fn(SubsystemStatus),
+    ) -> Option<Lease<R>> {
+        tell(SubsystemStatus::Initialization(SubsystemStep::AudioOpening));
+        let error = match acquire(sound).await {
             Ok(lease) => return Some(lease),
             Err(error) => error,
         };
 
         let mut statuses = self.statuses.subscribe();
         if !settled(&statuses.borrow().transceiver) {
-            self.set_audio(SubsystemStatus::Initialization(
+            tell(SubsystemStatus::Initialization(
                 SubsystemStep::AudioWaitingForTransceiver,
             ));
         }
@@ -186,7 +292,7 @@ impl Preparation {
         let manager = match (transceiver, published) {
             (SubsystemStatus::Ready, Some(manager)) => manager,
             _ => {
-                self.set_audio(SubsystemStatus::Error(error.to_string()));
+                tell(SubsystemStatus::Error(error.to_string()));
                 return None;
             }
         };
@@ -198,10 +304,12 @@ impl Preparation {
         let mut delays = self.audio_retry_delays.clone();
         let mut message = error.to_string();
         loop {
-            match self.audio_attempts(&audio, &delays, message).await {
+            match attempts(sound, &delays, &tell, message).await {
                 Ok(lease) => return Some(lease),
                 Err(last) => message = last,
             }
+            warn!("The {name} failed to open: {message}");
+            tell(SubsystemStatus::Error(message.clone()));
             // The rig powered on may bring its sound card back
             loop {
                 if power.changed().await.is_err() {
@@ -211,43 +319,33 @@ impl Preparation {
                     break;
                 }
             }
-            info!("The rig is on, the audio is opened again");
+            info!("The rig is on, the {name} is opened again");
             delays = std::iter::once(Duration::ZERO)
                 .chain(self.audio_retry_delays.iter().copied())
                 .collect();
         }
     }
+}
 
-    /// An attempt after each delay, until one opens the audio; the error of the last one (`message` if none is
-    /// made) is published otherwise, and returned.
-    async fn audio_attempts(
-        &self,
-        audio: &AudioResource,
-        delays: &[Duration],
-        mut message: String,
-    ) -> Result<AudioLease, String> {
-        for delay in delays {
-            if !delay.is_zero() {
-                tokio::time::sleep(*delay).await;
-            }
-            self.set_audio(SubsystemStatus::Initialization(SubsystemStep::AudioOpening));
-            match self.open_audio(audio).await {
-                Ok(lease) => return Ok(lease),
-                Err(error) => message = error.to_string(),
-            }
+/// An attempt after each delay, until one opens the sound card; the error of the last one (`message` if none is made)
+/// is returned otherwise.
+async fn attempts<R: Send + Sync + 'static>(
+    sound: &Arc<OnDemand<R>>,
+    delays: &[Duration],
+    tell: &impl Fn(SubsystemStatus),
+    mut message: String,
+) -> Result<Lease<R>, String> {
+    for delay in delays {
+        if !delay.is_zero() {
+            tokio::time::sleep(*delay).await;
         }
-        warn!("The audio failed to open: {message}");
-        self.set_audio(SubsystemStatus::Error(message.clone()));
-        Err(message)
+        tell(SubsystemStatus::Initialization(SubsystemStep::AudioOpening));
+        match acquire(sound).await {
+            Ok(lease) => return Ok(lease),
+            Err(error) => message = error.to_string(),
+        }
     }
-
-    /// Opens the audio; once open, it is ready and its encoded frames are published.
-    async fn open_audio(&self, audio: &AudioResource) -> Result<AudioLease> {
-        let lease = acquire(audio).await?;
-        self.audio.send_replace(Some(lease.subscribe()));
-        self.set_audio(SubsystemStatus::Ready);
-        Ok(lease)
-    }
+    Err(message)
 }
 
 fn settled(status: &SubsystemStatus) -> bool {
@@ -257,13 +355,16 @@ fn settled(status: &SubsystemStatus) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::test_voice::TestSink;
     use crate::audio::{AudioBroadcast, AudioSource};
+    use crate::hardware::transceiver::transmit::{Activity, TransmitEnd};
     use crate::on_demand::OnDemand;
     use crate::subsystem_status::{SubsystemStatus, SubsystemStep};
     use crate::webrtc::session_tests::{dummy_transceiver, hamlib_test_guard};
     use anyhow::{anyhow, Result};
     use hamlib::rig::RigPower;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, Weak};
     use std::thread;
     use tokio::task::JoinHandle;
     use tokio::time::Instant;
@@ -274,6 +375,13 @@ mod tests {
         ClientAccess {
             id: Uuid::new_v4(),
             can_transmit: false,
+        }
+    }
+
+    fn client_that_transmits() -> ClientAccess {
+        ClientAccess {
+            can_transmit: true,
+            ..client()
         }
     }
 
@@ -303,6 +411,32 @@ mod tests {
             Duration::ZERO,
         );
         (resource, starts)
+    }
+
+    /// An audio output that opens.
+    fn output() -> AudioOutputResource {
+        output_that(|| true).0
+    }
+
+    /// An audio output that opens while `opens` says so, and each one opened; closed with its last lease.
+    fn output_that(
+        opens: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> (AudioOutputResource, Arc<Mutex<Vec<Weak<TestSink>>>>) {
+        let opened: Arc<Mutex<Vec<Weak<TestSink>>>> = Arc::default();
+        let sinks = opened.clone();
+        let resource = OnDemand::new(
+            "Test audio output",
+            move || {
+                if !opens() {
+                    return Err(anyhow!("no audio output device"));
+                }
+                let sink = Arc::new(TestSink::default());
+                sinks.lock().unwrap().push(Arc::downgrade(&sink));
+                Ok(Box::new(sink) as Box<dyn AudioSink>)
+            },
+            Duration::ZERO,
+        );
+        (resource, opened)
     }
 
     /// A rig opened by `open`, closed with its last lease.
@@ -354,7 +488,7 @@ mod tests {
         let _guard = hamlib_test_guard().await;
         let (audio, _) = audio(|| true);
 
-        let (view, task) = preparation().start(audio, dummy_rig(), client());
+        let (view, task) = preparation().start(audio, output(), dummy_rig(), client());
 
         statuses_when(&view, |s| {
             s.transceiver == SubsystemStatus::Ready && s.audio == SubsystemStatus::Ready
@@ -365,13 +499,145 @@ mod tests {
         finish(view, task).await;
     }
 
+    fn hears(view: &SessionResourcesView) -> bool {
+        view.voice.borrow().is_some()
+    }
+
+    #[tokio::test]
+    async fn the_output_opens_for_a_client_that_may_transmit_and_closes_with_its_session() {
+        let _guard = hamlib_test_guard().await;
+        let (output, opened) = output_that(|| true);
+        let (view, task) = preparation().start(
+            audio(|| true).0,
+            output.clone(),
+            dummy_rig(),
+            client_that_transmits(),
+        );
+        assert!(until(|| hears(&view)).await);
+        let voice = view.voice.borrow().clone().unwrap();
+        voice.push(&[0.5]);
+        let sink = opened.lock().unwrap()[0].clone();
+        assert_eq!(sink.upgrade().unwrap().heard(), [0.5]);
+        assert!(!voice.is_lost());
+
+        task.abort();
+        let _ = task.await;
+
+        // Even if somebody still holds the voice
+        assert!(!output.is_open() && sink.upgrade().is_none());
+        assert!(voice.is_lost());
+        voice.push(&[0.5]);
+        drop((voice, view));
+    }
+
+    #[tokio::test]
+    async fn the_output_stays_closed_for_a_client_that_only_listens() {
+        let _guard = hamlib_test_guard().await;
+        let (output, opened) = output_that(|| true);
+        let (view, task) =
+            preparation().start(audio(|| true).0, output.clone(), dummy_rig(), client());
+        statuses_when(&view, |s| settled(&s.transceiver) && settled(&s.audio)).await;
+
+        assert!(!hears(&view) && !output.is_open());
+        assert!(opened.lock().unwrap().is_empty());
+        finish(view, task).await;
+    }
+
+    #[tokio::test]
+    async fn an_output_that_does_not_open_delays_and_breaks_nothing_else() {
+        let _guard = hamlib_test_guard().await;
+        let (release, gate) = flume::unbounded::<()>();
+        let (output, _) = output_that(move || gate.recv_timeout(TIMEOUT).is_ok());
+        let (view, task) = preparation().start(
+            audio(|| true).0,
+            output,
+            dummy_rig(),
+            client_that_transmits(),
+        );
+
+        // While it opens, then once it has failed
+        for _ in 0..2 {
+            statuses_when(&view, |s| {
+                s.transceiver == SubsystemStatus::Ready && s.audio == SubsystemStatus::Ready
+            })
+            .await;
+            assert!(!hears(&view));
+        }
+        drop(release);
+        finish(view, task).await;
+    }
+
+    #[tokio::test]
+    async fn the_output_is_tried_again_like_the_capture() {
+        let _guard = hamlib_test_guard().await;
+        let rig_on = Arc::new(AtomicBool::new(false));
+        let sound_card = rig_on.clone();
+        let (output, _) = output_that(move || sound_card.load(Ordering::SeqCst));
+        let transceiver = rig(move || {
+            thread::sleep(Duration::from_millis(200));
+            rig_on.store(true, Ordering::SeqCst);
+            Ok(dummy_transceiver())
+        });
+
+        let (view, task) = preparation().start(
+            audio(|| true).0,
+            output,
+            transceiver,
+            client_that_transmits(),
+        );
+
+        assert!(until(|| hears(&view)).await);
+        finish(view, task).await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_output_cuts_the_client_then_opens_again() {
+        let _guard = hamlib_test_guard().await;
+        let available = Arc::new(AtomicBool::new(true));
+        let plugged = available.clone();
+        let (output, opened) = output_that(move || plugged.load(Ordering::SeqCst));
+        let client = client_that_transmits();
+        let (view, task) = preparation().start(audio(|| true).0, output, dummy_rig(), client);
+        statuses_when(&view, |s| s.transceiver == SubsystemStatus::Ready).await;
+        assert!(until(|| hears(&view)).await);
+        let manager = view.transceiver.borrow().clone().unwrap();
+        let start = || {
+            let voice = view.voice.borrow().clone();
+            let start = manager.ask_to_transmit(client.id, Activity::Transmit);
+            manager.start_transmitting(start, voice)
+        };
+        start().unwrap();
+
+        available.store(false, Ordering::SeqCst);
+        let first = opened.lock().unwrap()[0].clone();
+        let sink = first.upgrade().unwrap();
+        sink.lost.store(true, Ordering::SeqCst);
+        drop(sink);
+
+        assert!(until(|| !hears(&view)).await);
+        assert!(until(|| !manager.ptt()).await);
+        assert!(until(|| first.upgrade().is_none()).await, "released");
+        assert_eq!(start(), Err(TransmitEnd::NoAudio));
+
+        // The sound card comes back with the rig
+        manager.set_power(RigPower::Off).unwrap();
+        available.store(true, Ordering::SeqCst);
+        manager.set_power(RigPower::On).unwrap();
+        assert!(until(|| hears(&view)).await);
+        assert_eq!(start(), Ok(()));
+        manager.stop_transmitting(client.id, TransmitEnd::Released);
+        assert!(until(|| !manager.ptt()).await);
+        drop(manager);
+        finish(view, task).await;
+    }
+
     #[tokio::test]
     async fn the_transceiver_error_is_published() {
         let _guard = hamlib_test_guard().await;
         let (audio, _) = audio(|| false);
         let transceiver = rig(|| Err(anyhow!("the rig does not answer")));
 
-        let (view, task) = preparation().start(audio, transceiver, client());
+        let (view, task) = preparation().start(audio, output(), transceiver, client());
 
         let statuses = statuses_when(&view, |s| settled(&s.transceiver) && settled(&s.audio)).await;
         assert_eq!(
@@ -399,7 +665,7 @@ mod tests {
             Ok(dummy_transceiver())
         });
 
-        let (view, task) = preparation().start(audio, transceiver, client());
+        let (view, task) = preparation().start(audio, output(), transceiver, client());
 
         statuses_when(&view, |s| {
             s.audio == SubsystemStatus::Initialization(SubsystemStep::AudioWaitingForTransceiver)
@@ -419,7 +685,7 @@ mod tests {
             Ok(dummy_transceiver())
         });
 
-        let (view, task) = preparation().start(audio, transceiver, client());
+        let (view, task) = preparation().start(audio, output(), transceiver, client());
 
         let statuses = statuses_when(&view, |s| s.audio == SubsystemStatus::Ready).await;
         assert_eq!(
@@ -436,7 +702,7 @@ mod tests {
         let (audio, audio_starts) = audio(|| false);
         let preparation = preparation();
 
-        let (view, task) = preparation.start(audio, dummy_rig(), client());
+        let (view, task) = preparation.start(audio, output(), dummy_rig(), client());
 
         let statuses = statuses_when(&view, |s| settled(&s.audio)).await;
         assert_eq!(
@@ -458,7 +724,7 @@ mod tests {
         let present = sound_card.clone();
         let (audio, _) = audio(move || present.load(Ordering::SeqCst));
 
-        let (view, task) = preparation().start(audio, dummy_rig(), client());
+        let (view, task) = preparation().start(audio, output(), dummy_rig(), client());
         statuses_when(&view, |s| matches!(s.audio, SubsystemStatus::Error(_))).await;
         assert!(view.audio.borrow().is_none());
         let manager = view.transceiver.borrow().clone().expect("the rig is ready");
@@ -478,7 +744,8 @@ mod tests {
         let _guard = hamlib_test_guard().await;
         let (audio, _) = audio(|| true);
         let transceiver = dummy_rig();
-        let (view, task) = preparation().start(audio.clone(), transceiver.clone(), client());
+        let (view, task) =
+            preparation().start(audio.clone(), output(), transceiver.clone(), client());
         statuses_when(&view, |s| {
             s.transceiver == SubsystemStatus::Ready && s.audio == SubsystemStatus::Ready
         })
@@ -506,7 +773,7 @@ mod tests {
             move |_| stopped.store(true, Ordering::SeqCst),
             Duration::ZERO,
         );
-        let (view, task) = preparation().start(audio, transceiver.clone(), client());
+        let (view, task) = preparation().start(audio, output(), transceiver.clone(), client());
         statuses_when(&view, |s| {
             s.transceiver == SubsystemStatus::Initialization(SubsystemStep::TransceiverConnecting)
         })

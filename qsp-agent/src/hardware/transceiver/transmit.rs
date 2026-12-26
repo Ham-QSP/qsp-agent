@@ -38,10 +38,6 @@ pub enum TransmitEnd {
     NotAllowed,
     Busy,
     Frequency,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "refused by the session, with the audio output")
-    )]
     NoAudio,
     RigOff,
 }

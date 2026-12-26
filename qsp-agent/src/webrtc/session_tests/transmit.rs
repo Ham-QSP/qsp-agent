@@ -10,14 +10,14 @@ use proto::RigTransmitState as State;
 use std::sync::atomic::Ordering;
 
 /// What a client is told of the transmissions.
-type Told = (State, bool, End);
+pub(super) type Told = (State, bool, End);
 
-const NOTHING: Told = (State::Receive, false, End::Unspecified);
-const RELEASED: Told = (State::Receive, false, End::Released);
-const ON_THE_AIR: Told = (State::Transmit, true, End::Unspecified);
-const ANOTHER_ON_THE_AIR: Told = (State::Transmit, false, End::Unspecified);
+pub(super) const NOTHING: Told = (State::Receive, false, End::Unspecified);
+pub(super) const RELEASED: Told = (State::Receive, false, End::Released);
+pub(super) const ON_THE_AIR: Told = (State::Transmit, true, End::Unspecified);
+pub(super) const ANOTHER_ON_THE_AIR: Told = (State::Transmit, false, End::Unspecified);
 
-fn transmit(action: Action) -> AgentControlMessage {
+pub(super) fn transmit(action: Action) -> AgentControlMessage {
     AgentControlMessage {
         message: Some(AgentControlPayload::Transceiver(TransceiverMessage {
             transceiver_message: Some(TransceiverPayload::TransmitCommandMessage(
@@ -29,7 +29,7 @@ fn transmit(action: Action) -> AgentControlMessage {
     }
 }
 
-fn as_transmit(message: &AgentControlMessage) -> Option<Told> {
+pub(super) fn as_transmit(message: &AgentControlMessage) -> Option<Told> {
     match &message.message {
         Some(AgentControlPayload::Transceiver(TransceiverMessage {
             transceiver_message: Some(TransceiverPayload::TransmitStateMessage(state)),
@@ -40,7 +40,7 @@ fn as_transmit(message: &AgentControlMessage) -> Option<Told> {
 
 /// The next thing the client is told of the transmissions.
 #[track_caller]
-fn next_told(client: &TestClient) -> impl Future<Output = Told> + '_ {
+pub(super) fn next_told(client: &TestClient) -> impl Future<Output = Told> + '_ {
     let caller = std::panic::Location::caller();
     async move {
         let deadline = Instant::now() + TIMEOUT;
@@ -57,7 +57,7 @@ fn next_told(client: &TestClient) -> impl Future<Output = Told> + '_ {
 }
 
 /// What the client is told of the transmissions until it reads this squelch, which it or another client asked.
-async fn told_until_squelch(client: &TestClient, squelch: f32) -> Vec<Told> {
+pub(super) async fn told_until_squelch(client: &TestClient, squelch: f32) -> Vec<Told> {
     let mut told = Vec::new();
     read_until(client, |message| {
         told.extend(as_transmit(message));
@@ -68,13 +68,13 @@ async fn told_until_squelch(client: &TestClient, squelch: f32) -> Vec<Told> {
 }
 
 /// What the client was told, once the agent has handled all it sent.
-async fn told_so_far(client: &TestClient, squelch: f32) -> Vec<Told> {
+pub(super) async fn told_so_far(client: &TestClient, squelch: f32) -> Vec<Told> {
     client.send(level(proto::RigLevel::Squelch, squelch)).await;
     told_until_squelch(client, squelch).await
 }
 
 /// A client connected to the rig, which knows the capabilities and that nobody transmits.
-async fn client_of(
+pub(super) async fn client_of(
     transceiver: &Arc<TransceiverManager>,
     can_transmit: bool,
 ) -> (WebrtcSession, TestClient) {
@@ -83,7 +83,7 @@ async fn client_of(
     (session, client)
 }
 
-async fn greet(client: &TestClient) {
+pub(super) async fn greet(client: &TestClient) {
     client.wait_data_channel_open().await;
     client.send(hello()).await;
     read_until_capabilities(client).await;
@@ -91,10 +91,10 @@ async fn greet(client: &TestClient) {
 }
 
 /// Sends the keep-alive of a client until it is dropped.
-struct KeepAlive(tokio::task::JoinHandle<()>);
+pub(super) struct KeepAlive(tokio::task::JoinHandle<()>);
 
 impl KeepAlive {
-    fn of(client: &TestClient) -> Self {
+    pub(super) fn of(client: &TestClient) -> Self {
         let data_channel = client.data_channel.clone();
         Self(tokio::spawn(async move {
             loop {
@@ -113,7 +113,10 @@ impl Drop for KeepAlive {
 }
 
 #[track_caller]
-fn assert_soon(condition: impl Fn() -> bool, what: &'static str) -> impl Future<Output = ()> {
+pub(super) fn assert_soon(
+    condition: impl Fn() -> bool,
+    what: &'static str,
+) -> impl Future<Output = ()> {
     let caller = std::panic::Location::caller();
     async move {
         assert!(

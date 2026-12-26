@@ -21,7 +21,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //!
 //! 1. the rig (`TransceiverManager::rig`): held during each call to hamlib, which can last seconds;
 //! 2. the receivers of the updates (`update_receivers`), then the state of the rig (`state`), or its caps;
-//! 3. the state of the transmitter (`Shared::state`): held for a few instructions only. Nothing blocks, calls hamlib
+//! 3. the voice on the air (`Transmitter::voice`): held while samples are handed to the audio output, which never
+//!    waits;
+//! 4. the state of the transmitter (`Shared::state`): held for a few instructions only. Nothing blocks, calls hamlib
 //!    or takes another lock while it is held.
 //!
 //! So `stop_transmitting` and `keep_transmitting`, which only take the last one, never wait for the rig.
@@ -35,6 +37,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! - Whatever must not happen on the air (a change of frequency, the reading of the levels) checks it with the rig
 //!   locked, so that nobody goes on the air between the check and the call.
 //! - The marker is written and removed with the rig locked.
+//! - The voice of the client goes to the rig from the answer of the rig to the PTT-on, before the client is told, until
+//!   a release is due. What is not played yet is dropped with the PTT-off, before the end is told. Both happen with the
+//!   rig locked.
 //! - A change of the state that makes something to do wakes the sleeping threads when the state is unlocked
 //!   (`LockedState`), whoever makes it.
 //! - An update tells the state read with the receivers locked: the last one sent is never older than the state.
@@ -64,6 +69,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 use super::{send_parameter, UpdateReceiver};
 use super::{IOError, RigCall, TransceiverManager};
+use crate::audio::AudioSink;
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::band::mode_offered_at;
 use crate::hardware::transceiver::transceiver_state::{TransceiverMode, TransceiverParameter};
@@ -81,6 +87,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+use voice::VoiceGate;
 
 /// How long a closing or a power off waits for the release of the rig before it goes on.
 pub const RELEASE_WAIT: Duration = Duration::from_secs(2);
@@ -294,6 +301,7 @@ impl Marker {
 struct Starting {
     id: u64,
     client: Uuid,
+    activity: Activity,
     cancelled: Option<TransmitEnd>,
 }
 
@@ -662,6 +670,7 @@ impl Shared {
 
 pub(super) struct Transmitter {
     shared: Arc<Shared>,
+    voice: VoiceGate,
     keying: Box<dyn Keying>,
     marker: Marker,
     abilities: Abilities,
@@ -739,6 +748,7 @@ impl Transmitter {
                 changed: Condvar::new(),
                 tune_call_patience: setup.tune_call_patience,
             }),
+            voice: VoiceGate::default(),
             keying: setup.keying,
             marker: Marker::new(marker),
             abilities: caps.into(),
@@ -786,6 +796,7 @@ impl Transmitter {
         state.starting.push(Starting {
             id,
             client,
+            activity,
             cancelled: None,
         });
         StartRequest {
@@ -955,14 +966,19 @@ impl TransceiverManager {
     }
 
     /// Puts the client on the air, or starts a tuning, and tells it the outcome through its updates: see the module.
+    /// `voice` is where its voice goes, for a transmission: without it, the start is refused.
     /// It waits for the rig: not to be called from an async task. `Ok` means that the rig took the order; the client is
     /// then cut without `keep_transmitting`, at the time limit, or by `stop_transmitting`, even when that one comes
     /// before this call returns. After an error, it returns once the client knows it: the starts of a client called one
     /// after the other are answered in their order.
-    pub fn start_transmitting(&self, start: StartRequest) -> Result<(), TransmitEnd> {
+    pub fn start_transmitting(
+        &self,
+        start: StartRequest,
+        voice: Option<Arc<dyn AudioSink>>,
+    ) -> Result<(), TransmitEnd> {
         let client = start.client;
         self.transmitter.shared.wait_for_the_own_release(&start);
-        let started = self.key(&start);
+        let started = self.key(&start, voice);
         drop(start);
         if started.is_err() {
             self.transmitter.shared.wait_until_told(client);
@@ -973,10 +989,15 @@ impl TransceiverManager {
     /// A start asked and made at once, which does not wait for the release when it fails.
     #[cfg(test)]
     pub fn transmit(&self, client: Uuid, activity: Activity) -> Result<(), TransmitEnd> {
-        self.key(&self.ask_to_transmit(client, activity))
+        let voice = Some(crate::audio::test_voice::any_sink());
+        self.key(&self.ask_to_transmit(client, activity), voice)
     }
 
-    fn key(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
+    fn key(
+        &self,
+        start: &StartRequest,
+        voice: Option<Arc<dyn AudioSink>>,
+    ) -> Result<(), TransmitEnd> {
         let (client, activity) = (start.client, start.activity);
         // Without waiting for the rig, when the answer does not depend on it
         if let Some(answer) = self.answer_without_the_rig(start) {
@@ -985,6 +1006,15 @@ impl TransceiverManager {
         if self.is_off() {
             return self.refuse(client, TransmitEnd::RigOff);
         }
+
+        // A tuning has no voice
+        let voice = match activity {
+            Activity::Transmit => match voice.filter(|voice| !voice.is_lost()) {
+                None => return self.refuse(client, TransmitEnd::NoAudio),
+                voice => voice,
+            },
+            Activity::Tune => None,
+        };
 
         // Held until the rig has answered: see the orderings of the module
         let rig = self.rig();
@@ -1004,6 +1034,9 @@ impl TransceiverManager {
         if !self.may_transmit_here(&rig) {
             return self.refuse(client, TransmitEnd::Frequency);
         }
+        if voice.is_some() {
+            self.transmitter.voice.wait_for_the_tail();
+        }
         if let Err(end) = self.transmitter.accept(start) {
             return self.refuse(client, end);
         }
@@ -1022,7 +1055,12 @@ impl TransceiverManager {
         }
         {
             let mut receivers = self.update_receivers();
-            if self.transmitter.keyed(client, activity, ordered.is_ok())? {
+            let tell = self.transmitter.keyed(client, activity, ordered.is_ok())?;
+            // Before the client is told: from then on it is heard
+            if let Some(voice) = voice {
+                self.transmitter.voice.open(client, voice);
+            }
+            if tell {
                 send_parameter(&mut receivers, None, self.transmitter.status(None));
             }
         }
@@ -1276,7 +1314,10 @@ impl TransceiverManager {
             keying: self.transmitter.keying.as_ref(),
             shared: &self.transmitter.shared,
         };
-        if let Err(error) = release(&keying, self.transmitter.abilities, &rig, tuner) {
+        let released = release(&keying, self.transmitter.abilities, &rig, tuner);
+        // Even if the rig is still on the air
+        self.transmitter.voice.close();
+        if let Err(error) = released {
             self.release_failed(&error);
             return;
         }
@@ -1410,3 +1451,4 @@ impl TransceiverManager {
 pub(crate) mod test_rig;
 #[cfg(test)]
 mod tests;
+mod voice;

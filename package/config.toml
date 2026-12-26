@@ -111,6 +111,10 @@ syncTime = true
 #   switch from band to band, like the IC-7300.
 #bandControl = "auto"
 
+# How long a client may transmit without a break, in seconds: the agent then
+# takes the rig off the air. From 10 to 900.
+#transmitTimeLimitSeconds = 180
+
 ###############################################################################
 # Transceiver connection parameters. This parameters depends of your
 # transceiver model and connection type
@@ -122,7 +126,8 @@ syncTime = true
 #serial_speed = "115200"
 
 ###############################################################################
-# Audio capture of the receiver
+# Sound of the transceiver: the capture of the receiver, and the voice of the
+# client that transmits
 [transceiver.audio]
 # ALSA name of the capture device; the list is given by `arecord -L`.
 # Default: the default device of the system. For a USB sound card such as the
@@ -130,6 +135,14 @@ syncTime = true
 # lose half of the sound on a small computer (Raspberry Pi); the `plughw`
 # device of the card avoids it.
 #inputDevice = "plughw:CARD=CODEC,DEV=0"
+
+# ALSA name of the device that plays the voice of the client that transmits, to
+# the audio input of the rig; the list is given by `aplay -L`. It may be the sound
+# card of the capture. Without it, the default output device of the system is used:
+# check that this is the rig and not the loudspeaker of the host. It is open only
+# while a client allowed to transmit is connected. Without any audio output, the
+# agent only receives: it refuses to transmit.
+#outputDevice = "plughw:CARD=CODEC,DEV=0"
 
 # The audio capture opens when the first client connects, and closes this many
 # seconds after the last client has gone. 0 closes it as soon as the last client
