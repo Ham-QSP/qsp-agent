@@ -270,6 +270,8 @@ async fn a_start_refused_without_an_output_has_it_tried_again_at_once() {
     let _alive = KeepAlive::of(&client);
     client.send(transmit(Action::Start)).await;
     assert_eq!(next_told(&client).await, ON_THE_AIR);
+    client.send(transmit(Action::Stop)).await;
+    assert_eq!(next_told(&client).await, RELEASED);
 }
 
 #[tokio::test]

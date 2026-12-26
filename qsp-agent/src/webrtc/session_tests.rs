@@ -143,10 +143,15 @@ fn dummy_transceiver_on(
     polling_interval_ms: u64,
     transceiver_configuration: &str,
 ) -> Arc<TransceiverManager> {
+    // Not the current folder, which is in the sources: the marker of the rig on the air goes there
+    let state = std::env::temp_dir().join(format!("qspd-dummy-rig-{}", std::process::id()));
+    std::fs::create_dir_all(&state).unwrap();
+    let state = state.display();
     let configuration: Configuration = toml::from_str(&format!(
         r#"
         name = "test agent"
         description = "session test"
+        stateDirectory = "{state}"
 
         [signaling_server]
         serverUrl = "http://localhost:1"
