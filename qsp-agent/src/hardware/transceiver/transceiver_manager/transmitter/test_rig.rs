@@ -22,7 +22,7 @@ use crate::hardware::transceiver::transceiver_state::TransceiverBand;
 use crate::webrtc::session_tests::TemporaryState;
 use hamlib::rig::{Rig, RigPower};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -66,6 +66,11 @@ pub struct Script {
     pub log: Mutex<Vec<Logged>>,
     /// The orders to transmit or to tune wait for a message here, if any.
     pub gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// The next PTT-off waits for a message here, if any.
+    pub release_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Each call of a release lasts this long.
+    pub release_call_ms: AtomicU64,
+    pub tuner_off_failures: AtomicU32,
     pub refuse_start: AtomicBool,
     pub ptt_off_failures: AtomicU32,
     pub ptt_off_panics: AtomicU32,
@@ -96,6 +101,19 @@ impl Script {
         let (sender, receiver) = mpsc::channel();
         *self.gate.lock().unwrap() = Some(receiver);
         sender
+    }
+
+    /// The next PTT-off blocks until the sender is used or dropped.
+    pub fn block_the_release(&self) -> mpsc::Sender<()> {
+        let (sender, receiver) = mpsc::channel();
+        *self.release_gate.lock().unwrap() = Some(receiver);
+        sender
+    }
+
+    fn call_of_a_release(&self) {
+        std::thread::sleep(Duration::from_millis(
+            self.release_call_ms.load(Ordering::SeqCst),
+        ));
     }
 
     fn start(&self) -> Result<(), String> {
@@ -131,6 +149,11 @@ impl Keying for TestKeying {
         if on {
             self.0.start()?;
         } else {
+            self.0.call_of_a_release();
+            let gate = self.0.release_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(TIMEOUT * 2);
+            }
             if take_one(&self.0.ptt_off_panics) {
                 // Whoever catches it and drops it panics too
                 std::panic::panic_any(PanicsOnce(true));
@@ -150,10 +173,15 @@ impl Keying for TestKeying {
 
     fn tuner_off(&self, rig: &Rig) -> Result<(), String> {
         self.0.log(rig, Order::TunerOff);
+        self.0.call_of_a_release();
+        if take_one(&self.0.tuner_off_failures) {
+            return Err("busy".to_string());
+        }
         Hamlib.tuner_off(rig)
     }
 
     fn tuner_status(&self, _: &Rig) -> Result<i32, String> {
+        self.0.call_of_a_release();
         Ok(self.0.tuner_status.load(Ordering::SeqCst))
     }
 }
@@ -164,6 +192,9 @@ pub fn script(state: &TemporaryState) -> Arc<Script> {
         band_memory: Arc::new(BandMemory::in_memory()),
         log: Mutex::new(Vec::new()),
         gate: Mutex::new(None),
+        release_gate: Mutex::new(None),
+        release_call_ms: AtomicU64::new(0),
+        tuner_off_failures: AtomicU32::new(0),
         refuse_start: AtomicBool::new(false),
         ptt_off_failures: AtomicU32::new(0),
         ptt_off_panics: AtomicU32::new(0),

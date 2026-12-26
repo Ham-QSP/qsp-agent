@@ -216,7 +216,17 @@ async fn start_session() -> (
     Sender<AudioEncodedFrame>,
     Arc<TransceiverManager>,
 ) {
-    let transceiver = dummy_transceiver();
+    start_session_on(dummy_transceiver()).await
+}
+
+async fn start_session_on(
+    transceiver: Arc<TransceiverManager>,
+) -> (
+    WebrtcSession,
+    TestClient,
+    Sender<AudioEncodedFrame>,
+    Arc<TransceiverManager>,
+) {
     let (frame_sender, frame_receiver) = flume::unbounded();
     let resources = TestResources::ready(transceiver.clone(), frame_receiver);
 
@@ -634,22 +644,29 @@ async fn a_squelch_command_comes_back_as_a_level_update() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_command_that_waits_for_the_rig_leaves_the_runtime_to_the_others() {
     let _guard = hamlib_test_guard().await;
-    let (_session, client, _frames, transceiver) = start_session().await;
+    // Without any poll: only a command can wait for the rig
+    let rig = dummy_transceiver_configured(3_600_000, "");
+    let (_session, client, _frames, transceiver) = start_session_on(rig).await;
     client.wait_data_channel_open().await;
     client.send(hello()).await;
     read_until_capabilities(&client).await;
     let held = transceiver.hold_the_rig();
-    let before = std::time::Instant::now();
+    assert_eq!(transceiver.rig_waiters(), 0);
 
     client.send(level(proto::RigLevel::Squelch, 0.2)).await;
     client.send(level(proto::RigLevel::Squelch, 0.6)).await;
-    // The command gets there and waits
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // On this thread, which is not the worker
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while transceiver.rig_waiters() == 0 {
+        assert!(Instant::now() < deadline, "the command never got there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before = std::time::Instant::now();
     tokio::spawn(async {}).await.unwrap();
     let waited = before.elapsed();
     drop(held);
 
-    assert!(waited < Duration::from_secs(3), "the runtime is blocked");
+    assert!(waited < Duration::from_secs(1), "the runtime is blocked");
     // In the order they were sent
     wait_for_level(&client, proto::RigLevel::Squelch, 0.6).await;
 }

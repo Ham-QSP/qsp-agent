@@ -86,7 +86,7 @@ async fn a_rig_that_refuses_longer_than_the_first_attempt_is_released_later_with
     wait_until("released", || !state.marker().exists());
     // Once released, the rig is left alone
     let tried = script.count(Order::PttOff);
-    thread::sleep(EVERY * 4);
+    recovery.looks_again().await;
     assert_eq!(script.count(Order::PttOff), tried);
 }
 
@@ -124,7 +124,7 @@ async fn a_client_that_connects_waits_for_the_attempt_then_releases_the_rig_and_
     let (go, gate) = mpsc::channel::<()>();
     let openings = Arc::new(AtomicU32::new(0));
     let counted = openings.clone();
-    let _recovery = start(&state, &port, &script, move |configuration| {
+    let recovery = start(&state, &port, &script, move |configuration| {
         counted.fetch_add(1, Ordering::SeqCst);
         let _ = opening.send(());
         let _ = gate.recv_timeout(TIMEOUT);
@@ -141,7 +141,7 @@ async fn a_client_that_connects_waits_for_the_attempt_then_releases_the_rig_and_
     let lease = client.recv_timeout(TIMEOUT).unwrap().expect("a lease");
     // Released by the opening of the client: the attempts only failed
     assert!(!state.marker().exists());
-    thread::sleep(EVERY * 4);
+    recovery.looks_again().await;
     assert_eq!(openings.load(Ordering::SeqCst), 1);
     drop(lease);
 }
@@ -152,8 +152,9 @@ async fn no_attempt_while_a_client_has_the_rig_open_and_again_after_it() {
     let (state, script) = after_a_crash();
     let port = Arc::new(RigPort::default());
     let of_a_client = port.take(Duration::ZERO).unwrap();
-    let _recovery = start(&state, &port, &script, connect);
-    thread::sleep(EVERY * 4);
+    let recovery = start(&state, &port, &script, connect);
+    recovery.first_attempt().await;
+    recovery.looks_again().await;
     assert!(script.orders().is_empty() && state.marker().exists());
 
     drop(of_a_client);
@@ -269,4 +270,103 @@ async fn a_rig_is_opened_again_only_once_it_is_closed() {
     drop(last);
 
     assert!(again.recv_timeout(TIMEOUT).unwrap().is_ok());
+}
+
+/// A port whose openings are watched after 50 ms, then every 100 ms, and what is logged.
+fn watched_port() -> (Arc<RigPort>, Arc<Mutex<Vec<(Opening, Duration)>>>) {
+    let logged = Arc::new(Mutex::new(Vec::new()));
+    let log = logged.clone();
+    let port = RigPort {
+        watch: OpeningWatch {
+            log_after: Duration::from_millis(50),
+            log_every: Duration::from_millis(100),
+            log: Box::new(move |opening, since| log.lock().unwrap().push((opening, since))),
+        },
+        ..RigPort::default()
+    };
+    (Arc::new(port), logged)
+}
+
+/// Logged again and again for this opening, until `end` lets it return.
+fn assert_logged_until(
+    port: &Arc<RigPort>,
+    logged: &Mutex<Vec<(Opening, Duration)>>,
+    opening: Opening,
+    end: impl FnOnce(),
+) {
+    wait_until("logged 3 times", || logged.lock().unwrap().len() >= 3);
+    end();
+    // The thread that logs has the port until it ends
+    wait_until("no thread left", || Arc::strong_count(port) <= 2);
+    let logged = logged.lock().unwrap();
+    assert!(logged.iter().all(|(of, _)| *of == opening));
+    for (at_least, (_, since)) in [50, 150, 250].into_iter().zip(logged.iter()) {
+        assert!(*since >= Duration::from_millis(at_least), "{logged:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_opening_that_releases_the_rig_and_does_not_return_is_logged_until_it_does() {
+    let (state, script) = after_a_crash();
+    let (port, logged) = watched_port();
+    let (go, gate) = mpsc::channel::<()>();
+    let marker = state.marker();
+    let _recovery = start(&state, &port, &script, move |_| {
+        let _ = gate.recv_timeout(TIMEOUT * 2);
+        std::fs::remove_file(&marker).unwrap();
+        Err("closed".to_string())
+    });
+
+    assert_logged_until(&port, &logged, Opening::Release, || drop(go));
+}
+
+#[tokio::test]
+async fn an_opening_for_a_client_that_does_not_return_is_logged_until_it_does() {
+    let (port, logged) = watched_port();
+    let (go, gate) = mpsc::channel::<()>();
+    let opening = {
+        let port = port.clone();
+        thread::spawn(move || {
+            port.open_for_a_client(Duration::ZERO, |port| {
+                let _ = gate.recv_timeout(TIMEOUT * 2);
+                Ok(port)
+            })
+            .map_err(|e| e.to_string())
+        })
+    };
+
+    assert_logged_until(&port, &logged, Opening::Client, || drop(go));
+    // Open for long after that: nothing to log
+    let in_use = opening.join().unwrap().unwrap();
+    assert!(port.lock().in_use.is_some());
+    drop(in_use);
+}
+
+#[tokio::test]
+async fn a_marker_that_cannot_be_removed_is_released_once_and_a_later_one_too() {
+    let _guard = hamlib_test_guard().await;
+    let state = TemporaryState::new();
+    // Not a file: it is there and cannot be removed
+    std::fs::create_dir(state.marker()).unwrap();
+    let script = script(&state);
+    script.tuner_status.store(1, Ordering::SeqCst);
+    let port = Arc::new(RigPort::default());
+    let recovery = start(&state, &port, &script, connect);
+    recovery.first_attempt().await;
+
+    recovery.looks_again().await;
+    assert_eq!(script.orders(), [Order::PttOff]);
+
+    // A client had the rig: the marker may be its own
+    drop(port.take(TIMEOUT).unwrap());
+    wait_until("released again", || script.count(Order::PttOff) == 2);
+    recovery.looks_again().await;
+    assert_eq!(script.count(Order::PttOff), 2);
+
+    // Another one, after none at all
+    std::fs::remove_dir(state.marker()).unwrap();
+    recovery.looks_again().await;
+    std::fs::write(state.marker(), "").unwrap();
+    wait_until("released and removed", || !state.marker().exists());
+    assert_eq!(script.count(Order::PttOff), 3);
 }

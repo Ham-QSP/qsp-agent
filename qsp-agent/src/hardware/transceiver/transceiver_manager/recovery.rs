@@ -28,6 +28,7 @@ use super::transmitter::{
 };
 use super::{set_up_hamlib_logs, Configuration};
 use crate::configuration::HamlibDebugLevel;
+use anyhow::anyhow;
 use hamlib::hamlib::Hamlib;
 use hamlib::rig::Rig;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -44,18 +45,68 @@ const RECOVERY_EVERY: Duration = Duration::from_secs(5);
 /// After the first one, the failures are logged this often.
 const RECOVERY_LOG_EVERY: Duration = Duration::from_secs(300);
 
+/// An opening that has not returned is logged after this long...
+const OPENING_LOG_AFTER: Duration = Duration::from_secs(30);
+/// ...then this often.
+const OPENING_LOG_EVERY: Duration = Duration::from_secs(300);
+
+/// What the connection is opened for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Opening {
+    /// Until the client has the rig.
+    Client,
+    /// Until the rig is closed again.
+    Release,
+}
+
+/// What is done with an opening that does not return.
+pub(super) struct OpeningWatch {
+    pub log_after: Duration,
+    pub log_every: Duration,
+    pub log: Box<dyn Fn(Opening, Duration) + Send + Sync>,
+}
+
+impl Default for OpeningWatch {
+    fn default() -> Self {
+        Self {
+            log_after: OPENING_LOG_AFTER,
+            log_every: OPENING_LOG_EVERY,
+            log: Box::new(log_opening),
+        }
+    }
+}
+
+fn log_opening(opening: Opening, since: Duration) {
+    let what = match opening {
+        Opening::Client => "The opening of the rig for a client",
+        Opening::Release => "The opening that releases a rig left on the air",
+    };
+    error!("{what} has not returned after {since:?}: a call to the rig is stuck, nobody can use it, and it may be on the air. If it lasts, restart the agent");
+}
+
 /// The connection to the rig (a serial port, most of the time): two openings never share it.
 #[derive(Default)]
 pub struct RigPort {
     state: Mutex<PortState>,
     changed: Condvar,
+    watch: OpeningWatch,
 }
 
 #[derive(Default)]
 struct PortState {
-    in_use: bool,
+    in_use: Option<Use>,
+    /// The uses so far.
+    uses: u64,
     /// The openings for clients that wait: they go first.
     waiting: u32,
+}
+
+struct Use {
+    id: u64,
+    opening: Opening,
+    since: Instant,
+    /// The opening has returned: a client may keep the rig for hours.
+    returned: bool,
 }
 
 /// The connection is taken until this is dropped.
@@ -63,22 +114,95 @@ pub struct PortUse(Arc<RigPort>);
 
 impl Drop for PortUse {
     fn drop(&mut self) {
-        self.0.lock().in_use = false;
+        self.0.lock().in_use = None;
         self.0.changed.notify_all();
     }
 }
 
 impl RigPort {
+    /// Opens the rig for a client, once the present use of the connection is over: an error if it is not after
+    /// `wait`.
+    pub fn open_for_a_client<T>(
+        self: &Arc<Self>,
+        wait: Duration,
+        open: impl FnOnce(PortUse) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let port = self.take(wait).ok_or_else(|| {
+            anyhow!("the rig is not ready: its connection is still in use by the agent")
+        })?;
+        let opened = open(port);
+        // When it failed, the connection is free already, or somebody else's
+        if opened.is_ok() {
+            if let Some(in_use) = &mut self.lock().in_use {
+                in_use.returned = true;
+            }
+            self.changed.notify_all();
+        }
+        opened
+    }
+
+    fn start_use(self: &Arc<Self>, state: &mut PortState, opening: Opening) -> PortUse {
+        state.uses += 1;
+        let id = state.uses;
+        state.in_use = Some(Use {
+            id,
+            opening,
+            since: Instant::now(),
+            returned: false,
+        });
+        // The thread that opens may be stuck: another one tells it
+        let port = self.clone();
+        let watching = thread::Builder::new()
+            .name("rig-opening-watch".to_string())
+            .spawn(move || port.watch_the_opening(id));
+        if let Err(error) = watching {
+            error!("No thread to watch the opening of the rig: {error}");
+        }
+        PortUse(self.clone())
+    }
+
+    /// Logs an opening that does not return, until it does.
+    fn watch_the_opening(&self, id: u64) {
+        let mut wait = self.watch.log_after;
+        let mut state = self.lock();
+        loop {
+            let (opening, since) = match &state.in_use {
+                Some(in_use) if in_use.id == id && !in_use.returned => {
+                    (in_use.opening, in_use.since)
+                }
+                _ => return,
+            };
+            let elapsed = since.elapsed();
+            if elapsed >= wait {
+                wait = elapsed + self.watch.log_every;
+                drop(state);
+                (self.watch.log)(opening, elapsed);
+                state = self.lock();
+                continue;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, wait - elapsed)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The uses so far, the present one included.
+    fn uses(&self) -> u64 {
+        self.lock().uses
+    }
+
     fn lock(&self) -> MutexGuard<'_, PortState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes the connection for a client, once its present use is over; `None` if it is not after `wait`.
-    pub fn take(self: &Arc<Self>, wait: Duration) -> Option<PortUse> {
+    fn take(self: &Arc<Self>, wait: Duration) -> Option<PortUse> {
         let deadline = Instant::now() + wait;
         let mut state = self.lock();
         state.waiting += 1;
-        while state.in_use {
+        while state.in_use.is_some() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 state.waiting -= 1;
@@ -91,18 +215,16 @@ impl RigPort {
                 .0;
         }
         state.waiting -= 1;
-        state.in_use = true;
-        Some(PortUse(self.clone()))
+        Some(self.start_use(&mut state, Opening::Client))
     }
 
     /// Takes the connection if nobody uses it or waits for it.
     fn take_if_idle(self: &Arc<Self>) -> Option<PortUse> {
         let mut state = self.lock();
-        if state.in_use || state.waiting > 0 {
+        if state.in_use.is_some() || state.waiting > 0 {
             return None;
         }
-        state.in_use = true;
-        Some(PortUse(self.clone()))
+        Some(self.start_use(&mut state, Opening::Release))
     }
 
     fn client_waits(&self) -> bool {
@@ -159,7 +281,7 @@ pub(super) const AUTO_POWER_ON: &str = "auto_power_on";
 /// the call to hamlib it is in.
 pub struct Recovery {
     stopped: Arc<Stopped>,
-    first_attempt: watch::Receiver<bool>,
+    attempts: watch::Receiver<u64>,
 }
 
 #[derive(Default)]
@@ -202,7 +324,7 @@ impl Recovery {
         setup: RecoverySetup,
     ) -> Self {
         let stopped = Arc::new(Stopped::default());
-        let (first_done, first_attempt) = watch::channel(false);
+        let (attempted, attempts) = watch::channel(0);
         let mut task = RecoveryTask {
             marker: Marker::new(configuration.transmit_marker_file()),
             configuration: for_a_release(configuration),
@@ -211,13 +333,14 @@ impl Recovery {
             stopped: stopped.clone(),
             failures: 0,
             logged_at: None,
+            released_in: None,
         };
         let started = thread::Builder::new()
             .name("rig-recovery".to_string())
             .spawn(move || loop {
-                let more = catch_unwind(AssertUnwindSafe(|| task.attempt())).unwrap_or(true);
-                first_done.send_replace(true);
-                if !more || task.stopped.wait(task.setup.every) {
+                let _ = catch_unwind(AssertUnwindSafe(|| task.attempt()));
+                attempted.send_modify(|attempts| *attempts += 1);
+                if task.stopped.wait(task.setup.every) {
                     return;
                 }
             });
@@ -225,15 +348,26 @@ impl Recovery {
             // The sender is gone with the thread: nobody waits for the first attempt
             error!("No thread to release a rig left on the air: {error}");
         }
-        Self {
-            stopped,
-            first_attempt,
-        }
+        Self { stopped, attempts }
     }
 
     /// Waits for the end of the first attempt: at once when no rig was left on the air.
     pub async fn first_attempt(&self) {
-        let _ = self.first_attempt.clone().wait_for(|done| *done).await;
+        let _ = self.attempts.clone().wait_for(|done| *done > 0).await;
+    }
+
+    /// Waits until the thread has looked twice more: once at least from the start.
+    #[cfg(test)]
+    async fn looks_again(&self) {
+        let mut attempts = self.attempts.clone();
+        let done = *attempts.borrow();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            attempts.wait_for(|now| *now >= done + 2),
+        )
+        .await
+        .expect("the thread that releases the rig does not look anymore")
+        .expect("the thread that releases the rig has ended");
     }
 }
 
@@ -245,23 +379,30 @@ struct RecoveryTask {
     stopped: Arc<Stopped>,
     failures: u32,
     logged_at: Option<Instant>,
+    /// The use of the connection that released the rig without removing the marker. As long as it is the last one,
+    /// nobody has been on the air since.
+    released_in: Option<u64>,
 }
 
 impl RecoveryTask {
-    /// Releases the rig if it was left on the air and nobody has it open. Tells whether to go on watching.
-    fn attempt(&mut self) -> bool {
+    /// Releases the rig if it was left on the air and nobody has it open.
+    fn attempt(&mut self) {
         if !self.marker.is_there() {
             self.failures = 0;
             self.logged_at = None;
-            return true;
+            self.released_in = None;
+            return;
+        }
+        if self.released_in == Some(self.port.uses()) {
+            return;
         }
         // An opening for a client releases the rig itself. Dropped last, once the connection is closed
         let Some(_port) = self.port.take_if_idle() else {
-            return true;
+            return;
         };
         // A client may have been on the air until now
         if !self.marker.is_there() {
-            return true;
+            return;
         }
         if self.failures == 0 {
             warn!("The rig was left on the air: it is opened to release it");
@@ -271,13 +412,10 @@ impl RecoveryTask {
                 info!("The rig left on the air is released");
                 self.failures = 0;
                 self.logged_at = None;
-                // Without it, the rig would be opened again and again
-                self.marker.remove()
+                // Otherwise the rig would be opened again and again
+                self.released_in = (!self.marker.remove()).then(|| self.port.uses());
             }
-            Err(error) => {
-                self.failed(&error);
-                true
-            }
+            Err(error) => self.failed(&error),
         }
     }
 

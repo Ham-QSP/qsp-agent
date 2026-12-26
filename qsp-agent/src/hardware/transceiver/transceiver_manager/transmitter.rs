@@ -35,6 +35,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! - Whatever must not happen on the air (a change of frequency, the reading of the levels) checks it with the rig
 //!   locked, so that nobody goes on the air between the check and the call.
 //! - The marker is written and removed with the rig locked.
+//! - A change of the state that makes something to do wakes the sleeping threads when the state is unlocked
+//!   (`LockedState`), whoever makes it.
 //! - An update tells the state read with the receivers locked: the last one sent is never older than the state.
 //!
 //! # A cut that does not reach the rig
@@ -42,7 +44,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! A call to hamlib that never returns keeps the rig locked, and the thread that cuts waits. Another thread, which
 //! only takes the state of the transmitter, checks the limits too, logs a release that gets no answer, and ends the
 //! process after `RELEASE_GIVE_UP_AFTER`: systemd starts the agent again and the marker releases the rig. A rig that
-//! answers and refuses is not concerned: it is asked again.
+//! answers and refuses is not concerned: it is asked again. Nor is a slow rig: the time is the one of a single call, and
+//! starts again each time one returns to the thread that cuts.
 
 use super::{IOError, RigCall, TransceiverManager};
 use crate::configuration::Configuration;
@@ -55,6 +58,7 @@ use hamlib::hamlib::RigCaps;
 use hamlib::rig::{Rig, RigFunction, RigVfoOperation};
 use std::fs;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -117,6 +121,37 @@ pub(super) fn keying_of_hamlib() -> Box<dyn Keying> {
     Box::new(Hamlib)
 }
 
+/// Tells each call that returns to whoever watches the releases.
+struct Answers<'a> {
+    keying: &'a dyn Keying,
+    shared: &'a Shared,
+}
+
+impl Answers<'_> {
+    fn answered<T>(&self, answer: T) -> T {
+        self.shared.answered();
+        answer
+    }
+}
+
+impl Keying for Answers<'_> {
+    fn set_ptt(&self, rig: &Rig, on: bool) -> Result<(), String> {
+        self.answered(self.keying.set_ptt(rig, on))
+    }
+
+    fn start_tuning(&self, rig: &Rig) -> Result<(), String> {
+        self.answered(self.keying.start_tuning(rig))
+    }
+
+    fn tuner_off(&self, rig: &Rig) -> Result<(), String> {
+        self.answered(self.keying.tuner_off(rig))
+    }
+
+    fn tuner_status(&self, rig: &Rig) -> Result<i32, String> {
+        self.answered(self.keying.tuner_status(rig))
+    }
+}
+
 /// What is done with a release the rig does not answer.
 pub(super) struct Supervision {
     pub log_after: Duration,
@@ -124,6 +159,9 @@ pub(super) struct Supervision {
     pub give_up_after: Duration,
     /// Ends the process, except in the tests.
     pub give_up: Box<dyn Fn() + Send>,
+    /// The opening goes on only once the guard sleeps, with nothing to watch.
+    #[cfg(test)]
+    pub asleep_first: bool,
 }
 
 impl Default for Supervision {
@@ -133,6 +171,8 @@ impl Default for Supervision {
             log_every: RELEASE_LOG_EVERY,
             give_up_after: RELEASE_GIVE_UP_AFTER,
             give_up: Box::new(end_the_process),
+            #[cfg(test)]
+            asleep_first: false,
         }
     }
 }
@@ -266,9 +306,13 @@ struct State {
     release_retry_at: Option<Instant>,
     release_failures: u32,
     release_logged_at: Option<Instant>,
-    /// Since when the rig has not answered a release that is due. After a refusal, from the next try on.
+    /// Since when the call a release waits for, its own or the one before it, has not returned. After a refusal, from
+    /// the next try on.
     unanswered_since: Option<Instant>,
     unanswered_logged_at: Option<Instant>,
+    /// The guard sleeps until it is woken.
+    #[cfg(test)]
+    guard_asleep: bool,
 }
 
 /// What to do about a release the rig does not answer.
@@ -298,6 +342,16 @@ impl State {
             self.unanswered_logged_at = Some(now);
             Unanswered::Log(waited)
         })
+    }
+
+    fn watched(&self) -> Watched {
+        Watched {
+            may_be_on_the_air: self.may_be_on_the_air(),
+            release_due: self.release_due(),
+            release_retry_at: self.release_retry_at,
+            transmissions: self.transmissions,
+            ended: self.ended,
+        }
     }
 
     fn may_be_on_the_air(&self) -> bool {
@@ -354,18 +408,82 @@ struct Shared {
     tune_call_patience: Duration,
 }
 
-impl Shared {
-    /// Even after a panic elsewhere with the lock held.
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+/// What the threads that sleep look at: a change of any of these wakes them.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Watched {
+    may_be_on_the_air: bool,
+    release_due: bool,
+    release_retry_at: Option<Instant>,
+    transmissions: u64,
+    ended: bool,
+}
+
+/// The state, locked. Whoever changes something the sleeping threads look at wakes them when it is unlocked: there
+/// is nothing to remember.
+struct LockedState<'a> {
+    /// `None` only while it is dropped or waits.
+    state: Option<MutexGuard<'a, State>>,
+    changed: &'a Condvar,
+    before: Watched,
+}
+
+impl<'a> LockedState<'a> {
+    fn new(state: MutexGuard<'a, State>, changed: &'a Condvar) -> Self {
+        Self {
+            before: state.watched(),
+            state: Some(state),
+            changed,
+        }
     }
 
-    fn wait<'a>(
-        &self,
-        state: MutexGuard<'a, State>,
-        at_most: Option<Duration>,
-    ) -> MutexGuard<'a, State> {
-        match at_most {
+    /// The lock itself, with the others woken if there is something new.
+    fn into_inner(mut self) -> Option<MutexGuard<'a, State>> {
+        self.wake_the_others();
+        self.state.take()
+    }
+
+    fn wake_the_others(&self) {
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.watched() != self.before)
+        {
+            self.changed.notify_all();
+        }
+    }
+}
+
+impl Deref for LockedState<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.state.as_ref().expect("the state is locked")
+    }
+}
+
+impl DerefMut for LockedState<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.state.as_mut().expect("the state is locked")
+    }
+}
+
+impl Drop for LockedState<'_> {
+    fn drop(&mut self) {
+        self.wake_the_others();
+    }
+}
+
+impl Shared {
+    /// Even after a panic elsewhere with the lock held.
+    fn lock(&self) -> LockedState<'_> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        LockedState::new(state, &self.changed)
+    }
+
+    fn wait<'a>(&'a self, state: LockedState<'a>, at_most: Option<Duration>) -> LockedState<'a> {
+        let Some(state) = state.into_inner() else {
+            return self.lock();
+        };
+        let state = match at_most {
             Some(at_most) => {
                 self.changed
                     .wait_timeout(state, at_most)
@@ -376,6 +494,15 @@ impl Shared {
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner),
+        };
+        LockedState::new(state, &self.changed)
+    }
+
+    /// A call to the rig has returned, whatever its answer: the next one has all its time.
+    fn answered(&self) {
+        let mut state = self.lock();
+        if state.release_due() {
+            state.unanswered_since = Some(Instant::now());
         }
     }
 
@@ -424,7 +551,6 @@ impl Shared {
             match state.unanswered(now, supervision) {
                 Some(unanswered) => {
                     drop(state);
-                    self.changed.notify_all();
                     match unanswered {
                         Unanswered::Log(waited) => error!(
                             "The rig may still be on the air: a release has waited for {waited:?} behind a call to the rig"
@@ -439,7 +565,15 @@ impl Shared {
                 }
                 None => {
                     let watched = state.may_be_on_the_air();
+                    #[cfg(test)]
+                    {
+                        state.guard_asleep = !watched;
+                    }
                     state = self.wait(state, watched.then_some(SUPERVISE_EVERY));
+                    #[cfg(test)]
+                    {
+                        state.guard_asleep = false;
+                    }
                 }
             }
         }
@@ -497,7 +631,6 @@ impl Drop for Transmitter {
     /// The manager is gone: so is the thread. The rig has released itself when it was closed.
     fn drop(&mut self) {
         self.shared.lock().ended = true;
-        self.shared.changed.notify_all();
     }
 }
 
@@ -523,6 +656,8 @@ impl Transmitter {
                     release_logged_at: None,
                     unanswered_since: None,
                     unanswered_logged_at: None,
+                    #[cfg(test)]
+                    guard_asleep: false,
                 }),
                 changed: Condvar::new(),
                 tune_call_patience: setup.tune_call_patience,
@@ -547,10 +682,7 @@ impl Transmitter {
 
     /// Tries a pending release now: the power of the rig has changed.
     pub fn retry_now(&self) {
-        let mut state = self.shared.lock();
-        if state.release_retry_at.take().is_some() {
-            self.shared.changed.notify_all();
-        }
+        self.shared.lock().release_retry_at = None;
     }
 
     /// How long a power off waits for a release: not again after a closing that has already waited.
@@ -624,7 +756,6 @@ impl Transmitter {
             .arbiter
             .start(start.client, activity, Instant::now())?;
         state.transmissions += 1;
-        self.shared.changed.notify_all();
         Ok(())
     }
 
@@ -648,7 +779,6 @@ impl Transmitter {
         if !taken {
             // The rig may have heard the order: it is released as if it had
             state.arbiter.stop_any(TransmitEnd::RigError);
-            self.shared.changed.notify_all();
             return Err(TransmitEnd::RigError);
         }
         if let Some(end) = state.arbiter.release_pending() {
@@ -671,7 +801,6 @@ impl Transmitter {
         }
         if state.arbiter.stop_any(end) || state.left_on_the_air {
             state.release_retry_at = None;
-            self.shared.changed.notify_all();
         }
     }
 
@@ -812,9 +941,7 @@ impl TransceiverManager {
                 start.cancelled.get_or_insert(end);
             }
         }
-        if state.arbiter.stop(client, end) {
-            self.transmitter.shared.changed.notify_all();
-        }
+        state.arbiter.stop(client, end);
     }
 
     /// Cuts whoever is on the air and waits for the release, `wait` at most. Tells whether the rig is off the air.
@@ -952,8 +1079,10 @@ impl TransceiverManager {
         let Some(supervision) = supervision.take() else {
             return Ok(());
         };
+        #[cfg(test)]
+        let asleep_first = supervision.asleep_first;
         let shared = self.transmitter.shared.clone();
-        thread::Builder::new()
+        let started = thread::Builder::new()
             .name("transmit-guard".to_string())
             .spawn(move || {
                 let supervise = || shared.supervise(&supervision);
@@ -964,7 +1093,12 @@ impl TransceiverManager {
             .map(|_| ())
             .map_err(|error| IOError {
                 message: format!("no thread to supervise the transmissions: {error}"),
-            })
+            });
+        #[cfg(test)]
+        while asleep_first && !self.transmitter.shared.lock().guard_asleep {
+            thread::sleep(Duration::from_millis(1));
+        }
+        started
     }
 
     /// A panic counts as a failure of the release.
@@ -982,6 +1116,7 @@ impl TransceiverManager {
     /// Takes the rig off the air when a release is due.
     fn cut(&self) {
         let rig: RigCall<'_> = self.rig();
+        self.transmitter.shared.answered();
         let (active, end, tuner) = {
             let state = self.transmitter.shared.lock();
             if !state.release_due() {
@@ -995,8 +1130,11 @@ impl TransceiverManager {
             };
             (active, state.arbiter.release_pending(), tuner)
         };
-        let keying = self.transmitter.keying.as_ref();
-        if let Err(error) = release(keying, self.transmitter.abilities, &rig, tuner) {
+        let keying = Answers {
+            keying: self.transmitter.keying.as_ref(),
+            shared: &self.transmitter.shared,
+        };
+        if let Err(error) = release(&keying, self.transmitter.abilities, &rig, tuner) {
             self.release_failed(&error);
             return;
         }
@@ -1007,7 +1145,6 @@ impl TransceiverManager {
             state.released();
             failures
         };
-        self.transmitter.shared.changed.notify_all();
         match active.zip(end) {
             Some(((client, activity), end)) => {
                 info!("{activity:?} of the client {client} ended: {end:?}");
@@ -1078,6 +1215,12 @@ impl TransceiverManager {
         });
         is_locked.recv().unwrap();
         held
+    }
+
+    /// The threads that wait for the rig, or are about to.
+    #[cfg(test)]
+    pub(crate) fn rig_waiters(&self) -> u32 {
+        self.rig_waiters.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]

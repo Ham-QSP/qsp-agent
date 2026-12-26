@@ -418,9 +418,8 @@ async fn a_change_already_waiting_for_the_rig_is_refused_when_a_start_gets_it_fi
         let manager = manager.clone();
         thread::spawn(move || manager.set_mode(0, TransceiverMode::Cw).is_err())
     };
-    // Past the first check, it waits for the rig: nothing shows it, so it is given time
-    thread::sleep(Duration::from_millis(200));
-    assert!(!changing.is_finished());
+    // Past the first check, it waits for the rig
+    wait_until("the change waits", || manager.rig_waiters() == 1);
     let start = manager.transmitter.begin(client);
     manager
         .transmitter
@@ -876,15 +875,18 @@ fn impatient_rig() -> (
 ) {
     let state = TemporaryState::new();
     let script = script(&state);
+    let (manager, given_up) = open_impatient(&state, &script, Duration::from_millis(300));
+    (manager, script, state, given_up)
+}
+
+/// The guard sleeps before the opening goes on.
+fn open_impatient(
+    state: &TemporaryState,
+    script: &Arc<Script>,
+    give_up_after: Duration,
+) -> (Arc<TransceiverManager>, Arc<AtomicBool>) {
     let given_up = Arc::new(AtomicBool::new(false));
-    let told = given_up.clone();
-    let mut setup = setup(&script, LONG);
-    setup.supervision = Supervision {
-        log_after: Duration::from_millis(50),
-        log_every: Duration::from_millis(100),
-        give_up_after: Duration::from_millis(300),
-        give_up: Box::new(move || told.store(true, Ordering::SeqCst)),
-    };
+    let setup = impatient_setup(script, give_up_after, &given_up);
     let manager = TransceiverManager::open(
         configuration(state.path(), 1),
         script.band_memory.clone(),
@@ -892,7 +894,97 @@ fn impatient_rig() -> (
         None,
     )
     .unwrap();
-    (manager, script, state, given_up)
+    (manager, given_up)
+}
+
+fn impatient_setup(
+    script: &Arc<Script>,
+    give_up_after: Duration,
+    given_up: &Arc<AtomicBool>,
+) -> TransmitSetup {
+    let told = given_up.clone();
+    let mut setup = setup(script, LONG);
+    setup.supervision = Supervision {
+        log_after: Duration::from_millis(50),
+        log_every: Duration::from_millis(100),
+        give_up_after,
+        give_up: Box::new(move || told.store(true, Ordering::SeqCst)),
+        asleep_first: true,
+    };
+    setup
+}
+
+#[tokio::test]
+async fn the_agent_gives_up_an_opening_whose_release_never_returns_even_with_the_guard_asleep() {
+    let _guard = hamlib_test_guard().await;
+    let state = TemporaryState::new();
+    fs::write(state.marker(), "").unwrap();
+    let script = script(&state);
+    script.tuner_status.store(1, Ordering::SeqCst);
+    let go = script.block_the_release();
+    let given_up = Arc::new(AtomicBool::new(false));
+    let setup = impatient_setup(&script, Duration::from_millis(300), &given_up);
+    let (configuration, memory) = (configuration(state.path(), 1), script.band_memory.clone());
+    let opening = thread::spawn(move || {
+        TransceiverManager::open(configuration, memory, setup, None).map_err(|e| e.message)
+    });
+
+    wait_until("given up", || given_up.load(Ordering::SeqCst));
+
+    assert!(!opening.is_finished() && state.marker().exists());
+    go.send(()).unwrap();
+    assert!(opening.join().unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn whatever_makes_a_release_due_wakes_the_guard() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _, _state) = rig();
+    let shared = manager.transmitter.shared.clone();
+    // Without the thread that cuts, which would notify on its own
+    let woken = || {
+        let (sleeping, sleeps) = mpsc::channel();
+        let shared = shared.clone();
+        let thread = thread::spawn(move || {
+            let state = shared.lock();
+            sleeping.send(()).unwrap();
+            let before = Instant::now();
+            drop(shared.wait(state, Some(Duration::from_secs(3))));
+            before.elapsed() < Duration::from_secs(2)
+        });
+        sleeps.recv().unwrap();
+        thread
+    };
+    // The lock is free again only once the thread sleeps
+    let thread = woken();
+    shared.lock().left_on_the_air = true;
+    assert!(thread.join().unwrap(), "left on the air");
+    wait_released(&manager);
+}
+
+#[tokio::test]
+async fn a_slow_release_whose_calls_all_return_is_not_given_up() {
+    let _guard = hamlib_test_guard().await;
+    let state = TemporaryState::new();
+    let script = script(&state);
+    let (manager, given_up) = open_impatient(&state, &script, Duration::from_millis(900));
+    let client = Uuid::new_v4();
+    manager.transmit(client, Activity::Tune).unwrap();
+    // The call in progress, then the tuner off, its status and the PTT: each one returns, 2 s in all
+    script.release_call_ms.store(500, Ordering::SeqCst);
+    script.tuner_off_failures.store(1, Ordering::SeqCst);
+    let rig = manager.rig();
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    thread::sleep(Duration::from_millis(500));
+    drop(rig);
+    let before = Instant::now();
+
+    wait_until("the PTT-off", || script.count(Order::PttOff) == 1);
+    script.release_call_ms.store(0, Ordering::SeqCst);
+    wait_released(&manager);
+
+    assert!(before.elapsed() > Duration::from_millis(1200));
+    assert!(!given_up.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

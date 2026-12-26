@@ -360,15 +360,14 @@ pub(crate) fn rig_resource(
     OnDemand::with_stop(
         "Transceiver",
         move || {
-            let port = port.take(PORT_WAIT).ok_or_else(|| {
-                anyhow!("the rig is not ready: its connection is still in use by the agent")
-            })?;
-            TransceiverManager::new(
-                rig_configuration.clone(),
-                rig_band_memory.clone(),
-                Some(port),
-            )
-            .map_err(|e| anyhow!(e.message))
+            port.open_for_a_client(PORT_WAIT, |port| {
+                TransceiverManager::new(
+                    rig_configuration.clone(),
+                    rig_band_memory.clone(),
+                    Some(port),
+                )
+                .map_err(|e| anyhow!(e.message))
+            })
         },
         move |manager: &Arc<TransceiverManager>| {
             manager.close_transmitter("the connection is closed", RELEASE_WAIT);

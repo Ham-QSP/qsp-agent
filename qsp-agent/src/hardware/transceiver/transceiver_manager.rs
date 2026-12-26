@@ -232,6 +232,9 @@ fn set_up_hamlib_logs(level: ConfigHamlibDebugLevel) {
 
 pub struct TransceiverManager {
     rig: Mutex<OpenRig>,
+    /// The threads that wait for the rig: the sign the tests wait for.
+    #[cfg(test)]
+    rig_waiters: AtomicU32,
     /// Who is on the air, and the thread that cuts them. See the module for the order of the locks.
     transmitter: Transmitter,
     state: Mutex<TransceiverState>,
@@ -315,6 +318,8 @@ impl TransceiverManager {
                 rig: ManuallyDrop::new(rig),
                 _port: port_use,
             }),
+            #[cfg(test)]
+            rig_waiters: AtomicU32::new(0),
             transmitter,
             state: Mutex::new(TransceiverState {
                 main_vfo_freq: 0,
@@ -665,8 +670,12 @@ impl TransceiverManager {
 
     /// Locks the rig for calls to hamlib. The events hamlib reports during them are the echo of the changes asked.
     fn rig(&self) -> RigCall<'_> {
+        #[cfg(test)]
+        self.rig_waiters.fetch_add(1, Ordering::SeqCst);
         // Even after a panic of another thread with the rig locked: a cut must always reach the rig
         let rig = self.rig.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.rig_waiters.fetch_sub(1, Ordering::SeqCst);
         CALLING_HAMLIB.with(|calling| calling.set(true));
         RigCall(rig)
     }
