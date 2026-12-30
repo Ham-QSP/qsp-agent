@@ -18,7 +18,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 use super::{Hamlib, Keying, Supervision, TransceiverManager, TransmitSetup, TUNER_TUNING};
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::band::BandMemory;
-use crate::hardware::transceiver::transceiver_state::TransceiverBand;
+use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverMode};
 use crate::webrtc::session_tests::TemporaryState;
 use hamlib::hamlib::{RigCaps, RigMode};
 use hamlib::rig::{Rig, RigPower};
@@ -48,6 +48,7 @@ pub enum Order {
     PttOff,
     Tune,
     TunerOff,
+    DataMode,
 }
 
 /// An order as the rig got it.
@@ -86,6 +87,7 @@ pub struct Script {
     pub ptt_type_unreadable: AtomicBool,
     /// The rig receives in LSB-D and USB-D, which hamlib does not list for the dummy rig.
     pub data_modes: AtomicBool,
+    pub refuse_data_mode: AtomicBool,
 }
 
 impl Script {
@@ -190,6 +192,14 @@ impl Keying for TestKeying {
         Hamlib.set_ptt(rig, on)
     }
 
+    fn set_data_mode(&self, rig: &Rig, mode: TransceiverMode, width_hz: u32) -> Result<(), String> {
+        self.0.log(rig, Order::DataMode);
+        match self.0.refuse_data_mode.load(Ordering::SeqCst) {
+            true => Err("refused".to_string()),
+            false => Hamlib.set_data_mode(rig, mode, width_hz),
+        }
+    }
+
     fn start_tuning(&self, rig: &Rig) -> Result<(), String> {
         self.0.log(rig, Order::Tune);
         self.0.start()?;
@@ -232,6 +242,7 @@ pub fn script(state: &TemporaryState) -> Arc<Script> {
         tuner_readings: AtomicU32::new(0),
         ptt_type_unreadable: AtomicBool::new(false),
         data_modes: AtomicBool::new(false),
+        refuse_data_mode: AtomicBool::new(false),
     })
 }
 
