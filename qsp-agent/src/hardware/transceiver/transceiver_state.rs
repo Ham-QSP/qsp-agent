@@ -25,7 +25,10 @@ pub type TransceiverMode = RigMode;
 #[derive(Clone)]
 pub struct TransceiverState {
     pub main_vfo_freq: u64,
+    /// The mode the clients see.
     pub main_vfo_mode: Option<TransceiverMode>,
+    /// The mode as the rig has it: a data mode when `main_vfo_mode` hides it (see `DataModes`).
+    pub rig_mode: Option<TransceiverMode>,
     /// The width of the receive filter (the passband), in Hz.
     pub main_vfo_filter_width_hz: Option<u32>,
     /// The last value read from the rig of each level it offers.

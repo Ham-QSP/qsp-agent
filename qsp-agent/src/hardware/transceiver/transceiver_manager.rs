@@ -23,6 +23,7 @@ use crate::hardware::transceiver::clock_sync::{
     check_clock, clock_sync_supported, rig_clock_from_host, wait_for_next_minute, ClockCheck,
     ClockSync,
 };
+use crate::hardware::transceiver::data_mode::DataModes;
 use crate::hardware::transceiver::transceiver_state::{
     RigRit, TransceiverBand, TransceiverMode, TransceiverParameter, TransceiverState,
     TransceiverStateMessage, TransceiverSubsystem,
@@ -257,7 +258,10 @@ pub struct TransceiverManager {
     /// Who is on the air, and the thread that cuts them. See the module for the order of the locks.
     transmitter: Transmitter,
     state: Mutex<TransceiverState>,
+    /// The capabilities the clients see.
     caps: Mutex<RigCaps>,
+    /// The state and the capabilities only have the modes it shows, `rig_mode` aside.
+    data_modes: DataModes,
     /// The power of the rig as it is known, for those who wait for it.
     power_watch: watch::Sender<Option<RigPower>>,
     state_polling_interval: Duration,
@@ -336,6 +340,8 @@ impl TransceiverManager {
             );
         }
         let transmitter = Transmitter::new(transmit, configuration.transmit_marker_file(), &caps);
+        let data_modes = DataModes::new(configuration.transceiver.override_with_data_mode, &caps);
+        let caps = data_modes.shown_caps(caps);
 
         let manager = Arc::new(TransceiverManager {
             rig: Mutex::new(OpenRig {
@@ -348,6 +354,7 @@ impl TransceiverManager {
             state: Mutex::new(TransceiverState {
                 main_vfo_freq: 0,
                 main_vfo_mode: None,
+                rig_mode: None,
                 main_vfo_filter_width_hz: None,
                 levels: BTreeMap::new(),
                 functions: BTreeMap::new(),
@@ -355,6 +362,7 @@ impl TransceiverManager {
                 power: None,
             }),
             caps: Mutex::new(caps),
+            data_modes,
             power_watch: watch::channel(None).0,
             state_polling_interval: Duration::from_millis(
                 configuration.transceiver.state_polling_interval_ms,
@@ -679,8 +687,10 @@ impl TransceiverManager {
             state.main_vfo_freq = freq;
             updated = true;
         }
-        if state.main_vfo_mode.as_ref() != Some(&mode) {
-            state.main_vfo_mode = Some(mode);
+        state.rig_mode = Some(mode);
+        let shown = self.data_modes.shown(mode);
+        if state.main_vfo_mode != Some(shown) {
+            state.main_vfo_mode = Some(shown);
             updated = true;
         }
         // A rig that gives no width answers 0
@@ -812,6 +822,8 @@ impl TransceiverManager {
                         debug!("Transceiver event of an unsupported mode: {mode}");
                         return;
                     };
+                    state.rig_mode = Some(mode);
+                    let mode = self.data_modes.shown(mode);
                     if state.main_vfo_mode != Some(mode) {
                         state.main_vfo_mode = Some(mode);
                         updates.push(TransceiverParameter::Mode { mode });
@@ -933,6 +945,7 @@ impl TransceiverManager {
 
     pub fn set_mode(&self, vfo_id: u32, mode: TransceiverMode) -> Result<(), IOError> {
         self.ensure_on()?;
+        let mode = self.data_modes.shown(mode);
         self.rig_to_tune()?
             .set_mode(vfo_id, mode.as_hamlib_name())
             .map_err(|e| IOError {
@@ -1047,6 +1060,7 @@ impl TransceiverManager {
         let mode = TransceiverMode::from_hamlib_name(&mode).ok_or(IOError {
             message: format!("unsupported hamlib mode: {mode}"),
         })?;
+        let mode = self.data_modes.shown(mode);
         let offered = self
             .caps
             .lock()
@@ -1399,11 +1413,12 @@ impl TransceiverManager {
                 message: format!("the rig does not receive on {}", plan.name),
             });
         }
-        let setting = self.band_memory.recall(band).unwrap_or(BandSetting {
+        let mut setting = self.band_memory.recall(band).unwrap_or(BandSetting {
             frequency_hz: plan.default_frequency_hz,
             mode: plan.default_mode,
             filter_width_hz: None,
         });
+        setting.mode = self.data_modes.shown(setting.mode);
         info!(
             "Band {} by the agent: {} Hz, {}, filter {:?} Hz",
             plan.name,

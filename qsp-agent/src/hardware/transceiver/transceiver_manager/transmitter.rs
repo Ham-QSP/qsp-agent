@@ -1236,7 +1236,8 @@ impl TransceiverManager {
         let read = || {
             let freq = rig.get_freq(0).ok()? as u64;
             let (mode, _) = rig.get_mode_and_width(0).ok()?;
-            Some((freq, TransceiverMode::from_hamlib_name(&mode)?))
+            let mode = TransceiverMode::from_hamlib_name(&mode)?;
+            Some((freq, self.data_modes.shown(mode)))
         };
         let Some((freq, mode)) = known.or_else(read) else {
             warn!("Transmission refused: the frequency and the mode are unknown");

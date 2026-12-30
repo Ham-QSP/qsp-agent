@@ -20,7 +20,7 @@ use crate::configuration::Configuration;
 use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_state::TransceiverBand;
 use crate::webrtc::session_tests::TemporaryState;
-use hamlib::hamlib::RigCaps;
+use hamlib::hamlib::{RigCaps, RigMode};
 use hamlib::rig::{Rig, RigPower};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -84,6 +84,8 @@ pub struct Script {
     pub tuner_readings: AtomicU32,
     /// Hamlib does not tell the type of the PTT.
     pub ptt_type_unreadable: AtomicBool,
+    /// The rig receives in LSB-D and USB-D, which hamlib does not list for the dummy rig.
+    pub data_modes: AtomicBool,
 }
 
 impl Script {
@@ -158,6 +160,11 @@ impl Keying for TestKeying {
         if self.0.ptt_type_unreadable.load(Ordering::SeqCst) {
             (caps.transmit.ptt, caps.transmit.never_keyed) = (false, false);
         }
+        if self.0.data_modes.load(Ordering::SeqCst) {
+            for range in &mut caps.rx_frequency_ranges {
+                range.modes.extend([RigMode::Pktlsb, RigMode::Pktusb]);
+            }
+        }
         Some(caps)
     }
 
@@ -224,6 +231,7 @@ pub fn script(state: &TemporaryState) -> Arc<Script> {
         tuner_status: AtomicI32::new(TUNER_TUNING),
         tuner_readings: AtomicU32::new(0),
         ptt_type_unreadable: AtomicBool::new(false),
+        data_modes: AtomicBool::new(false),
     })
 }
 
@@ -259,6 +267,29 @@ pub fn open(
 /// The rig, its script and its state directory.
 pub fn rig() -> (Arc<TransceiverManager>, Arc<Script>, TemporaryState) {
     rig_limited_to(LONG)
+}
+
+/// `rig` with `overrideWithDataMode`, whether the rig has data modes or not. It is on 80 m, in LSB.
+pub fn rig_with_override(
+    data_modes: bool,
+) -> (Arc<TransceiverManager>, Arc<Script>, TemporaryState) {
+    let state = TemporaryState::new();
+    let script = script(&state);
+    script.data_modes.store(data_modes, Ordering::SeqCst);
+    let mut configuration = configuration(state.path(), 1);
+    configuration.transceiver.override_with_data_mode = true;
+    let manager = TransceiverManager::open(
+        configuration,
+        script.band_memory.clone(),
+        setup(&script, LONG),
+        None,
+    )
+    .expect("the dummy rig opens");
+    // Without a command of the agent, after which the first polls are left out
+    manager.rig().set_freq(0, 3_650_000.0);
+    manager.rig().set_mode(0, "LSB").unwrap();
+    manager.full_state_update().unwrap();
+    (manager, script, state)
 }
 
 /// `rig`, whose transmissions last this long at most.
