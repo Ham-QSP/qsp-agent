@@ -29,6 +29,9 @@ pub struct TransceiverState {
     pub main_vfo_mode: Option<TransceiverMode>,
     /// The mode as the rig has it: a data mode when `main_vfo_mode` hides it (see `DataModes`).
     pub rig_mode: Option<TransceiverMode>,
+    /// The filter width of `rig_mode`, `None` while the rig has not given it: `main_vfo_filter_width_hz` still has the
+    /// one of the former mode then.
+    pub rig_filter_width_hz: Option<u32>,
     /// The width of the receive filter (the passband), in Hz.
     pub main_vfo_filter_width_hz: Option<u32>,
     /// The last value read from the rig of each level it offers.
@@ -39,6 +42,18 @@ pub struct TransceiverState {
     pub rit: Option<RigRit>,
     /// Whether the rig is on, `None` while it has not been read or when the rig cannot tell.
     pub power: Option<RigPower>,
+}
+
+impl TransceiverState {
+    /// Keeps the mode and the width as the rig gives them, 0 for a width it does not tell.
+    pub fn rig_is_in(&mut self, mode: TransceiverMode, width_hz: u32) {
+        if width_hz > 0 {
+            self.rig_filter_width_hz = Some(width_hz);
+        } else if self.rig_mode != Some(mode) {
+            self.rig_filter_width_hz = None;
+        }
+        self.rig_mode = Some(mode);
+    }
 }
 
 /// The RIT (receiver incremental tuning): the shift of the receive frequency, on or off.

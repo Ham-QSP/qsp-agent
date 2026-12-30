@@ -671,6 +671,59 @@ async fn without_the_data_mode_nobody_transmits() {
 }
 
 #[tokio::test]
+async fn a_panic_of_the_data_mode_is_a_refusal() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, state) = rig_with_override(true);
+    script.data_mode_panics.store(true, Ordering::SeqCst);
+    assert_eq!(
+        manager.transmit(Uuid::new_v4(), Activity::Transmit),
+        Err(TransmitEnd::RigError)
+    );
+    assert!(!manager.transmitter.on_the_air() && !state.marker().exists());
+}
+
+#[tokio::test]
+async fn a_start_refused_anyway_leaves_the_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    let client = Uuid::new_v4();
+    let power_off = manager.transmitter.refuse_starts();
+    assert_eq!(
+        manager.transmit(client, Activity::Transmit),
+        Err(TransmitEnd::RigOff)
+    );
+    drop(power_off);
+    let start = manager.ask_to_transmit(client, Activity::Transmit);
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    let voice = Some(crate::audio::test_voice::any_sink());
+    assert_eq!(manager.key(&start, voice), Err(TransmitEnd::Released));
+    manager.transmitter.shared.lock().closed = true;
+    assert_eq!(
+        manager.transmit(client, Activity::Transmit),
+        Err(TransmitEnd::RigClosing)
+    );
+    assert_eq!(script.orders(), []);
+    assert_eq!(mode_of_the_rig(&manager), "LSB");
+}
+
+#[tokio::test]
+async fn an_event_without_a_width_forgets_the_one_of_the_former_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig_with_override(true);
+    manager.rig().set_mode_and_width(0, "CW", 500).unwrap();
+    manager.full_state_update().unwrap();
+
+    manager.rig().set_mode(0, "USB").unwrap();
+    let (_, usb_width_hz) = manager.rig().get_mode_and_width(0).unwrap();
+    manager.on_rig_event(mode_event("USB"), true);
+    transmit_once(&manager);
+    assert_eq!(
+        manager.rig().get_mode_and_width(0).unwrap(),
+        ("PKTUSB".to_string(), usb_width_hz)
+    );
+}
+
+#[tokio::test]
 async fn a_rig_without_the_data_mode_transmits_in_voice() {
     let _guard = hamlib_test_guard().await;
     let (manager, script, _state) = rig_with_override(false);

@@ -448,6 +448,17 @@ impl State {
             .and_then(|starting| starting.cancelled)
     }
 
+    /// Whether nothing forbids this start: a closing, a power off or its own stop.
+    fn may_start(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
+        if self.closed {
+            return Err(TransmitEnd::RigClosing);
+        }
+        if self.power_offs > 0 {
+            return Err(TransmitEnd::RigOff);
+        }
+        self.cancelled(start).map_or(Ok(()), Err)
+    }
+
     fn may_be_on_the_air(&self) -> bool {
         self.arbiter.active().is_some() || self.left_on_the_air
     }
@@ -914,20 +925,17 @@ impl Transmitter {
     /// Puts the client on the air for the arbiter, unless a stop or a closing came first. The rig is locked.
     fn accept(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
         let mut state = self.shared.lock();
-        if state.closed {
-            return Err(TransmitEnd::RigClosing);
-        }
-        if state.power_offs > 0 {
-            return Err(TransmitEnd::RigOff);
-        }
-        if let Some(end) = state.cancelled(start) {
-            return Err(end);
-        }
+        state.may_start(start)?;
         state
             .arbiter
             .start(start.client, start.activity, Instant::now())?;
         state.transmissions += 1;
         Ok(())
+    }
+
+    /// Whether a stop or a closing came already.
+    fn may_start(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
+        self.shared.lock().may_start(start)
     }
 
     /// The last check before the order to the rig, which is locked.
@@ -1123,12 +1131,6 @@ impl TransceiverManager {
         let Some(in_use) = self.may_transmit_here(&rig) else {
             return self.refuse(client, TransmitEnd::Frequency);
         };
-        // A tuning has no voice to take from the sound card
-        if activity == Activity::Transmit {
-            if let Err(end) = self.enter_data_mode(&rig, in_use) {
-                return self.refuse(client, end);
-            }
-        }
         // Nobody is on the air: whatever is left there is nobody's
         if let Some(audio_tx) = &audio_tx {
             audio_tx.clear();
@@ -1137,6 +1139,14 @@ impl TransceiverManager {
         // After the tail: from here on, an error of the card finds nothing left of that voice in it
         if self.transmitter.voice.may_still_be_played() {
             return self.refuse(client, TransmitEnd::NoAudio);
+        }
+        // A tuning has no voice to take from the sound card. As late as possible: a start refused for another reason
+        // leaves the mode of the rig. A stop that comes during the change is seen by the acceptance
+        if activity == Activity::Transmit {
+            let ready = self.transmitter.may_start(start);
+            if let Err(end) = ready.and_then(|()| self.enter_data_mode(&rig, in_use)) {
+                return self.refuse(client, end);
+            }
         }
         if let Err(end) = self.transmitter.accept(start) {
             return self.refuse(client, end);
@@ -1256,7 +1266,7 @@ impl TransceiverManager {
                 .rig_mode
                 .filter(|_| up_to_date && state.main_vfo_freq != 0)
                 .map(|mode| {
-                    let width_hz = state.main_vfo_filter_width_hz.unwrap_or(0);
+                    let width_hz = state.rig_filter_width_hz.unwrap_or(0);
                     (state.main_vfo_freq, ModeInUse { mode, width_hz })
                 })
         };
@@ -1295,7 +1305,11 @@ impl TransceiverManager {
             DataModeChange::To(mode) => mode,
         };
         let keying = &self.transmitter.keying;
-        if let Err(error) = keying.set_data_mode(rig, mode, in_use.width_hz) {
+        let changed = catch_unwind(AssertUnwindSafe(|| {
+            keying.set_data_mode(rig, mode, in_use.width_hz)
+        }))
+        .unwrap_or_else(|_| Err("panic".to_string()));
+        if let Err(error) = changed {
             error!("Transmission refused: the rig does not change to {mode:?}: {error}");
             return Err(TransmitEnd::RigError);
         }

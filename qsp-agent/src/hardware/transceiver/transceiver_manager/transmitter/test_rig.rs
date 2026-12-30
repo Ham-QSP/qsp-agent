@@ -88,6 +88,7 @@ pub struct Script {
     /// The rig receives in LSB-D and USB-D, which hamlib does not list for the dummy rig.
     pub data_modes: AtomicBool,
     pub refuse_data_mode: AtomicBool,
+    pub data_mode_panics: AtomicBool,
 }
 
 impl Script {
@@ -194,6 +195,9 @@ impl Keying for TestKeying {
 
     fn set_data_mode(&self, rig: &Rig, mode: TransceiverMode, width_hz: u32) -> Result<(), String> {
         self.0.log(rig, Order::DataMode);
+        if self.0.data_mode_panics.load(Ordering::SeqCst) {
+            panic!("asked by the test");
+        }
         match self.0.refuse_data_mode.load(Ordering::SeqCst) {
             true => Err("refused".to_string()),
             false => Hamlib.set_data_mode(rig, mode, width_hz),
@@ -243,6 +247,7 @@ pub fn script(state: &TemporaryState) -> Arc<Script> {
         ptt_type_unreadable: AtomicBool::new(false),
         data_modes: AtomicBool::new(false),
         refuse_data_mode: AtomicBool::new(false),
+        data_mode_panics: AtomicBool::new(false),
     })
 }
 

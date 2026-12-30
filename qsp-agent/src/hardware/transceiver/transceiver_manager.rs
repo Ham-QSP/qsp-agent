@@ -355,6 +355,7 @@ impl TransceiverManager {
                 main_vfo_freq: 0,
                 main_vfo_mode: None,
                 rig_mode: None,
+                rig_filter_width_hz: None,
                 main_vfo_filter_width_hz: None,
                 levels: BTreeMap::new(),
                 functions: BTreeMap::new(),
@@ -687,7 +688,7 @@ impl TransceiverManager {
             state.main_vfo_freq = freq;
             updated = true;
         }
-        state.rig_mode = Some(mode);
+        state.rig_is_in(mode, filter_width);
         let shown = self.data_modes.shown(mode);
         if state.main_vfo_mode != Some(shown) {
             state.main_vfo_mode = Some(shown);
@@ -822,7 +823,7 @@ impl TransceiverManager {
                         debug!("Transceiver event of an unsupported mode: {mode}");
                         return;
                     };
-                    state.rig_mode = Some(mode);
+                    state.rig_is_in(mode, width_hz);
                     let mode = self.data_modes.shown(mode);
                     if state.main_vfo_mode != Some(mode) {
                         state.main_vfo_mode = Some(mode);
@@ -1086,6 +1087,7 @@ impl TransceiverManager {
             let mut state = self.state.lock().unwrap();
             let changed = state.main_vfo_filter_width_hz != Some(width_hz);
             state.main_vfo_filter_width_hz = Some(width_hz);
+            state.rig_filter_width_hz = Some(width_hz);
             changed
         };
         if changed {

@@ -170,6 +170,9 @@ default, with a warning in the log):
   it.
   Only the clients the signaling server says may transmit (`canTransmit` of `CLIENT_INIT`) can put the rig on the air
   or change its power, its compressor and its antenna tuner; without this field, nobody can
+- `overrideWithDataMode`: when `true`, transmits in the data mode of the rig (LSB-D for LSB, USB-D, AM-D, FM-D), for a
+  rig that takes the USB sound only in these modes while its microphone keeps the normal ones. The clients still see
+  LSB, USB, AM and FM. The rig changes to the data mode when a transmission starts and stays in it. Default: `false`
 - `bandControl`: who changes the band when a client chooses one, or asks for the band up or down. `auto`: the rig,
   through Hamlib, when Hamlib can do it with the model (the `BANDSELECT` parameter, the `BAND_UP` and `BAND_DOWN`
   operations), otherwise the agent. `rig`: always the rig. `soft`: always the agent, which sets the last frequency,
