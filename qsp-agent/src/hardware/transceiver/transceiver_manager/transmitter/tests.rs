@@ -438,6 +438,22 @@ async fn a_frequency_out_of_the_transmit_ranges_is_refused() {
 }
 
 #[tokio::test]
+async fn a_data_mode_missing_from_the_transmit_ranges_is_transmitted() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig();
+    let client = Uuid::new_v4();
+    manager.set_frequency(0, 3_507_800);
+    manager.set_mode(0, TransceiverMode::Pktlsb).unwrap();
+    // As hamlib describes the IC-7300
+    for range in &mut manager.caps.lock().unwrap().tx_frequency_ranges {
+        range.modes = vec![TransceiverMode::Lsb, TransceiverMode::Usb];
+    }
+    assert_eq!(manager.transmit(client, Activity::Transmit), Ok(()));
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_released(&manager);
+}
+
+#[tokio::test]
 async fn the_levels_are_not_polled_on_the_air() {
     let _guard = hamlib_test_guard().await;
     let (manager, _, _state) = rig();

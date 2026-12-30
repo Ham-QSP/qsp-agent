@@ -156,6 +156,28 @@ pub fn mode_offered_at(
         })
 }
 
+/// Whether the rig transmits in the mode at the frequency. With no range known, it does not transmit.
+///
+/// Hamlib leaves the data modes out of the transmit ranges of some rigs that do transmit in them, such as the
+/// IC-7300: a data mode is also taken where its voice mode is.
+pub fn transmitted_at(
+    ranges: &[RigFrequencyRange],
+    frequency_hz: u64,
+    mode: TransceiverMode,
+) -> bool {
+    let voice_mode = match mode {
+        TransceiverMode::Pktlsb => TransceiverMode::Lsb,
+        TransceiverMode::Pktusb => TransceiverMode::Usb,
+        TransceiverMode::Pktfm => TransceiverMode::Fm,
+        TransceiverMode::Pktfmn => TransceiverMode::Fmn,
+        TransceiverMode::Pktam => TransceiverMode::Am,
+        other => other,
+    };
+    !ranges.is_empty()
+        && (mode_offered_at(ranges, frequency_hz, mode)
+            || mode_offered_at(ranges, frequency_hz, voice_mode))
+}
+
 /// Where the rig was on a band.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BandSetting {
@@ -425,6 +447,27 @@ mod tests {
         assert!(!mode_offered_at(&ranges, 7_100_000, RigMode::Fm));
         assert!(!mode_offered_at(&ranges, 50_100_000, RigMode::Usb));
         assert!(mode_offered_at(&[], 50_100_000, RigMode::Usb));
+    }
+
+    #[test]
+    fn a_data_mode_is_transmitted_where_its_voice_mode_is() {
+        // As hamlib describes the IC-7300: no data mode but the AM one
+        let modes = [RigMode::Lsb, RigMode::Usb, RigMode::Fm, RigMode::Pktam];
+        let ranges = [range(3_500_000, 3_800_000, &modes)];
+        for mode in [
+            RigMode::Lsb,
+            RigMode::Pktlsb,
+            RigMode::Pktusb,
+            RigMode::Pktfm,
+            RigMode::Pktam,
+        ] {
+            assert!(transmitted_at(&ranges, 3_507_800, mode), "{mode:?}");
+        }
+        assert!(!transmitted_at(&ranges, 7_100_000, RigMode::Pktlsb));
+        assert!(!transmitted_at(&ranges, 3_507_800, RigMode::Am));
+        assert!(!transmitted_at(&ranges, 3_507_800, RigMode::Pktfmn));
+        // A rig without any range does not transmit
+        assert!(!transmitted_at(&[], 3_507_800, RigMode::Pktlsb));
     }
 
     #[test]

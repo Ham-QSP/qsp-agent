@@ -83,7 +83,7 @@ use super::{send_parameter, UpdateReceiver};
 use super::{IOError, RigCall, TransceiverManager};
 use crate::audio::AudioSink;
 use crate::configuration::Configuration;
-use crate::hardware::transceiver::band::mode_offered_at;
+use crate::hardware::transceiver::band::transmitted_at;
 use crate::hardware::transceiver::transceiver_state::{TransceiverMode, TransceiverParameter};
 use crate::hardware::transceiver::transmit::{Activity, TransmitArbiter, TransmitEnd};
 use hamlib::hamlib::RigCaps;
@@ -1243,9 +1243,7 @@ impl TransceiverManager {
             return false;
         };
         let caps = self.caps.lock().unwrap_or_else(PoisonError::into_inner);
-        let ranges = &caps.tx_frequency_ranges;
-        // A rig without any range does not transmit
-        let offered = !ranges.is_empty() && mode_offered_at(ranges, freq, mode);
+        let offered = transmitted_at(&caps.tx_frequency_ranges, freq, mode);
         if !offered {
             info!("Transmission refused: the rig does not transmit on {freq} Hz in {mode:?}");
         }
