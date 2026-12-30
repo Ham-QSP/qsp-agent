@@ -14,6 +14,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 pub mod band;
 pub mod clock_sync;
+pub mod data_mode;
 pub mod transceiver_manager;
 pub mod transceiver_state;
 pub mod transmit;

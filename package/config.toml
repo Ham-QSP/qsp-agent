@@ -116,6 +116,13 @@ syncTime = true
 # or after this limit if it is shorter.
 #transmitTimeLimitSeconds = 180
 
+# Transmits the voice of the clients in the data mode of the rig (LSB-D for LSB,
+# USB-D, AM-D, FM-D), for a rig that takes the USB sound only in these modes
+# while its microphone keeps the normal ones. The clients still see LSB, USB, AM
+# and FM. The rig changes to the data mode when a transmission starts, and stays
+# in it: leave it on the rig to use its microphone.
+#overrideWithDataMode = false
+
 ###############################################################################
 # Transceiver connection parameters. This parameters depends of your
 # transceiver model and connection type

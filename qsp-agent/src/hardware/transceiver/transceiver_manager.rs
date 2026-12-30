@@ -2016,6 +2016,15 @@ mod tests {
         assert!(transceiver("forcePolling = true").force_polling);
     }
 
+    #[test]
+    fn the_data_mode_override_is_off_unless_the_configuration_sets_it() {
+        let transceiver = |extra: &str| -> crate::configuration::Transceiver {
+            toml::from_str(&format!("model = 1\n{extra}")).unwrap()
+        };
+        assert!(!transceiver("").override_with_data_mode);
+        assert!(transceiver("overrideWithDataMode = true").override_with_data_mode);
+    }
+
     #[tokio::test]
     async fn a_change_the_rig_sends_updates_the_state_and_slows_down_the_polling() {
         let _guard = hamlib_test_guard().await;

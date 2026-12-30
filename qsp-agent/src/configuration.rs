@@ -138,6 +138,9 @@ pub struct Transceiver {
         deserialize_with = "deserialize_transmit_time_limit_seconds"
     )]
     pub transmit_time_limit_seconds: u64,
+    /// Transmits in the data mode of the voice mode (LSB-D for LSB), which the clients do not see.
+    #[serde(rename = "overrideWithDataMode", default)]
+    pub override_with_data_mode: bool,
 }
 
 const TRANSMIT_TIME_LIMIT_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 10..=900;
