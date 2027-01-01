@@ -334,6 +334,22 @@ pub(crate) fn load_config<P: AsRef<Path>>(
     {
         return Err("`url` in [signaling_server] is replaced by `serverUrl`, the address of the QSP server: serverUrl = \"https://qspradio.top\" (or the address of your own server)".into());
     }
+    // A switch out of its section would be ignored, and its function stay on
+    if let Some(transceiver) = table.get("transceiver") {
+        for key in ["enableCompressor", "enableSquelch"] {
+            if transceiver.get(key).is_some() {
+                return Err(format!(
+                    "`{key}` in [transceiver] is not read: write it in [transceiver.functions]"
+                )
+                .into());
+            }
+        }
+        if transceiver.get("function").is_some() {
+            return Err(
+                "[transceiver.function] is not read: the section is [transceiver.functions]".into(),
+            );
+        }
+    }
     // Read again from the text, so that an error says where it is (line and column)
     let config: Configuration = toml::from_str(&content)?;
     // The scheme also makes sure that the URL can be a base for /agent-config
@@ -567,6 +583,11 @@ mod tests {
 
     /// Writes a configuration file whose [signaling_server] section is `signaling_server`, and loads it.
     fn load(signaling_server: &str) -> Result<Configuration, String> {
+        load_sections(signaling_server, "")
+    }
+
+    /// The same, with `transceiver` written after the model in the [transceiver] section.
+    fn load_sections(signaling_server: &str, transceiver: &str) -> Result<Configuration, String> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "qspd-config-test-{}-{}.toml",
@@ -576,13 +597,32 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "name = \"test\"\ndescription = \"test\"\n[signaling_server]\nagentId = \"a\"\nagentSecret = \"s\"\n{signaling_server}\n[transceiver]\nmodel = 1\n"
+                "name = \"test\"\ndescription = \"test\"\n[signaling_server]\nagentId = \"a\"\nagentSecret = \"s\"\n{signaling_server}\n[transceiver]\nmodel = 1\n{transceiver}\n"
             ),
         )
         .unwrap();
         let result = load_config(&path).map_err(|error| error.to_string());
         let _ = fs::remove_file(&path);
         result
+    }
+
+    #[test]
+    fn a_function_switch_out_of_its_section_is_refused_with_where_to_write_it() {
+        for (written, found) in [
+            (
+                "enableCompressor = false",
+                "`enableCompressor` in [transceiver]",
+            ),
+            ("enableSquelch = false", "`enableSquelch` in [transceiver]"),
+            (
+                "[transceiver.function]\nenableSquelch = false",
+                "[transceiver.function]",
+            ),
+        ] {
+            let error = load_sections("serverUrl = \"https://qspradio.top\"", written).unwrap_err();
+            assert!(error.contains(found), "{error}");
+            assert!(error.contains("[transceiver.functions]"), "{error}");
+        }
     }
 
     #[test]
