@@ -288,6 +288,15 @@ mod tests {
         let (mode, width) = rig.get_mode_and_width(vfo).unwrap();
         assert_eq!((mode.as_str(), width), ("USB", narrow));
 
+        // The mode and the width together, 0 for the normal width
+        rig.set_mode_and_width(vfo, "PKTUSB", narrow).unwrap();
+        let (mode, width) = rig.get_mode_and_width(vfo).unwrap();
+        assert_eq!((mode.as_str(), width), ("PKTUSB", narrow));
+        rig.set_mode_and_width(vfo, "USB", 0).unwrap();
+        let (mode, width) = rig.get_mode_and_width(vfo).unwrap();
+        assert_eq!((mode.as_str(), width), ("USB", usb.normal_width_hz));
+        assert!(rig.set_mode_and_width(vfo, "NOMODE", narrow).is_err());
+
         // A VFO the rig does not have is an error
         assert!(rig.set_filter_width(0x1234_5678, narrow).is_err());
     }

@@ -1,13 +1,15 @@
 //! On the dummy rig of hamlib only. The keying of the rig goes through `TestKeying`, which logs it and makes it fail.
 
 use super::test_rig::{
-    configuration, open, rig, rig_limited_to, script, setup, Order, Script, LONG, TUNER_UNREADABLE,
+    configuration, open, rig, rig_limited_to, rig_with_override, script, setup, Order, Script,
+    LONG, TUNER_UNREADABLE,
 };
 use super::*;
 use crate::hardware::transceiver::band::BandMemory;
+use crate::hardware::transceiver::data_mode::voice_mode_of;
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverStateMessage};
 use crate::webrtc::session_tests::{hamlib_test_guard, TemporaryState};
-use hamlib::rig::{RigLevel, RigPower};
+use hamlib::rig::{RigEvent, RigLevel, RigPower};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -451,6 +453,319 @@ async fn a_data_mode_missing_from_the_transmit_ranges_is_transmitted() {
     assert_eq!(manager.transmit(client, Activity::Transmit), Ok(()));
     manager.stop_transmitting(client, TransmitEnd::Released);
     wait_released(&manager);
+}
+
+/// The mode the rig is really in.
+fn mode_of_the_rig(manager: &TransceiverManager) -> String {
+    manager.rig().get_mode_and_width(0).unwrap().0
+}
+
+/// The modes sent to the clients so far.
+fn modes_told(receiver: &mut UnboundedReceiver<TransceiverStateMessage>) -> Vec<TransceiverMode> {
+    let mut modes = Vec::new();
+    while let Ok(update) = receiver.try_recv() {
+        if let TransceiverParameter::Mode { mode } = update.parameter {
+            modes.push(mode);
+        }
+    }
+    modes
+}
+
+fn mode_event(mode: &str) -> RigEvent {
+    RigEvent::Mode {
+        vfo: 0,
+        mode: mode.to_string(),
+        width_hz: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_rig_in_a_data_mode_shows_its_voice_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig_with_override(true);
+    let modes = || {
+        let state = manager.state.lock().unwrap();
+        (state.main_vfo_mode, state.rig_mode)
+    };
+    manager.rig().set_mode(0, "PKTLSB").unwrap();
+    manager.full_state_update().unwrap();
+    assert_eq!(
+        modes(),
+        (Some(TransceiverMode::Lsb), Some(TransceiverMode::Pktlsb))
+    );
+
+    let mut updates = manager.add_state_update_receiver();
+    modes_told(&mut updates);
+    manager.on_rig_event(mode_event("PKTUSB"), true);
+    assert_eq!(modes_told(&mut updates), [TransceiverMode::Usb]);
+    // Only the data part changes
+    manager.on_rig_event(mode_event("USB"), true);
+    assert_eq!(modes_told(&mut updates), []);
+    assert_eq!(
+        modes(),
+        (Some(TransceiverMode::Usb), Some(TransceiverMode::Usb))
+    );
+}
+
+#[tokio::test]
+async fn the_clients_get_no_data_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig_with_override(true);
+    let caps = manager.get_caps();
+    let modes: Vec<_> = caps
+        .rx_frequency_ranges
+        .iter()
+        .chain(&caps.tx_frequency_ranges)
+        .flat_map(|range| range.modes.iter().copied())
+        .chain(caps.filters.iter().map(|filters| filters.mode))
+        .collect();
+    assert!(modes.contains(&TransceiverMode::Lsb));
+    assert!(modes.iter().all(|mode| voice_mode_of(*mode).is_none()));
+}
+
+#[tokio::test]
+async fn a_data_mode_asked_is_set_as_its_voice_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig_with_override(true);
+    manager.set_mode(0, TransceiverMode::Pktusb).unwrap();
+    assert_eq!(mode_of_the_rig(&manager), "USB");
+}
+
+#[tokio::test]
+async fn a_band_memory_with_a_data_mode_is_recalled_in_voice() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    script
+        .band_memory
+        .remember(14_074_000, Some(TransceiverMode::Pktusb), None);
+    manager.go_to_band(TransceiverBand::Band20m).unwrap();
+    assert_eq!(mode_of_the_rig(&manager), "USB");
+}
+
+#[tokio::test]
+async fn the_filter_is_set_in_a_hidden_data_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig_with_override(true);
+    manager.rig().set_mode(0, "PKTLSB").unwrap();
+    let width_hz = narrowest_lsb(&manager);
+    manager.set_filter_width(0, width_hz).unwrap();
+    assert_eq!(
+        manager.rig().get_mode_and_width(0).unwrap(),
+        ("PKTLSB".to_string(), width_hz)
+    );
+}
+
+/// A transmission from its start to its release.
+#[track_caller]
+fn transmit_once(manager: &TransceiverManager) {
+    let client = Uuid::new_v4();
+    assert_eq!(manager.transmit(client, Activity::Transmit), Ok(()));
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_released(manager);
+}
+
+#[tokio::test]
+async fn a_transmission_starts_in_the_data_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    let width_hz = narrowest_lsb(&manager);
+    manager.set_filter_width(0, width_hz).unwrap();
+
+    transmit_once(&manager);
+    assert_eq!(
+        script.orders(),
+        [Order::DataMode, Order::PttOn, Order::PttOff]
+    );
+    // It stays there, and only the agent knows it
+    assert_eq!(
+        manager.rig().get_mode_and_width(0).unwrap(),
+        ("PKTLSB".to_string(), width_hz)
+    );
+    let shown = manager.state.lock().unwrap().main_vfo_mode;
+    assert_eq!(shown, Some(TransceiverMode::Lsb));
+
+    transmit_once(&manager);
+    assert_eq!(script.count(Order::DataMode), 1);
+    assert_eq!(script.count(Order::PttOn), 2);
+}
+
+#[tokio::test]
+async fn a_rig_put_back_in_voice_changes_again() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    transmit_once(&manager);
+
+    manager.rig().set_mode(0, "LSB").unwrap();
+    manager.full_state_update().unwrap();
+    transmit_once(&manager);
+    assert_eq!(script.count(Order::DataMode), 2);
+
+    manager.on_rig_event(mode_event("LSB"), true);
+    transmit_once(&manager);
+    assert_eq!(script.count(Order::DataMode), 3);
+}
+
+#[tokio::test]
+async fn a_mode_asked_by_a_client_is_followed_by_its_data_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    transmit_once(&manager);
+
+    // Before any poll reads it
+    manager.set_mode(0, TransceiverMode::Usb).unwrap();
+    assert_eq!(mode_of_the_rig(&manager), "USB");
+    transmit_once(&manager);
+    assert_eq!(script.count(Order::DataMode), 2);
+    assert_eq!(mode_of_the_rig(&manager), "PKTUSB");
+}
+
+#[tokio::test]
+async fn the_filter_of_the_former_mode_is_not_taken_to_the_data_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig_with_override(true);
+    manager.rig().set_mode_and_width(0, "CW", 500).unwrap();
+    manager.full_state_update().unwrap();
+    let width = || manager.state.lock().unwrap().main_vfo_filter_width_hz;
+    assert_eq!(width(), Some(500));
+
+    manager.set_mode(0, TransceiverMode::Usb).unwrap();
+    let (_, usb_width_hz) = manager.rig().get_mode_and_width(0).unwrap();
+    assert_ne!(usb_width_hz, 500);
+    transmit_once(&manager);
+    assert_eq!(
+        manager.rig().get_mode_and_width(0).unwrap(),
+        ("PKTUSB".to_string(), usb_width_hz)
+    );
+}
+
+/// The rig is not asked its mode at each transmission.
+#[tokio::test]
+async fn the_mode_in_memory_is_used() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    transmit_once(&manager);
+    // Neither a poll nor an event tells it
+    manager.rig().set_mode(0, "LSB").unwrap();
+    manager.state.lock().unwrap().rig_mode = Some(TransceiverMode::Pktlsb);
+    transmit_once(&manager);
+    assert_eq!(script.count(Order::DataMode), 1);
+}
+
+#[tokio::test]
+async fn without_the_data_mode_nobody_transmits() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, state) = rig_with_override(true);
+    script.refuse_data_mode.store(true, Ordering::SeqCst);
+    let client = Uuid::new_v4();
+    assert_eq!(
+        manager.transmit(client, Activity::Transmit),
+        Err(TransmitEnd::RigError)
+    );
+    assert_eq!(script.orders(), [Order::DataMode]);
+    assert!(!manager.transmitter.on_the_air() && !state.marker().exists());
+
+    // It is tried again the next time
+    script.refuse_data_mode.store(false, Ordering::SeqCst);
+    transmit_once(&manager);
+    assert_eq!(script.count(Order::DataMode), 2);
+}
+
+#[tokio::test]
+async fn a_panic_of_the_data_mode_is_a_refusal() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, state) = rig_with_override(true);
+    script.data_mode_panics.store(true, Ordering::SeqCst);
+    assert_eq!(
+        manager.transmit(Uuid::new_v4(), Activity::Transmit),
+        Err(TransmitEnd::RigError)
+    );
+    assert!(!manager.transmitter.on_the_air() && !state.marker().exists());
+}
+
+#[tokio::test]
+async fn a_start_refused_anyway_leaves_the_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    let client = Uuid::new_v4();
+    let power_off = manager.transmitter.refuse_starts();
+    assert_eq!(
+        manager.transmit(client, Activity::Transmit),
+        Err(TransmitEnd::RigOff)
+    );
+    drop(power_off);
+    let start = manager.ask_to_transmit(client, Activity::Transmit);
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    let voice = Some(crate::audio::test_voice::any_sink());
+    assert_eq!(manager.key(&start, voice), Err(TransmitEnd::Released));
+    manager.transmitter.shared.lock().closed = true;
+    assert_eq!(
+        manager.transmit(client, Activity::Transmit),
+        Err(TransmitEnd::RigClosing)
+    );
+    assert_eq!(script.orders(), []);
+    assert_eq!(mode_of_the_rig(&manager), "LSB");
+}
+
+#[tokio::test]
+async fn an_event_without_a_width_forgets_the_one_of_the_former_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, _script, _state) = rig_with_override(true);
+    manager.rig().set_mode_and_width(0, "CW", 500).unwrap();
+    manager.full_state_update().unwrap();
+
+    manager.rig().set_mode(0, "USB").unwrap();
+    let (_, usb_width_hz) = manager.rig().get_mode_and_width(0).unwrap();
+    manager.on_rig_event(mode_event("USB"), true);
+    transmit_once(&manager);
+    assert_eq!(
+        manager.rig().get_mode_and_width(0).unwrap(),
+        ("PKTUSB".to_string(), usb_width_hz)
+    );
+}
+
+#[tokio::test]
+async fn a_rig_without_the_data_mode_transmits_in_voice() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(false);
+    transmit_once(&manager);
+    assert_eq!(script.orders(), [Order::PttOn, Order::PttOff]);
+}
+
+#[tokio::test]
+async fn cw_and_a_tuning_keep_the_mode() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig_with_override(true);
+    let client = Uuid::new_v4();
+    assert_eq!(manager.transmit(client, Activity::Tune), Ok(()));
+    manager.stop_transmitting(client, TransmitEnd::Released);
+    wait_released(&manager);
+    assert_eq!(mode_of_the_rig(&manager), "LSB");
+
+    manager.set_mode(0, TransceiverMode::Cw).unwrap();
+    transmit_once(&manager);
+    assert_eq!(mode_of_the_rig(&manager), "CW");
+    assert_eq!(script.count(Order::DataMode), 0);
+}
+
+#[tokio::test]
+async fn with_the_option_off_the_mode_is_kept() {
+    let _guard = hamlib_test_guard().await;
+    let (manager, script, _state) = rig();
+    manager.set_mode(0, TransceiverMode::Lsb).unwrap();
+    transmit_once(&manager);
+    assert_eq!(mode_of_the_rig(&manager), "LSB");
+    assert_eq!(script.count(Order::DataMode), 0);
+}
+
+fn narrowest_lsb(manager: &TransceiverManager) -> u32 {
+    let caps = manager.get_caps();
+    let filters = caps
+        .filters
+        .iter()
+        .find(|filters| filters.mode == TransceiverMode::Lsb)
+        .expect("the dummy rig has filters for LSB");
+    assert_ne!(filters.widths_hz[0], filters.normal_width_hz);
+    filters.widths_hz[0]
 }
 
 #[tokio::test]

@@ -84,6 +84,7 @@ use super::{IOError, RigCall, TransceiverManager};
 use crate::audio::AudioSink;
 use crate::configuration::Configuration;
 use crate::hardware::transceiver::band::transmitted_at;
+use crate::hardware::transceiver::data_mode::DataModeChange;
 use crate::hardware::transceiver::transceiver_state::{TransceiverMode, TransceiverParameter};
 use crate::hardware::transceiver::transmit::{Activity, TransmitArbiter, TransmitEnd};
 use hamlib::hamlib::RigCaps;
@@ -134,6 +135,14 @@ const TUNER_TUNING: i32 = 2;
 /// it: the rig is on the air. The web client gives up after 3 s, whatever the start waited for before the call.
 const TUNE_CALL_PATIENCE: Duration = Duration::from_secs(1);
 
+/// The mode as the rig has it, a data mode the clients do not see included.
+#[derive(Clone, Copy)]
+struct ModeInUse {
+    mode: TransceiverMode,
+    /// 0 when it is unknown.
+    width_hz: u32,
+}
+
 /// What puts the rig on the air and takes it off, replaced in the tests.
 pub(super) trait Keying: Send + Sync {
     fn caps(&self, rig: &Rig) -> Option<RigCaps> {
@@ -142,6 +151,11 @@ pub(super) trait Keying: Send + Sync {
 
     fn set_ptt(&self, rig: &Rig, on: bool) -> Result<(), String> {
         rig.set_ptt(0, on).map_err(|e| e.message.to_string())
+    }
+
+    fn set_data_mode(&self, rig: &Rig, mode: TransceiverMode, width_hz: u32) -> Result<(), String> {
+        rig.set_mode_and_width(0, mode.as_hamlib_name(), width_hz)
+            .map_err(|e| e.message.to_string())
     }
 
     fn start_tuning(&self, rig: &Rig) -> Result<(), String> {
@@ -183,6 +197,10 @@ impl Answers<'_> {
 impl Keying for Answers<'_> {
     fn set_ptt(&self, rig: &Rig, on: bool) -> Result<(), String> {
         self.answered(self.keying.set_ptt(rig, on))
+    }
+
+    fn set_data_mode(&self, rig: &Rig, mode: TransceiverMode, width_hz: u32) -> Result<(), String> {
+        self.answered(self.keying.set_data_mode(rig, mode, width_hz))
     }
 
     fn start_tuning(&self, rig: &Rig) -> Result<(), String> {
@@ -428,6 +446,17 @@ impl State {
             .iter()
             .find(|starting| starting.id == start.id)
             .and_then(|starting| starting.cancelled)
+    }
+
+    /// Whether nothing forbids this start: a closing, a power off or its own stop.
+    fn may_start(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
+        if self.closed {
+            return Err(TransmitEnd::RigClosing);
+        }
+        if self.power_offs > 0 {
+            return Err(TransmitEnd::RigOff);
+        }
+        self.cancelled(start).map_or(Ok(()), Err)
     }
 
     fn may_be_on_the_air(&self) -> bool {
@@ -896,20 +925,17 @@ impl Transmitter {
     /// Puts the client on the air for the arbiter, unless a stop or a closing came first. The rig is locked.
     fn accept(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
         let mut state = self.shared.lock();
-        if state.closed {
-            return Err(TransmitEnd::RigClosing);
-        }
-        if state.power_offs > 0 {
-            return Err(TransmitEnd::RigOff);
-        }
-        if let Some(end) = state.cancelled(start) {
-            return Err(end);
-        }
+        state.may_start(start)?;
         state
             .arbiter
             .start(start.client, start.activity, Instant::now())?;
         state.transmissions += 1;
         Ok(())
+    }
+
+    /// Whether a stop or a closing came already.
+    fn may_start(&self, start: &StartRequest) -> Result<(), TransmitEnd> {
+        self.shared.lock().may_start(start)
     }
 
     /// The last check before the order to the rig, which is locked.
@@ -1102,9 +1128,9 @@ impl TransceiverManager {
         if self.is_off() {
             return self.refuse(client, TransmitEnd::RigOff);
         }
-        if !self.may_transmit_here(&rig) {
+        let Some(in_use) = self.may_transmit_here(&rig) else {
             return self.refuse(client, TransmitEnd::Frequency);
-        }
+        };
         // Nobody is on the air: whatever is left there is nobody's
         if let Some(audio_tx) = &audio_tx {
             audio_tx.clear();
@@ -1113,6 +1139,14 @@ impl TransceiverManager {
         // After the tail: from here on, an error of the card finds nothing left of that voice in it
         if self.transmitter.voice.may_still_be_played() {
             return self.refuse(client, TransmitEnd::NoAudio);
+        }
+        // A tuning has no voice to take from the sound card. As late as possible: a start refused for another reason
+        // leaves the mode of the rig. A stop that comes during the change is seen by the acceptance
+        if activity == Activity::Transmit {
+            let ready = self.transmitter.may_start(start);
+            if let Err(end) = ready.and_then(|()| self.enter_data_mode(&rig, in_use)) {
+                return self.refuse(client, end);
+            }
         }
         if let Err(end) = self.transmitter.accept(start) {
             return self.refuse(client, end);
@@ -1221,33 +1255,68 @@ impl TransceiverManager {
         }
     }
 
-    /// Whether the rig has the frequency and the mode it is on among those it transmits on. They are read from the
-    /// rig, which is locked, unless a poll read them since the last change. Unknown, they are refused.
-    fn may_transmit_here(&self, rig: &Rig) -> bool {
+    /// The mode the rig is in, if it transmits in it on the frequency it is on. They are read from the rig, which is
+    /// locked, unless a poll read them since the last change. Unknown, they are refused.
+    fn may_transmit_here(&self, rig: &Rig) -> Option<ModeInUse> {
         let known = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let up_to_date = self.tuning_known_at.load(Ordering::SeqCst)
                 == self.tuning_commands.load(Ordering::SeqCst);
             state
-                .main_vfo_mode
+                .rig_mode
                 .filter(|_| up_to_date && state.main_vfo_freq != 0)
-                .map(|mode| (state.main_vfo_freq, mode))
+                .map(|mode| {
+                    let width_hz = state.rig_filter_width_hz.unwrap_or(0);
+                    (state.main_vfo_freq, ModeInUse { mode, width_hz })
+                })
         };
         let read = || {
             let freq = rig.get_freq(0).ok()? as u64;
-            let (mode, _) = rig.get_mode_and_width(0).ok()?;
-            Some((freq, TransceiverMode::from_hamlib_name(&mode)?))
+            let (mode, width_hz) = rig.get_mode_and_width(0).ok()?;
+            let mode = TransceiverMode::from_hamlib_name(&mode)?;
+            Some((freq, ModeInUse { mode, width_hz }))
         };
-        let Some((freq, mode)) = known.or_else(read) else {
+        let Some((freq, in_use)) = known.or_else(read) else {
             warn!("Transmission refused: the frequency and the mode are unknown");
-            return false;
+            return None;
         };
         let caps = self.caps.lock().unwrap_or_else(PoisonError::into_inner);
-        let offered = transmitted_at(&caps.tx_frequency_ranges, freq, mode);
-        if !offered {
+        // The capabilities only have the modes shown
+        let mode = self.data_modes.shown(in_use.mode);
+        if !transmitted_at(&caps.tx_frequency_ranges, freq, mode) {
             info!("Transmission refused: the rig does not transmit on {freq} Hz in {mode:?}");
+            return None;
         }
-        offered
+        Some(in_use)
+    }
+
+    /// Puts the rig, which is locked, in the data mode of its voice mode, with `overrideWithDataMode`. It stays there
+    /// after the transmission. A failure forbids the transmission: the rig would take the voice of its microphone.
+    fn enter_data_mode(&self, rig: &Rig, in_use: ModeInUse) -> Result<(), TransmitEnd> {
+        let mode = match self.data_modes.before_transmitting(in_use.mode) {
+            DataModeChange::None => return Ok(()),
+            DataModeChange::Missing(mode) => {
+                warn!(
+                    "The rig has no {mode:?}: it transmits in {:?}, with the voice source of this mode",
+                    in_use.mode
+                );
+                return Ok(());
+            }
+            DataModeChange::To(mode) => mode,
+        };
+        let keying = &self.transmitter.keying;
+        let changed = catch_unwind(AssertUnwindSafe(|| {
+            keying.set_data_mode(rig, mode, in_use.width_hz)
+        }))
+        .unwrap_or_else(|_| Err("panic".to_string()));
+        if let Err(error) = changed {
+            error!("Transmission refused: the rig does not change to {mode:?}: {error}");
+            return Err(TransmitEnd::RigError);
+        }
+        info!("The rig changes to {mode:?} to transmit");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.rig_mode = Some(mode);
+        Ok(())
     }
 
     /// Tells the clients that the rig tunes while the call that started it still lasts.

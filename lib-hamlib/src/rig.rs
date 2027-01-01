@@ -354,7 +354,18 @@ impl Rig {
         }
     }
 
+    /// Sets the mode with the normal width of the rig in it.
     pub fn set_mode(&self, vfo: u32, mode: &str) -> Result<(), HamLibError<'_>> {
+        self.set_mode_and_width(vfo, mode, 0)
+    }
+
+    /// Sets the mode and the width of its passband, 0 for the normal one.
+    pub fn set_mode_and_width(
+        &self,
+        vfo: u32,
+        mode: &str,
+        width_hz: u32,
+    ) -> Result<(), HamLibError<'_>> {
         let mode = CString::new(mode).map_err(|_| HamLibError {
             error_code: 0,
             message: "mode contains an interior null byte".into(),
@@ -369,7 +380,10 @@ impl Rig {
                 });
             }
 
-            let width: pbwidth_t = hamlib_raw::rig_passband_normal(self.rig, mode);
+            let width = match width_hz {
+                0 => hamlib_raw::rig_passband_normal(self.rig, mode),
+                width_hz => width_hz as pbwidth_t,
+            };
             let ret = hamlib_raw::rig_set_mode(self.rig, vfo, mode, width) as u32;
             if ret == rig_errcode_e_RIG_OK {
                 Ok(())

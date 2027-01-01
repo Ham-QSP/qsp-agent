@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! The bands, for a rig that hamlib cannot switch from band to band: their limits, the frequency and the mode to
 //! start on, and the memory of the last frequency and mode used on each, kept on disk between two runs.
 
+use crate::hardware::transceiver::data_mode::voice_mode_of;
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverMode};
 use hamlib::hamlib::{RigFrequencyRange, RigMode};
 use serde::{Deserialize, Serialize};
@@ -165,17 +166,8 @@ pub fn transmitted_at(
     frequency_hz: u64,
     mode: TransceiverMode,
 ) -> bool {
-    let voice_mode = match mode {
-        TransceiverMode::Pktlsb => TransceiverMode::Lsb,
-        TransceiverMode::Pktusb => TransceiverMode::Usb,
-        TransceiverMode::Pktfm => TransceiverMode::Fm,
-        TransceiverMode::Pktfmn => TransceiverMode::Fmn,
-        TransceiverMode::Pktam => TransceiverMode::Am,
-        other => other,
-    };
-    !ranges.is_empty()
-        && (mode_offered_at(ranges, frequency_hz, mode)
-            || mode_offered_at(ranges, frequency_hz, voice_mode))
+    let offered = |mode| mode_offered_at(ranges, frequency_hz, mode);
+    !ranges.is_empty() && (offered(mode) || voice_mode_of(mode).is_some_and(offered))
 }
 
 /// Where the rig was on a band.
