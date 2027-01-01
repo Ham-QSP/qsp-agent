@@ -14,7 +14,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
 use crate::configuration::BandControl;
-use crate::configuration::{Configuration, HamlibDebugLevel as ConfigHamlibDebugLevel};
+use crate::configuration::{Configuration, Functions, HamlibDebugLevel as ConfigHamlibDebugLevel};
 use crate::hardware::error::IOError;
 use crate::hardware::transceiver::band::{
     band_plan, mode_offered_at, next_band, receivable_bands, BandMemory, BandSetting,
@@ -152,6 +152,22 @@ thread_local! {
     /// This thread is in a call to hamlib: an event that comes in it reports a change the agent asked, not one the
     /// rig sent by itself.
     static CALLING_HAMLIB: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Functions {
+    /// The capabilities without the functions the configuration disables.
+    fn offered(&self, mut caps: RigCaps) -> RigCaps {
+        if !self.compressor {
+            caps.levels
+                .retain(|caps| caps.level != RigLevel::Compressor);
+            caps.functions
+                .retain(|caps| caps.function != RigFunction::Compressor);
+        }
+        if !self.squelch {
+            caps.levels.retain(|caps| caps.level != RigLevel::Squelch);
+        }
+        caps
+    }
 }
 
 /// The rig, closed off the async runtime: closing a rig that may be on the air releases it first, with pauses.
@@ -341,7 +357,11 @@ impl TransceiverManager {
         }
         let transmitter = Transmitter::new(transmit, configuration.transmit_marker_file(), &caps);
         let data_modes = DataModes::new(configuration.transceiver.override_with_data_mode, &caps);
-        let caps = data_modes.shown_caps(caps);
+        // What is not in the capabilities is neither read from the rig nor set
+        let caps = configuration
+            .transceiver
+            .functions
+            .offered(data_modes.shown_caps(caps));
 
         let manager = Arc::new(TransceiverManager {
             rig: Mutex::new(OpenRig {
@@ -2382,5 +2402,110 @@ mod tests {
         transceiver.full_state_update().unwrap();
         assert_eq!(step(RigVfoOperation::BandUp), Some("600m"));
         assert_eq!(step(RigVfoOperation::BandDown), Some("23cm"));
+    }
+
+    /// Reads the levels and the functions of the rig again.
+    fn poll_everything(transceiver: &TransceiverManager) {
+        transceiver.read_everything.store(true, Ordering::SeqCst);
+        transceiver.full_state_update().unwrap();
+    }
+
+    fn offers_level(transceiver: &TransceiverManager, level: RigLevel) -> bool {
+        transceiver
+            .get_caps()
+            .levels
+            .iter()
+            .any(|caps| caps.level == level)
+    }
+
+    fn offers_function(transceiver: &TransceiverManager, function: RigFunction) -> bool {
+        transceiver
+            .get_caps()
+            .functions
+            .iter()
+            .any(|caps| caps.function == function)
+    }
+
+    #[tokio::test]
+    async fn a_compressor_disabled_is_neither_offered_read_nor_set() {
+        let _guard = hamlib_test_guard().await;
+        let (transceiver, _, _state) = test_rig::rig_with_functions(Functions {
+            compressor: false,
+            ..Functions::default()
+        });
+        // As set on the rig itself
+        transceiver
+            .rig()
+            .set_level(0, RigLevel::Compressor, 0.75)
+            .unwrap();
+        transceiver
+            .rig()
+            .set_function(0, RigFunction::Compressor, true)
+            .unwrap();
+
+        poll_everything(&transceiver);
+
+        assert!(!offers_level(&transceiver, RigLevel::Compressor));
+        assert!(!offers_function(&transceiver, RigFunction::Compressor));
+        assert_eq!(transceiver.current_level(RigLevel::Compressor), None);
+        assert_eq!(transceiver.current_function(RigFunction::Compressor), None);
+        assert!(transceiver
+            .set_level(0, RigLevel::Compressor, 0.25)
+            .is_err());
+        assert!(transceiver
+            .set_function(0, RigFunction::Compressor, false)
+            .is_err());
+        assert_eq!(transceiver.read_level(RigLevel::Compressor), 0.75);
+        assert!(transceiver.read_function(RigFunction::Compressor));
+        assert!(offers_level(&transceiver, RigLevel::RfPower));
+        assert!(offers_function(&transceiver, RigFunction::Tuner));
+        assert!(offers_level(&transceiver, RigLevel::Squelch));
+    }
+
+    #[tokio::test]
+    async fn a_squelch_disabled_is_neither_offered_read_nor_set() {
+        let _guard = hamlib_test_guard().await;
+        let (transceiver, _, _state) = test_rig::rig_with_functions(Functions {
+            squelch: false,
+            ..Functions::default()
+        });
+        transceiver
+            .rig()
+            .set_level(0, RigLevel::Squelch, 0.75)
+            .unwrap();
+
+        poll_everything(&transceiver);
+
+        assert!(!offers_level(&transceiver, RigLevel::Squelch));
+        assert_eq!(transceiver.current_level(RigLevel::Squelch), None);
+        assert!(transceiver.set_level(0, RigLevel::Squelch, 0.25).is_err());
+        assert_eq!(transceiver.read_level(RigLevel::Squelch), 0.75);
+        for level in [
+            RigLevel::NoiseReduction,
+            RigLevel::NoiseBlanker,
+            RigLevel::Preamp,
+            RigLevel::Attenuator,
+            RigLevel::RfGain,
+            RigLevel::Compressor,
+        ] {
+            assert!(offers_level(&transceiver, level), "{level:?}");
+        }
+        assert!(offers_function(&transceiver, RigFunction::Compressor));
+    }
+
+    #[tokio::test]
+    async fn an_enabled_function_the_rig_lacks_is_not_added() {
+        let _guard = hamlib_test_guard().await;
+        let mut caps = transceiver_polled_once().await.get_caps();
+        caps.levels
+            .retain(|caps| caps.level != RigLevel::Compressor && caps.level != RigLevel::Squelch);
+        caps.functions
+            .retain(|caps| caps.function != RigFunction::Compressor);
+        let lacking = caps.clone();
+
+        let offered = Functions::default().offered(caps);
+
+        assert_eq!(offered.levels, lacking.levels);
+        assert_eq!(offered.functions, lacking.functions);
     }
 }

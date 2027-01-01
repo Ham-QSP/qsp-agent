@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::hardware::transceiver::transceiver_manager::test_rig::{
-    rig, rig_limited_to, Order, Script,
+    rig, rig_limited_to, rig_with_functions, Order, Script,
 };
 use proto::RigTransmitAction as Action;
 use proto::RigTransmitEnd as End;
@@ -218,6 +218,51 @@ async fn the_transmit_settings_are_refused_to_a_client_not_allowed() {
     assert_eq!(transceiver.read_level(RigLevel::Compressor), 0.75);
     assert!(!transceiver.read_function(RigFunction::Compressor));
     assert!(transceiver.read_function(RigFunction::Tuner));
+}
+
+#[tokio::test]
+async fn a_function_disabled_is_not_told_and_its_commands_change_nothing() {
+    use crate::configuration::Functions;
+    use hamlib::rig::{RigFunction, RigLevel};
+    let _guard = hamlib_test_guard().await;
+    let (transceiver, _, _state) = rig_with_functions(Functions {
+        compressor: false,
+        squelch: false,
+    });
+    // The client has the right to transmit: it is the configuration that refuses
+    let (_session, client, _, _) = start_session_of(transceiver.clone(), true).await;
+    client.wait_data_channel_open().await;
+    client.send(hello()).await;
+    let (capabilities, _) = read_until_capabilities(&client).await;
+    assert!(!capabilities.levels.iter().any(|level| matches!(
+        level.level(),
+        proto::RigLevel::Compressor | proto::RigLevel::Squelch
+    )));
+    assert!(!capabilities
+        .functions
+        .iter()
+        .any(|function| function.function() == proto::RigFunction::Compressor));
+    let squelch = transceiver.read_level(RigLevel::Squelch);
+    let compressor = transceiver.read_level(RigLevel::Compressor);
+
+    client.send(level(proto::RigLevel::Squelch, 0.75)).await;
+    client.send(level(proto::RigLevel::Compressor, 0.75)).await;
+    client
+        .send(function(proto::RigFunction::Compressor, true))
+        .await;
+    // Handled after the others: its answer tells that they are done
+    client.send(level(proto::RigLevel::RfPower, 0.375)).await;
+    read_until(&client, |message| {
+        assert_eq!(as_level(message, proto::RigLevel::Squelch), None);
+        assert_eq!(as_level(message, proto::RigLevel::Compressor), None);
+        assert_eq!(as_function(message, proto::RigFunction::Compressor), None);
+        as_level(message, proto::RigLevel::RfPower) == Some(0.375)
+    })
+    .await;
+
+    assert_eq!(transceiver.read_level(RigLevel::Squelch), squelch);
+    assert_eq!(transceiver.read_level(RigLevel::Compressor), compressor);
+    assert!(!transceiver.read_function(RigFunction::Compressor));
 }
 
 #[tokio::test]
