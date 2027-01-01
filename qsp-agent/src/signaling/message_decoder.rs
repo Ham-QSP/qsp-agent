@@ -93,6 +93,9 @@ pub struct AgentDescription {
 #[derive(Serialize, Deserialize)]
 pub struct ClientInitPayload {
     pub sdp: String,
+    /// The user may transmit on this station. Absent, from a server that does not know it: no.
+    #[serde(rename = "canTransmit", default)]
+    pub can_transmit: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,6 +142,26 @@ mod tests {
             panic!("a server hello of protocol 0.1");
         };
         assert_eq!(data.ping_interval, None);
+    }
+
+    #[test]
+    fn the_client_init_gives_the_right_to_transmit_and_absent_means_no() {
+        for (field, expected) in [
+            (r#","canTransmit":true"#, true),
+            (r#","canTransmit":false"#, false),
+            ("", false),
+        ] {
+            let json = format!(
+                r#"{{"command":"CLIENT_INIT","data":{{"sdp":"v=0"{field}}},"exchangeId":7}}"#
+            );
+            let Ok(AgentSocketMessage::ClientInitMessage { data, exchange_id }) =
+                decode_agent_message(json)
+            else {
+                panic!("a client init");
+            };
+            assert_eq!((data.sdp.as_str(), exchange_id), ("v=0", 7));
+            assert_eq!(data.can_transmit, expected, "{field}");
+        }
     }
 
     #[test]

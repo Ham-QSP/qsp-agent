@@ -14,7 +14,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
@@ -26,11 +26,13 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::media_stream::MediaStreamTrack;
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
@@ -40,6 +42,7 @@ use webrtc::peer_connection::{
 
 use crate::webrtc::command_session::CommandSession;
 use crate::webrtc::session_resources::SessionResourcesView;
+use crate::webrtc::voice_receiver::{drain, play_voice};
 
 /// Upper bound of the ICE gathering before the answer is returned.
 const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,20 +52,48 @@ pub struct WebrtcSession {
     peer_rtc_connection: Option<Arc<dyn PeerConnection>>,
     command_session: Arc<Mutex<Option<CommandSession>>>,
     pub agent_sdp: Arc<String>,
-    audio_start: Arc<Notify>,
+    audio_rx_start: Arc<Notify>,
     connected: Arc<AtomicBool>,
     /// Signalled when the peer connection is over (failed or closed) or the session is dropped.
     ended: Arc<Notify>,
     /// Stopped with the session, also while it waits for an audio capture.
-    audio_sender: Option<tokio::task::AbortHandle>,
+    audio_rx_sender: Option<tokio::task::AbortHandle>,
+    voice: Arc<VoiceTasks>,
     /// What the session uses (the audio capture, the rig): it stays open as long as the session lives.
     resources: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+type CommandSessionStore = Mutex<Option<CommandSession>>;
+
+/// Even after a panic elsewhere: the client must be cut when it goes.
+fn lock(store: &CommandSessionStore) -> MutexGuard<'_, Option<CommandSession>> {
+    store.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Ends the command session, which cuts its client if it is on the air.
+fn take_command_session(store: &CommandSessionStore) {
+    let ended = lock(store).take();
+    drop(ended);
+}
+
+/// The tasks that read the audio tracks of the client.
+#[derive(Default)]
+struct VoiceTasks {
+    tasks: Mutex<JoinSet<()>>,
+    /// The client has one microphone: the other tracks are not listened to.
+    listened: AtomicBool,
+}
+
+impl VoiceTasks {
+    fn lock(&self) -> MutexGuard<'_, JoinSet<()>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Receives the events of the agent peer connection (the callbacks of webrtc 0.17).
 struct SessionEventHandler {
     /// Wakes the audio sender once the ICE connection is established.
-    audio_start: Arc<Notify>,
+    audio_rx_start: Arc<Notify>,
     /// Cleared when the peer connection fails, stops the audio sender.
     connected: Arc<AtomicBool>,
     /// Signalled (with a stored permit) once ICE gathering is complete.
@@ -70,6 +101,7 @@ struct SessionEventHandler {
     /// Signalled when the peer connection fails or is closed.
     ended: Arc<Notify>,
     command_session_store: Arc<Mutex<Option<CommandSession>>>,
+    voice: Arc<VoiceTasks>,
     resources: SessionResourcesView,
 }
 
@@ -85,7 +117,7 @@ impl PeerConnectionEventHandler for SessionEventHandler {
     async fn on_ice_connection_state_change(&self, connection_state: RTCIceConnectionState) {
         info!("Ice Connection State has changed {}", connection_state);
         if connection_state == RTCIceConnectionState::Connected {
-            self.audio_start.notify_waiters();
+            self.audio_rx_start.notify_waiters();
         }
     }
 
@@ -96,22 +128,54 @@ impl PeerConnectionEventHandler for SessionEventHandler {
         // Note that the PeerConnection may come back from PeerConnectionStateDisconnected.
         if s == RTCPeerConnectionState::Failed {
             info!("Peer Connection has gone to failed exiting");
-            self.connected.store(false, Ordering::Relaxed);
         }
         if matches!(
             s,
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
         ) {
+            // First, so that no data channel starts another command session
+            self.connected.store(false, Ordering::SeqCst);
+            // At once: the session may not be removed by whoever holds it
+            take_command_session(&self.command_session_store);
+            self.voice.lock().abort_all();
             self.ended.notify_one();
+        }
+    }
+
+    /// Runs on the peer connection driver: the track is read in its own task.
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let client = self.resources.client;
+        let audio = track.kind().await == RtpCodecKind::Audio;
+        let mut tasks = self.voice.lock();
+        // Dropped or failed meanwhile: nobody would end this one
+        if !self.connected.load(Ordering::SeqCst) {
+            return;
+        }
+        if client.can_transmit && audio && !self.voice.listened.swap(true, Ordering::SeqCst) {
+            debug!("The client {} has a microphone", client.id);
+            tasks.spawn(play_voice(
+                track,
+                client.id,
+                self.resources.transceiver.clone(),
+            ));
+        } else {
+            tasks.spawn(drain(track));
         }
     }
 
     async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
         let d_id = data_channel.id();
-        *self.command_session_store.lock().unwrap() = Some(CommandSession::new(
-            data_channel.clone(),
-            self.resources.clone(),
-        ));
+        {
+            let mut command_session = lock(&self.command_session_store);
+            // Dropped or failed meanwhile: nobody would end this one
+            if !self.connected.load(Ordering::SeqCst) {
+                return;
+            }
+            *command_session = Some(CommandSession::new(
+                data_channel.clone(),
+                self.resources.clone(),
+            ));
+        }
         let command_session = Arc::clone(&self.command_session_store);
 
         // Callbacks run on the peer connection driver: the channel is read in its own task.
@@ -128,17 +192,14 @@ impl PeerConnectionEventHandler for SessionEventHandler {
                         }
                         DataChannelEvent::OnClose => {
                             debug!("Data channel closed");
-                            // Stops what the command session sends
-                            command_session.lock().unwrap().take();
                             break;
                         }
                         // Register protobuf message handling
                         DataChannelEvent::OnMessage(msg) => {
                             match AgentControlMessage::decode(msg.data) {
                                 Ok(message) => {
-                                    if let Some(command_session) =
-                                        command_session.lock().unwrap().as_mut()
-                                    {
+                                    // Never locked for long: the command session does not wait for the rig
+                                    if let Some(command_session) = lock(&command_session).as_mut() {
                                         command_session.command_received(&message);
                                     }
                                 }
@@ -152,6 +213,8 @@ impl PeerConnectionEventHandler for SessionEventHandler {
                         _ => {}
                     }
                 }
+                // Closed, whether it was said or not: cuts the client, and stops what the command session sends
+                take_command_session(&command_session);
             });
     }
 }
@@ -194,17 +257,19 @@ impl WebrtcSession {
             })
             .build();
 
-        let audio_start = Arc::new(Notify::new());
+        let audio_rx_start = Arc::new(Notify::new());
         let connected = Arc::new(AtomicBool::new(true));
         let gathering_complete = Arc::new(Notify::new());
         let ended = Arc::new(Notify::new());
         let command_session = Arc::new(Mutex::new(None));
+        let voice = Arc::new(VoiceTasks::default());
         let handler = Arc::new(SessionEventHandler {
-            audio_start: audio_start.clone(),
+            audio_rx_start: audio_rx_start.clone(),
             connected: connected.clone(),
             gathering_complete: gathering_complete.clone(),
             ended: ended.clone(),
             command_session_store: Arc::clone(&command_session),
+            voice: voice.clone(),
             resources: resources.clone(),
         });
 
@@ -228,16 +293,17 @@ impl WebrtcSession {
             peer_rtc_connection: Some(peer_connection.clone()),
             command_session,
             agent_sdp: Arc::new(String::new()),
-            audio_start: audio_start.clone(),
+            audio_rx_start: audio_rx_start.clone(),
             connected: connected.clone(),
             ended,
-            audio_sender: None,
+            audio_rx_sender: None,
+            voice,
             resources: None,
         };
 
         // Create a audio track
-        let audio_ssrc = Uuid::new_v4().as_u128() as u32;
-        let audio_track = Arc::new(TrackLocalStaticSample::new(
+        let audio_rx_ssrc = Uuid::new_v4().as_u128() as u32;
+        let audio_rx_track = Arc::new(TrackLocalStaticSample::new(
             Instant::now(),
             MediaStreamTrack::new(
                 "webrtc-rs".to_owned(),
@@ -246,7 +312,7 @@ impl WebrtcSession {
                 RtpCodecKind::Audio,
                 vec![RTCRtpEncodingParameters {
                     rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(audio_ssrc),
+                        ssrc: Some(audio_rx_ssrc),
                         ..Default::default()
                     },
                     codec: RTCRtpCodec {
@@ -264,17 +330,17 @@ impl WebrtcSession {
         // Add this newly created track to the PeerConnection
         // (RTCP is read by the interceptors of the peer connection driver)
         let rtp_sender = peer_connection
-            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal>)
+            .add_track(Arc::clone(&audio_rx_track) as Arc<dyn TrackLocal>)
             .await?;
 
         // SENDER
         let connected_sender = connected.clone();
-        let mut audio = resources.audio;
-        let audio_sender = tokio::task::Builder::new()
+        let mut audio_rx = resources.audio_rx;
+        let audio_rx_sender = tokio::task::Builder::new()
             .name("Audio sender")
             .spawn(async move {
                 // Wait for connection established
-                let _ = audio_start.notified().await;
+                let _ = audio_rx_start.notified().await;
                 if !connected_sender.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -291,29 +357,29 @@ impl WebrtcSession {
 
                 debug!("Start thread : Send the audio from the encoder");
                 // The encoded audio of the capture: none until it is open, a new one when it is opened again.
-                let mut frames = audio.borrow_and_update().clone();
+                let mut frames = audio_rx.borrow_and_update().clone();
                 while connected_sender.load(Ordering::Relaxed) {
                     let Some(current) = frames.as_ref() else {
                         // Nothing to send until a capture is published (the session ends otherwise)
-                        if audio.changed().await.is_err() {
+                        if audio_rx.changed().await.is_err() {
                             break;
                         }
-                        frames = audio.borrow_and_update().clone();
+                        frames = audio_rx.borrow_and_update().clone();
                         continue;
                     };
                     tokio::select! {
-                        changed = audio.changed() => {
+                        changed = audio_rx.changed() => {
                             if changed.is_err() {
                                 break;
                             }
                             debug!("The audio capture changed");
-                            frames = audio.borrow_and_update().clone();
+                            frames = audio_rx.borrow_and_update().clone();
                         }
                         frame = current.recv_async() => match frame {
                             Ok(frame) => {
-                                audio_track
+                                audio_rx_track
                                     .write_sample(
-                                        audio_ssrc,
+                                        audio_rx_ssrc,
                                         payload_type,
                                         &Sample {
                                             data: frame.bytes,
@@ -334,7 +400,7 @@ impl WebrtcSession {
                 Result::<()>::Ok(())
             });
 
-        session.audio_sender = audio_sender.ok().map(|task| task.abort_handle());
+        session.audio_rx_sender = audio_rx_sender.ok().map(|task| task.abort_handle());
         debug!("Audio track created");
 
         // Wait for the offer to be pasted
@@ -391,17 +457,16 @@ impl Drop for WebrtcSession {
     fn drop(&mut self) {
         // Stop the audio sender, also when it still waits for the connection
         // (stored permit: it may not be waiting yet).
-        self.connected.store(false, Ordering::Relaxed);
-        self.audio_start.notify_one();
-        if let Some(audio_sender) = self.audio_sender.take() {
-            audio_sender.abort();
+        self.connected.store(false, Ordering::SeqCst);
+        self.audio_rx_start.notify_one();
+        if let Some(audio_rx_sender) = self.audio_rx_sender.take() {
+            audio_rx_sender.abort();
         }
+        self.voice.lock().abort_all();
         self.ended.notify_one();
         // The event handler (owned by the connection) holds the command session, which
         // holds the data channel (which refers to the connection): break this cycle.
-        if let Ok(mut command_session) = self.command_session.lock() {
-            command_session.take();
-        }
+        take_command_session(&self.command_session);
         let Some(peer_connection) = self.peer_rtc_connection.take() else {
             return;
         };
@@ -415,5 +480,95 @@ impl Drop for WebrtcSession {
             }
             Err(_) => error!("No runtime to close the peer connection"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::transceiver::transceiver_manager::test_rig::rig;
+    use crate::hardware::transceiver::transmit::Activity;
+    use crate::subsystem_status::SubsystemStatuses;
+    use crate::webrtc::session_resources::ClientAccess;
+    use crate::webrtc::session_tests::hamlib_test_guard;
+    use tokio::sync::watch;
+
+    struct NoEvents;
+
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for NoEvents {}
+
+    /// The state alone cuts: the data channel is not closed, and nobody removes the session.
+    #[tokio::test]
+    async fn the_end_of_the_connection_cuts_even_when_the_data_channel_says_nothing() {
+        let _guard = hamlib_test_guard().await;
+        let (transceiver, _, _state) = rig();
+        let client = ClientAccess {
+            id: Uuid::new_v4(),
+            can_transmit: true,
+        };
+        let peer_connection = PeerConnectionBuilder::new()
+            .with_handler(Arc::new(NoEvents))
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await
+            .unwrap();
+        let data_channel = peer_connection
+            .create_data_channel("qsp-control", None)
+            .await
+            .unwrap();
+        let resources = SessionResourcesView {
+            client,
+            statuses: watch::channel(SubsystemStatuses::default()).1,
+            transceiver: watch::channel(Some(transceiver.clone())).1,
+            audio_rx: watch::channel(None).1,
+            voice: watch::channel(None).1,
+            audio_tx_wanted: Arc::default(),
+        };
+        let new_handler = || SessionEventHandler {
+            audio_rx_start: Arc::default(),
+            connected: Arc::new(AtomicBool::new(true)),
+            gathering_complete: Arc::default(),
+            ended: Arc::default(),
+            command_session_store: Arc::default(),
+            voice: Arc::default(),
+            resources: resources.clone(),
+        };
+
+        for state in [
+            RTCPeerConnectionState::Failed,
+            RTCPeerConnectionState::Closed,
+        ] {
+            let handler = new_handler();
+            *lock(&handler.command_session_store) =
+                Some(CommandSession::new(data_channel.clone(), resources.clone()));
+            transceiver.transmit(client.id, Activity::Transmit).unwrap();
+
+            // The rig is held: the release stays due until it is checked
+            let held = transceiver.hold_the_rig();
+            handler.on_connection_state_change(state).await;
+
+            assert!(lock(&handler.command_session_store).is_none());
+            assert_eq!(
+                transceiver.transmit(client.id, Activity::Transmit),
+                Err(crate::hardware::transceiver::transmit::TransmitEnd::Busy),
+                "the release is due"
+            );
+            drop(held);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while transceiver.ptt() || transceiver.starts().0 > 0 {
+                assert!(Instant::now() < deadline, "never cut");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Nor does a data channel that comes too late start anything
+            handler.on_data_channel(data_channel.clone()).await;
+            assert!(
+                lock(&handler.command_session_store).is_none(),
+                "after {state}"
+            );
+        }
+
+        peer_connection.close().await.unwrap();
     }
 }

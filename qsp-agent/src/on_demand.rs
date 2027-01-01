@@ -17,11 +17,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 
 use anyhow::{anyhow, Result};
 use std::ops::Deref;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::watch;
 use tracing::info;
+
+/// Runs something that blocks (a call to the rig, its closing). On a worker of the async runtime, the other tasks
+/// go on elsewhere meanwhile; a runtime of one thread has no elsewhere, and blocks.
+pub(crate) fn off_the_runtime<T>(blocking: impl FnOnce() -> T) -> T {
+    match Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(blocking)
+        }
+        _ => blocking(),
+    }
+}
 
 /// Opens a resource for the first lease, shares it between the leases, and closes it (drops it) once no lease
 /// has been held for the idle delay.
@@ -37,6 +49,8 @@ pub enum Availability {
     /// The last opening failed, with its error.
     Failed(String),
 }
+
+const RETIRED: &str = "the agent stops";
 
 pub struct OnDemand<R> {
     name: &'static str,
@@ -57,6 +71,8 @@ struct State<R> {
     generation: u64,
     /// The opening running (outside the lock), if any.
     opening: Option<Arc<Opening>>,
+    /// The agent stops: no lease is given anymore.
+    retired: bool,
 }
 
 /// One opening and its outcome, held by those who wait for it: a later opening cannot hide it from them.
@@ -131,6 +147,7 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
                 leases: 0,
                 generation: 0,
                 opening: None,
+                retired: false,
             }),
             opened: Condvar::new(),
             availability: watch::channel(Availability::Closed).0,
@@ -143,6 +160,9 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
     pub fn acquire(self: &Arc<Self>) -> Result<Lease<R>> {
         let mut state = self.state.lock().unwrap();
         loop {
+            if state.retired {
+                return Err(anyhow!(RETIRED));
+            }
             if let Some(resource) = state.resource.clone() {
                 return Ok(self.lease(&mut state, resource));
             }
@@ -175,6 +195,10 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         let mut state = self.state.lock().unwrap();
         state.opening = None;
         let outcome = match result {
+            Ok(_) if state.retired => Err(anyhow!(RETIRED)),
+            result => result,
+        };
+        let outcome = match outcome {
             Ok(resource) => {
                 info!("{} opened", self.name);
                 let resource = Arc::new(resource);
@@ -203,6 +227,14 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         }
     }
 
+    /// No lease is given from now on, not even by an opening that is running: the agent stops. Gives the resource
+    /// if it is open, whoever uses it. Waits for a closing in progress.
+    pub fn retire(&self) -> Option<Arc<R>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.retired = true;
+        state.resource.clone()
+    }
+
     /// Follows the resource (do not keep a borrowed `watch::Ref` while calling `acquire` or `is_open`): `Opening` while it opens, `Open`, `Failed` with the error, `Closed`.
     pub fn availability(&self) -> watch::Receiver<Availability> {
         self.availability.subscribe()
@@ -222,7 +254,8 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
         state.generation += 1;
         let generation = state.generation;
         if self.idle_delay.is_zero() {
-            self.close(&mut state);
+            // The last lease may be dropped by an async task
+            off_the_runtime(|| self.close(&mut state));
             return;
         }
         drop(state);
@@ -251,6 +284,11 @@ impl<R: Send + Sync + 'static> OnDemand<R> {
 }
 
 impl<R: Send + Sync + 'static> Lease<R> {
+    /// The shared resource as long as somebody holds it open, without holding it open.
+    pub fn downgrade(&self) -> Weak<R> {
+        Arc::downgrade(&self.resource)
+    }
+
     /// The shared resource, for the tests that check it is the same one.
     #[cfg(test)]
     pub fn resource(&self) -> Arc<R> {
@@ -515,6 +553,60 @@ mod tests {
         let _lease = resource.acquire().unwrap();
 
         assert_eq!(*events.lock().unwrap(), ["start", "stop", "drop", "start"]);
+    }
+
+    #[test]
+    fn a_retired_resource_is_given_back_and_no_longer_leased() {
+        let (resource, starts, drops) = counting(DELAY);
+        let lease = resource.acquire().unwrap();
+
+        let retired = resource.retire().expect("the resource is open");
+
+        assert!(Arc::ptr_eq(&retired, &lease.resource()));
+        assert!(resource.acquire().is_err());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_resource_retired_while_it_opens_is_leased_to_nobody() {
+        let (resource, starts) = slow(false);
+        let opener = {
+            let resource = resource.clone();
+            thread::spawn(move || resource.acquire().err().map(|e| e.to_string()))
+        };
+        while starts.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+
+        assert!(resource.retire().is_none());
+
+        assert_eq!(opener.join().unwrap().as_deref(), Some("the agent stops"));
+        assert!(!resource.is_open());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn closing_a_resource_from_a_task_does_not_block_the_runtime() {
+        let (closing_tx, closing_rx) = std::sync::mpsc::channel::<()>();
+        let closing_rx = Mutex::new(closing_rx);
+        let resource = OnDemand::with_stop(
+            "Test resource",
+            || Ok(()),
+            // Closes only once another task of the runtime has run
+            move |_: &()| {
+                let other = closing_rx.lock().unwrap();
+                other.recv_timeout(Duration::from_secs(10)).unwrap();
+            },
+            Duration::ZERO,
+        );
+        let lease = resource.acquire().unwrap();
+
+        let closing = tokio::spawn(async move { drop(lease) });
+        let other = tokio::spawn(async move { closing_tx.send(()).unwrap() });
+
+        other.await.unwrap();
+        closing.await.unwrap();
+        assert!(!resource.is_open());
     }
 
     fn availability_of<R: Send + Sync + 'static>(resource: &Arc<OnDemand<R>>) -> Availability {

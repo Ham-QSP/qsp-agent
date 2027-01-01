@@ -19,6 +19,10 @@ use bytes::Bytes;
 use flume::{Receiver, Sender, TrySendError};
 use tokio::time::Duration;
 
+pub mod playout;
+#[cfg(test)]
+pub(crate) mod test_voice;
+
 /// The encoded frames a subscriber may be late by before its next ones are dropped: 100 ms.
 const SUBSCRIBER_FRAMES: usize = 5;
 
@@ -51,6 +55,39 @@ pub trait AudioSource: Send + Sync {
 impl AudioSource for AudioBroadcast {
     fn subscribe(&self) -> Receiver<AudioEncodedFrame> {
         AudioBroadcast::subscribe(self)
+    }
+}
+
+/// The two periods of 1024 frames a sound card holds, and a margin.
+pub const SHORTEST_TAIL: Duration = Duration::from_millis(60);
+
+/// Where the voice of the client on the air goes: the audio input of the rig. Mono samples at 48 kHz.
+pub trait AudioSink: Send + Sync {
+    /// Never waits.
+    fn push(&self, samples: &[f32]);
+
+    /// Forgets what is not played yet.
+    fn clear(&self);
+
+    /// How long the sound card may still play what it holds after a `clear`.
+    fn tail(&self) -> Duration {
+        SHORTEST_TAIL
+    }
+
+    /// The sound card starts again after an error, with some of the voice it was given before: nobody knows yet when it
+    /// is played, nor whether it is. `tail` tells nothing until this is over.
+    fn starts_again(&self) -> bool {
+        false
+    }
+
+    /// Nothing is played anymore: it must be opened again.
+    fn is_lost(&self) -> bool {
+        false
+    }
+
+    /// It has proved that it plays: one just opened may still turn out to be lost.
+    fn plays(&self) -> bool {
+        !self.is_lost()
     }
 }
 
@@ -89,12 +126,12 @@ mod tests {
 
     #[test]
     fn every_subscriber_gets_every_frame() {
-        let audio = AudioBroadcast::default();
-        let first = audio.subscribe();
-        let second = audio.subscribe();
+        let audio_rx = AudioBroadcast::default();
+        let first = audio_rx.subscribe();
+        let second = audio_rx.subscribe();
 
-        audio.send(frame(1));
-        audio.send(frame(2));
+        audio_rx.send(frame(1));
+        audio_rx.send(frame(2));
 
         assert_eq!(values(&first), [1, 2]);
         assert_eq!(values(&second), [1, 2]);
@@ -102,12 +139,12 @@ mod tests {
 
     #[test]
     fn a_late_subscriber_misses_frames_without_delaying_the_others() {
-        let audio = AudioBroadcast::default();
-        let late = audio.subscribe();
-        let on_time = audio.subscribe();
+        let audio_rx = AudioBroadcast::default();
+        let late = audio_rx.subscribe();
+        let on_time = audio_rx.subscribe();
 
         for value in 0..SUBSCRIBER_FRAMES as u8 + 2 {
-            audio.send(frame(value));
+            audio_rx.send(frame(value));
             assert_eq!(values(&on_time), [value]);
         }
 
@@ -119,13 +156,13 @@ mod tests {
 
     #[test]
     fn a_dropped_subscriber_is_forgotten() {
-        let audio = AudioBroadcast::default();
-        drop(audio.subscribe());
-        let kept = audio.subscribe();
+        let audio_rx = AudioBroadcast::default();
+        drop(audio_rx.subscribe());
+        let kept = audio_rx.subscribe();
 
-        audio.send(frame(1));
+        audio_rx.send(frame(1));
 
-        assert_eq!(audio.subscribers.lock().unwrap().len(), 1);
+        assert_eq!(audio_rx.subscribers.lock().unwrap().len(), 1);
         assert_eq!(values(&kept), [1]);
     }
 }

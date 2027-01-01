@@ -5,7 +5,7 @@ use crate::hamlib_raw::{
     rig_debug_level_e_RIG_DEBUG_CACHE, rig_debug_level_e_RIG_DEBUG_ERR,
     rig_debug_level_e_RIG_DEBUG_NONE, rig_debug_level_e_RIG_DEBUG_TRACE,
     rig_debug_level_e_RIG_DEBUG_VERBOSE, rig_debug_level_e_RIG_DEBUG_WARN, rig_errcode_e_RIG_OK,
-    rig_load_all_backends, rmode_t, vfo_op_t, RIG_CONF_END, RIG_MODE_NONE,
+    rig_load_all_backends, rmode_t, vfo_op_t, vfo_op_t_RIG_OP_TUNE, RIG_CONF_END, RIG_MODE_NONE,
 };
 use crate::rig::{Rig, RigFunction, RigLevel, RigVfoOperation, RIG_FUNC_RIT, RIG_PARM_BANDSELECT};
 use std::collections::HashMap;
@@ -41,6 +41,31 @@ pub struct RigCaps {
     pub rit: Option<RigRitCaps>,
     /// Whether hamlib can select a band on the rig (the BANDSELECT parameter).
     pub band_select: bool,
+    pub transmit: RigTransmitCaps,
+}
+
+/// What the rig offers to transmit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RigTransmitCaps {
+    /// Hamlib can switch the PTT of the rig by CAT. A rig keyed by DTR, RTS or GPIO, or without a PTT in its
+    /// configuration (`ptt_type`), is reported as unable once it is open.
+    pub ptt: bool,
+    /// Hamlib can never switch the PTT of this rig: `ptt` is also `false` when the type of the PTT cannot be read.
+    pub never_keyed: bool,
+    /// The rig can start its antenna tuner cycle (RIG_OP_TUNE).
+    pub tune: bool,
+}
+
+impl RigTransmitCaps {
+    /// Of a rig whose PTT is of this type in hamlib, `None` when it cannot be read.
+    pub(crate) fn with_ptt_type(self, ptt_type: Option<&str>) -> Self {
+        let by_cat = matches!(ptt_type, Some("RIG" | "RIGMICDATA"));
+        Self {
+            ptt: self.ptt && by_cat,
+            never_keyed: self.never_keyed || (ptt_type.is_some() && !by_cat),
+            ..self
+        }
+    }
 }
 
 /// Whether the rig can tell whether it is on, and be powered on or off.
@@ -391,6 +416,13 @@ pub(crate) unsafe fn rigcaps_mapper(caps: *const rig_caps) -> RigCaps {
         },
         rit: rit_mapper(caps),
         band_select: unsafe { (*caps).has_set_parm & RIG_PARM_BANDSELECT != 0 },
+        transmit: unsafe {
+            RigTransmitCaps {
+                ptt: (*caps).set_ptt.is_some(),
+                never_keyed: (*caps).set_ptt.is_none(),
+                tune: (*caps).vfo_ops & vfo_op_t_RIG_OP_TUNE != 0,
+            }
+        },
     };
     rig
 }
@@ -780,10 +812,24 @@ unsafe fn with_power_on(
 /// The configuration that makes hamlib read the changes the rig sends by itself.
 const ASYNC_DATA: &str = "async";
 
+/// Opens the rig, freed when it does not open: it may be tried every few seconds.
 unsafe fn rig_open_with<'a>(
     rig: *mut hamlib_raw::RIG,
     config: HashMap<String, String>,
 ) -> Result<Rig, HamLibError<'a>> {
+    unsafe {
+        let opened = configure_and_open(rig, config);
+        if opened.is_err() && !rig.is_null() {
+            hamlib_raw::rig_cleanup(rig);
+        }
+        opened.map(|()| Rig::new(rig))
+    }
+}
+
+unsafe fn configure_and_open<'a>(
+    rig: *mut hamlib_raw::RIG,
+    config: HashMap<String, String>,
+) -> Result<(), HamLibError<'a>> {
     unsafe {
         for (key, value) in config {
             let token = rig_token_lookup(rig, &key)?;
@@ -792,7 +838,7 @@ unsafe fn rig_open_with<'a>(
 
         let open_result = hamlib_raw::rig_open(rig) as u32;
         if open_result == rig_errcode_e_RIG_OK {
-            return Ok(Rig::new(rig));
+            return Ok(());
         }
         Err(HamLibError::from_hamlib_error_code(open_result))
     }
@@ -807,7 +853,7 @@ pub(crate) unsafe fn rig_token_lookup<'a>(
     if token == RIG_CONF_END as HamlibToken {
         return Err(HamLibError {
             error_code: RIG_CONF_END,
-            message: "unknown hamlib config token",
+            message: "unknown hamlib config token".into(),
         });
     }
 

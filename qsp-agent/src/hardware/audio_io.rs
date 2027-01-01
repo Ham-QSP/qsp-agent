@@ -30,7 +30,7 @@ const FRAME_SAMPLES: usize = 960;
 const CAPTURE_PERIOD_FRAMES: u32 = 1024;
 
 /// Encodes the captured frames and hands them to the sessions, until the capture is gone.
-pub(super) fn encode_frames(frames: Receiver<AudioFrame>, audio: &AudioBroadcast) {
+pub(super) fn encode_frames(frames: Receiver<AudioFrame>, audio_rx: &AudioBroadcast) {
     // We just handle 48khz, to handle other sample rates like 44.1khz you need to use a resampler.
     let mut encoder =
         opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
@@ -44,7 +44,7 @@ pub(super) fn encode_frames(frames: Receiver<AudioFrame>, audio: &AudioBroadcast
             .expect("Failed to encode");
         let bytes = Bytes::from(encoded);
 
-        audio.send(AudioEncodedFrame { bytes, duration });
+        audio_rx.send(AudioEncodedFrame { bytes, duration });
     }
     debug!("Audio capture gone, encoder stopped");
 }
@@ -142,9 +142,9 @@ mod tests {
     #[test]
     fn the_captured_frames_are_encoded_for_every_session() {
         let (sender, frames) = flume::bounded(3);
-        let audio = AudioBroadcast::default();
-        let first = audio.subscribe();
-        let second = audio.subscribe();
+        let audio_rx = AudioBroadcast::default();
+        let first = audio_rx.subscribe();
+        let second = audio_rx.subscribe();
 
         sender
             .send(AudioFrame {
@@ -153,7 +153,7 @@ mod tests {
             .unwrap();
         drop(sender);
         // Returns once the capture is gone
-        encode_frames(frames, &audio);
+        encode_frames(frames, &audio_rx);
 
         for session in [first, second] {
             let frame = session.try_recv().unwrap();

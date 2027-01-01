@@ -13,7 +13,8 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>
  */
 
-pub mod audio_device;
 pub mod audio_io;
+pub mod audio_rx;
+pub mod audio_tx;
 mod error;
 pub mod transceiver;

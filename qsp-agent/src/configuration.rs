@@ -43,6 +43,10 @@ pub struct Audio {
     /// The ALSA name of the capture device (`arecord -L`), the default one of the system when absent.
     #[serde(rename = "inputDevice", default)]
     pub input_device: Option<String>,
+    /// The ALSA name of the device that plays the voice of the clients into the rig (`aplay -L`), the default one of the
+    /// system when absent.
+    #[serde(rename = "outputDevice", default)]
+    pub output_device: Option<String>,
     /// Seconds the audio capture stays open once the last client has gone.
     #[serde(
         rename = "idleDelaySeconds",
@@ -55,6 +59,7 @@ impl Default for Audio {
     fn default() -> Self {
         Self {
             input_device: None,
+            output_device: None,
             idle_delay_seconds: default_audio_idle_delay_seconds(),
         }
     }
@@ -126,6 +131,35 @@ pub struct Transceiver {
     /// Who changes the band: the rig, through hamlib, or the agent, by setting the frequency and the mode.
     #[serde(rename = "bandControl", default)]
     pub band_control: BandControl,
+    /// Seconds after which a transmission, or a tuning, is cut whatever the client does.
+    #[serde(
+        rename = "transmitTimeLimitSeconds",
+        default = "default_transmit_time_limit_seconds",
+        deserialize_with = "deserialize_transmit_time_limit_seconds"
+    )]
+    pub transmit_time_limit_seconds: u64,
+}
+
+const TRANSMIT_TIME_LIMIT_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 10..=900;
+
+fn deserialize_transmit_time_limit_seconds<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let seconds = u64::deserialize(deserializer)?;
+    if TRANSMIT_TIME_LIMIT_SECONDS_RANGE.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "transmitTimeLimitSeconds must be between {} and {} seconds, got {seconds}",
+            TRANSMIT_TIME_LIMIT_SECONDS_RANGE.start(),
+            TRANSMIT_TIME_LIMIT_SECONDS_RANGE.end()
+        )))
+    }
+}
+
+fn default_transmit_time_limit_seconds() -> u64 {
+    180
 }
 
 /// Who changes the band, for the choice of a band and for the band up and down.
@@ -155,10 +189,17 @@ impl BandControl {
 impl Configuration {
     /// The file of the band memory, in the state directory.
     pub fn band_memory_file(&self) -> PathBuf {
-        self.state_directory
-            .clone()
-            .unwrap_or_default()
-            .join(crate::hardware::transceiver::band::BAND_MEMORY_FILE)
+        self.state_file(crate::hardware::transceiver::band::BAND_MEMORY_FILE)
+    }
+
+    /// The file that exists while the rig is on the air, in the state directory: found at an opening, the agent
+    /// ended without releasing the rig.
+    pub fn transmit_marker_file(&self) -> PathBuf {
+        self.state_file("transmitting")
+    }
+
+    fn state_file(&self, name: &str) -> PathBuf {
+        self.state_directory.clone().unwrap_or_default().join(name)
     }
 }
 
@@ -325,6 +366,71 @@ mod tests {
     }
 
     #[test]
+    fn the_output_device_is_the_default_one_unless_the_audio_section_names_one() {
+        assert_eq!(transceiver("").audio.output_device, None);
+        assert_eq!(transceiver("[audio]").audio.output_device, None);
+        let audio = transceiver("[audio]\noutputDevice = \"plughw:CARD=CODEC,DEV=0\"").audio;
+        assert_eq!(
+            audio.output_device.as_deref(),
+            Some("plughw:CARD=CODEC,DEV=0")
+        );
+        assert_eq!(audio.input_device, None);
+    }
+
+    /// Once their line is uncommented.
+    #[test]
+    fn the_packaged_configuration_shows_the_transmit_settings_in_their_section() {
+        let packaged = include_str!("../../package/config.toml");
+        let read = |text: &str| toml::from_str::<Configuration>(text).unwrap().transceiver;
+        let defaults = read(packaged);
+        assert_eq!(defaults.transmit_time_limit_seconds, 180);
+        assert_eq!(defaults.audio.output_device, None);
+
+        let uncommented = packaged
+            .replace(
+                "#transmitTimeLimitSeconds = 180",
+                "transmitTimeLimitSeconds = 42",
+            )
+            .replace("#outputDevice =", "outputDevice =");
+        let set = read(&uncommented);
+        assert_eq!(set.transmit_time_limit_seconds, 42);
+        assert_eq!(
+            set.audio.output_device.as_deref(),
+            Some("plughw:CARD=CODEC,DEV=0")
+        );
+    }
+
+    #[test]
+    fn the_transmit_time_limit_is_three_minutes_unless_the_configuration_sets_it() {
+        assert_eq!(transceiver("").transmit_time_limit_seconds, 180);
+        assert_eq!(
+            transceiver("transmitTimeLimitSeconds = 60").transmit_time_limit_seconds,
+            60
+        );
+        assert_eq!(
+            transceiver("transmitTimeLimitSeconds = 10").transmit_time_limit_seconds,
+            10
+        );
+        assert_eq!(
+            transceiver("transmitTimeLimitSeconds = 900").transmit_time_limit_seconds,
+            900
+        );
+    }
+
+    #[test]
+    fn a_transmit_time_limit_out_of_range_is_refused_with_the_key_and_the_range() {
+        for value in ["0", "9", "901"] {
+            let error = toml::from_str::<Transceiver>(&format!(
+                "model = 1\ntransmitTimeLimitSeconds = {value}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("transmitTimeLimitSeconds"), "{error}");
+            assert!(error.contains("10") && error.contains("900"), "{error}");
+        }
+    }
+
+    #[test]
     fn the_band_control_is_auto_unless_the_configuration_sets_it() {
         assert_eq!(transceiver("").band_control, BandControl::Auto);
         assert_eq!(
@@ -374,6 +480,18 @@ mod tests {
         assert_eq!(
             configuration("stateDirectory = \"/var/lib/qsp-agent\"").band_memory_file(),
             PathBuf::from("/var/lib/qsp-agent/band-memory.json")
+        );
+    }
+
+    #[test]
+    fn the_transmit_marker_is_next_to_the_band_memory() {
+        assert_eq!(
+            configuration("").transmit_marker_file(),
+            PathBuf::from("transmitting")
+        );
+        assert_eq!(
+            configuration("stateDirectory = \"/var/lib/qsp-agent\"").transmit_marker_file(),
+            PathBuf::from("/var/lib/qsp-agent/transmitting")
         );
     }
 

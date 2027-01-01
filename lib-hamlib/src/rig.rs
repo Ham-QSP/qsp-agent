@@ -17,14 +17,16 @@ use crate::hamlib;
 use crate::hamlib::{rigcaps_mapper, RigCaps};
 use crate::hamlib_raw;
 use crate::hamlib_raw::{
-    freq_t, pbwidth_t, powerstat_t, rig_errcode_e_RIG_EINVAL, rig_errcode_e_RIG_OK, rmode_t,
-    setting_t, value_t, vfo_op_t, vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP,
-    vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN, vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT,
-    vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT, vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO,
-    vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP, vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
+    freq_t, pbwidth_t, powerstat_t, ptt_t, ptt_t_RIG_PTT_OFF, ptt_t_RIG_PTT_ON,
+    rig_errcode_e_RIG_EINVAL, rig_errcode_e_RIG_OK, rmode_t, setting_t, value_t, vfo_op_t,
+    vfo_op_t_RIG_OP_BAND_DOWN, vfo_op_t_RIG_OP_BAND_UP, vfo_op_t_RIG_OP_CPY, vfo_op_t_RIG_OP_DOWN,
+    vfo_op_t_RIG_OP_FROM_VFO, vfo_op_t_RIG_OP_LEFT, vfo_op_t_RIG_OP_MCL, vfo_op_t_RIG_OP_RIGHT,
+    vfo_op_t_RIG_OP_TOGGLE, vfo_op_t_RIG_OP_TO_VFO, vfo_op_t_RIG_OP_TUNE, vfo_op_t_RIG_OP_UP,
+    vfo_op_t_RIG_OP_XCHG, vfo_t, RIG, RIG_MODE_NONE,
 };
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// RIG_VFO_CURR: the VFO in use. The levels and the VFO operations of hamlib refuse "no VFO" (0), which the frequency
 /// and the mode accept.
@@ -51,12 +53,19 @@ fn rig_power_from_hamlib(status: powerstat_t) -> Option<RigPower> {
     }
 }
 
+/// A rig that is closed while it transmits is released this many times at most...
+const RELEASE_TRIES: u32 = 3;
+/// ...this long apart.
+const RELEASE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
 const RIG_VFO_CURR: u32 = 1 << 29;
 pub(crate) const RIG_PARM_BANDSELECT: u64 = 1024;
 pub struct Rig {
     pub(crate) rig: *mut RIG,
     /// Boxed twice so that hamlib holds a thin pointer to it, which stays put while the rig lives.
     event_handler: Option<Box<RigEventHandler>>,
+    /// The rig may be on the air: set before the PTT is asked on, and cleared only when the rig took the PTT off.
+    transmitting: AtomicBool,
 }
 
 /// A change the rig reports by itself, or that hamlib reports after a change asked of it.
@@ -133,6 +142,10 @@ pub enum RigLevel {
     Attenuator,
     /// The gain of the receiver (RF gain), from 0.0 to 1.0.
     RfGain,
+    /// The transmit power, from 0.0 to 1.0.
+    RfPower,
+    /// The level of the speech compressor, from 0.0 to 1.0.
+    Compressor,
 }
 
 /// The hamlib bit of the RIT function (RIG_FUNC_RIT): not a `RigFunction`, the RIT has its own methods.
@@ -143,18 +156,30 @@ pub(crate) const RIG_FUNC_RIT: setting_t = 1u64 << 24;
 pub enum RigFunction {
     NoiseBlanker,
     NoiseReduction,
+    /// The speech compressor (RIG_FUNC_COMP).
+    Compressor,
+    /// The antenna tuner (RIG_FUNC_TUNER).
+    Tuner,
 }
 
 impl RigFunction {
     pub fn all() -> &'static [Self] {
-        &[Self::NoiseBlanker, Self::NoiseReduction]
+        &[
+            Self::NoiseBlanker,
+            Self::NoiseReduction,
+            Self::Compressor,
+            Self::Tuner,
+        ]
     }
 
-    /// The hamlib bit of the function (RIG_FUNC_NB is bit 1, RIG_FUNC_NR bit 9).
+    /// The hamlib bit of the function (RIG_FUNC_NB is bit 1, RIG_FUNC_NR bit 9, RIG_FUNC_COMP bit 2, RIG_FUNC_TUNER
+    /// bit 30).
     pub(crate) fn setting(self) -> setting_t {
         match self {
             Self::NoiseBlanker => 1u64 << 1,
             Self::NoiseReduction => 1u64 << 9,
+            Self::Compressor => 1u64 << 2,
+            Self::Tuner => 1u64 << 30,
         }
     }
 }
@@ -168,6 +193,8 @@ impl RigLevel {
             Self::Preamp,
             Self::Attenuator,
             Self::RfGain,
+            Self::RfPower,
+            Self::Compressor,
         ]
     }
 
@@ -177,6 +204,8 @@ impl RigLevel {
             Self::Preamp => 0,
             Self::Attenuator => 1,
             Self::RfGain => 4,
+            Self::RfPower => 12,
+            Self::Compressor => 16,
             Self::Squelch => 5,
             Self::NoiseReduction => 8,
             Self::NoiseBlanker => 38,
@@ -253,6 +282,7 @@ impl Rig {
         Rig {
             rig,
             event_handler: None,
+            transmitting: AtomicBool::new(false),
         }
     }
 }
@@ -265,6 +295,8 @@ impl Drop for Rig {
                 hamlib_raw::rig_set_mode_callback(self.rig, None, std::ptr::null_mut());
             }
         }
+        // A rig that is closed while it transmits stays on the air: it is released first
+        self.release_before_closing();
         // Frees the port, so that the rig can be connected again
         unsafe {
             hamlib_raw::rig_close(self.rig);
@@ -278,15 +310,21 @@ impl Drop for Rig {
 unsafe impl Send for Rig {}
 
 impl Rig {
+    /// What this rig can do, as it is configured.
     pub fn caps(&self) -> Option<RigCaps> {
-        unsafe {
+        let mut caps = unsafe {
             let caps = (*self.rig).caps;
             if caps.is_null() {
-                None
-            } else {
-                Some(rigcaps_mapper(caps))
+                return None;
             }
-        }
+            rigcaps_mapper(caps)
+        };
+        // The type of the PTT in use, which the configuration may change, is read through the configuration: the
+        // structure that holds it is not the same in all the versions of hamlib
+        caps.transmit = caps
+            .transmit
+            .with_ptt_type(self.conf("ptt_type").as_deref());
+        Some(caps)
     }
 
     /// The rig can send its changes by itself (the transceive of Icom, the AI of Kenwood...), which hamlib reads
@@ -319,7 +357,7 @@ impl Rig {
     pub fn set_mode(&self, vfo: u32, mode: &str) -> Result<(), HamLibError<'_>> {
         let mode = CString::new(mode).map_err(|_| HamLibError {
             error_code: 0,
-            message: "mode contains an interior null byte",
+            message: "mode contains an interior null byte".into(),
         })?;
 
         unsafe {
@@ -327,7 +365,7 @@ impl Rig {
             if mode == RIG_MODE_NONE as rmode_t {
                 return Err(HamLibError {
                     error_code: 0,
-                    message: "unknown hamlib mode",
+                    message: "unknown hamlib mode".into(),
                 });
             }
 
@@ -487,6 +525,83 @@ impl Rig {
         }
     }
 
+    /// Switches the PTT of the rig. The rig is taken for transmitting from the moment the PTT is asked on, even
+    /// when the call fails: it may have heard the order. A failed PTT off leaves it so.
+    pub fn set_ptt(&self, vfo: u32, on: bool) -> Result<(), HamLibError<'_>> {
+        if on {
+            self.transmitting.store(true, Ordering::SeqCst);
+        }
+        let ptt: ptt_t = if on {
+            ptt_t_RIG_PTT_ON
+        } else {
+            ptt_t_RIG_PTT_OFF
+        };
+        let ret = unsafe { hamlib_raw::rig_set_ptt(self.rig, level_vfo(vfo), ptt) } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            if !on {
+                self.transmitting.store(false, Ordering::SeqCst);
+            }
+            Ok(())
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
+    pub fn get_ptt(&self, vfo: u32) -> Result<bool, HamLibError<'_>> {
+        let mut ptt: ptt_t = ptt_t_RIG_PTT_OFF;
+        let ret = unsafe { hamlib_raw::rig_get_ptt(self.rig, level_vfo(vfo), &mut ptt) } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            Ok(ptt != ptt_t_RIG_PTT_OFF)
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
+    /// The raw value of the tuner function (RIG_FUNC_TUNER): 0 is off, and some rigs give other values while
+    /// they tune.
+    pub fn tuner_status(&self, vfo: u32) -> Result<i32, HamLibError<'_>> {
+        let mut status: c_int = 0;
+        let ret = unsafe {
+            hamlib_raw::rig_get_func(
+                self.rig,
+                level_vfo(vfo),
+                RigFunction::Tuner.setting(),
+                &mut status,
+            )
+        } as u32;
+        if ret == rig_errcode_e_RIG_OK {
+            Ok(status)
+        } else {
+            Err(HamLibError::from_hamlib_error_code(ret))
+        }
+    }
+
+    /// Takes the PTT off when the rig may be transmitting. Gives `true` when it did and the rig took it; `false`
+    /// when the rig was not transmitting, or did not take the order (it is then still taken for transmitting, and
+    /// the next call tries again).
+    pub fn release_if_transmitting(&self) -> bool {
+        if !self.transmitting.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.set_ptt(0, false).is_ok()
+    }
+
+    /// Takes the PTT off before the rig is closed: up to `RELEASE_TRIES` tries, `RELEASE_RETRY_PAUSE` apart. Does
+    /// not wait when the first try works or when the rig was not transmitting.
+    fn release_before_closing(&self) {
+        for attempt in 1..=RELEASE_TRIES {
+            if !self.transmitting.load(Ordering::SeqCst) || self.release_if_transmitting() {
+                return;
+            }
+            if attempt < RELEASE_TRIES {
+                std::thread::sleep(RELEASE_RETRY_PAUSE);
+            }
+        }
+        eprintln!(
+            "The PTT of the rig could not be released after {RELEASE_TRIES} tries: the rig may still be on the air"
+        );
+    }
+
     /// Selects a band on the rig by its hamlib name (BAND20M). BANDSELECT is a parameter of the string list of
     /// hamlib: its value is a string, not a number, which hamlib would read as a pointer.
     pub fn set_band_select(&self, band: &CStr) -> Result<(), HamLibError<'_>> {
@@ -504,12 +619,16 @@ impl Rig {
     pub fn set_band(&self, band: &str) -> Result<(), HamLibError<'_>> {
         let band = parse_band_select(band).ok_or(HamLibError {
             error_code: 0,
-            message: "unknown hamlib band",
+            message: "unknown hamlib band".into(),
         })?;
         self.set_band_select(band)
     }
 
+    /// A tuning puts the rig on the air, as the PTT does: the rig is then released before it is closed.
     pub fn vfo_op(&self, vfo: u32, operation: RigVfoOperation) -> Result<(), HamLibError<'_>> {
+        if operation == RigVfoOperation::Tune {
+            self.transmitting.store(true, Ordering::SeqCst);
+        }
         unsafe {
             // As the levels, some rigs refuse "no VFO" (0) for an operation: the VFO in use takes it
             let ret = hamlib_raw::rig_vfo_op(self.rig, level_vfo(vfo), operation.as_hamlib_vfo_op())
@@ -611,7 +730,7 @@ impl Rig {
         }
         rig_power_from_hamlib(status).ok_or(HamLibError {
             error_code: rig_errcode_e_RIG_EINVAL,
-            message: "unknown power status",
+            message: "unknown power status".into(),
         })
     }
 
