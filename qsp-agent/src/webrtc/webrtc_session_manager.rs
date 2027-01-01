@@ -26,7 +26,7 @@ use crate::hardware::transceiver::transceiver_manager::TransceiverManager;
 use crate::on_demand::OnDemand;
 use crate::subsystem_status::SubsystemStatus;
 use crate::webrtc::session_resources::{
-    ClientAccess, ResourcePreparation, AUDIO_RETRY_DELAYS, OUTPUT_RETRY, OUTPUT_RETRY_AT_MOST,
+    ClientAccess, ResourcePreparation, AUDIO_RETRY_DELAYS, AUDIO_TX_RETRY, AUDIO_TX_RETRY_AT_MOST,
 };
 use crate::webrtc::webrtc_session::WebrtcSession;
 
@@ -36,16 +36,16 @@ const STUN_SERVERS: &str = "stun:stun.l.google.com:19302";
 pub const TRANSCEIVER_ERROR_CLOSE_DELAY: Duration = Duration::from_secs(5);
 
 /// The audio capture, open while a session needs it.
-pub type AudioResource = Arc<OnDemand<Box<dyn AudioSource>>>;
+pub type AudioRxResource = Arc<OnDemand<Box<dyn AudioSource>>>;
 /// The audio input of the rig, open while a client allowed to transmit is there.
-pub type AudioOutputResource = Arc<OnDemand<Box<dyn AudioSink>>>;
+pub type AudioTxResource = Arc<OnDemand<Box<dyn AudioSink>>>;
 /// The rig, open while a session needs it.
 pub type TransceiverResource = Arc<OnDemand<Arc<TransceiverManager>>>;
 
 pub struct WebrtcSessionManager {
     sessions: Arc<Mutex<Vec<WebrtcSession>>>,
-    audio: AudioResource,
-    output: AudioOutputResource,
+    audio_rx: AudioRxResource,
+    audio_tx: AudioTxResource,
     transceiver: TransceiverResource,
     preparation: ResourcePreparation,
     /// The wait before a session whose rig is in error is closed.
@@ -64,20 +64,20 @@ impl Drop for PreparationTask {
 impl WebrtcSessionManager {
     /// `auto_power`: a client that joins finds the rig on, it is powered on if it was turned off meanwhile.
     pub fn new(
-        audio: AudioResource,
-        output: AudioOutputResource,
+        audio_rx: AudioRxResource,
+        audio_tx: AudioTxResource,
         transceiver: TransceiverResource,
         auto_power: bool,
     ) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(Vec::new())),
-            audio,
-            output,
+            audio_rx,
+            audio_tx,
             transceiver,
             preparation: ResourcePreparation {
                 audio_retry_delays: AUDIO_RETRY_DELAYS.to_vec(),
-                output_retry: OUTPUT_RETRY,
-                output_retry_at_most: OUTPUT_RETRY_AT_MOST,
+                audio_tx_retry: AUDIO_TX_RETRY,
+                audio_tx_retry_at_most: AUDIO_TX_RETRY_AT_MOST,
                 auto_power,
             },
             error_close_delay: TRANSCEIVER_ERROR_CLOSE_DELAY,
@@ -86,8 +86,8 @@ impl WebrtcSessionManager {
 
     #[cfg(test)]
     pub(crate) fn with_delays(
-        audio: AudioResource,
-        output: AudioOutputResource,
+        audio_rx: AudioRxResource,
+        audio_tx: AudioTxResource,
         transceiver: TransceiverResource,
         auto_power: bool,
         audio_retry_delays: Vec<Duration>,
@@ -96,41 +96,41 @@ impl WebrtcSessionManager {
         Self {
             preparation: ResourcePreparation {
                 audio_retry_delays,
-                output_retry: Duration::from_millis(50),
-                output_retry_at_most: Duration::from_millis(50),
+                audio_tx_retry: Duration::from_millis(50),
+                audio_tx_retry_at_most: Duration::from_millis(50),
                 auto_power,
             },
             error_close_delay,
-            ..Self::new(audio, output, transceiver, auto_power)
+            ..Self::new(audio_rx, audio_tx, transceiver, auto_power)
         }
     }
 
     /// The audio output is tried again after this long only.
     #[cfg(test)]
-    pub(crate) fn with_output_retry(mut self, retry: Duration) -> Self {
-        self.preparation.output_retry = retry;
-        self.preparation.output_retry_at_most = retry;
+    pub(crate) fn with_audio_tx_retry(mut self, retry: Duration) -> Self {
+        self.preparation.audio_tx_retry = retry;
+        self.preparation.audio_tx_retry_at_most = retry;
         self
     }
 
     /// A manager sending the given encoded audio and using the given rig, both always open (no audio device). Nobody
     /// hears what its clients say.
     #[cfg(test)]
-    pub(crate) fn with_audio(
-        audio: crate::audio::AudioBroadcast,
+    pub(crate) fn with_audio_rx(
+        audio_rx: crate::audio::AudioBroadcast,
         transceiver_manager: Arc<TransceiverManager>,
     ) -> Self {
         Self::new(
             OnDemand::new(
                 "Test audio",
-                move || Ok(Box::new(audio.clone()) as Box<dyn AudioSource>),
+                move || Ok(Box::new(audio_rx.clone()) as Box<dyn AudioSource>),
                 Duration::ZERO,
             ),
             OnDemand::new(
                 "Test audio output",
                 || {
-                    let output = crate::audio::test_voice::TestSink::default();
-                    Ok(Box::new(output) as Box<dyn AudioSink>)
+                    let audio_tx = crate::audio::test_voice::TestSink::default();
+                    Ok(Box::new(audio_tx) as Box<dyn AudioSink>)
                 },
                 Duration::ZERO,
             ),
@@ -157,8 +157,8 @@ impl WebrtcSessionManager {
             can_transmit,
         };
         let (view, preparation) = self.preparation.start(
-            self.audio.clone(),
-            self.output.clone(),
+            self.audio_rx.clone(),
+            self.audio_tx.clone(),
             self.transceiver.clone(),
             client,
         );

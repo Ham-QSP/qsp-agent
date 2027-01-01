@@ -29,22 +29,22 @@ use flume::{Receiver, Sender};
 use tracing::{debug, error, info, warn};
 
 /// The capture of the sound card, encoded: it stops when the session is dropped.
-pub struct AudioSession {
+pub struct AudioRx {
     _stream: Mutex<Stream>,
-    audio: AudioBroadcast,
+    audio_rx: AudioBroadcast,
 }
 
-impl AudioSource for AudioSession {
+impl AudioSource for AudioRx {
     fn subscribe(&self) -> Receiver<AudioEncodedFrame> {
-        self.audio.subscribe()
+        self.audio_rx.subscribe()
     }
 }
 
-impl AudioSession {
+impl AudioRx {
     pub fn new(configuration: &Audio) -> Result<Self> {
         let (sender, frame_receiver) = flume::bounded::<AudioFrame>(3);
-        let audio = AudioBroadcast::default();
-        let encoded_sender = audio.clone();
+        let audio_rx = AudioBroadcast::default();
+        let encoded_sender = audio_rx.clone();
 
         // It ends when the capture is gone, which drops the sender
         thread::spawn(move || encode_frames(frame_receiver, &encoded_sender));
@@ -69,7 +69,7 @@ impl AudioSession {
                 Vec::new()
             }
         };
-        let config = AudioSession::find_audio_config(input_configs)
+        let config = AudioRx::find_audio_config(input_configs)
             .ok_or_else(|| anyhow!("the audio input device has no mono 48 kHz f32 capture"))?;
 
         debug!("Audio default input config: {:?}", config);
@@ -80,7 +80,7 @@ impl AudioSession {
             .map_err(|error| anyhow!("unable to start the audio capture: {error}"))?;
         Ok(Self {
             _stream: Mutex::new(stream),
-            audio,
+            audio_rx,
         })
     }
 

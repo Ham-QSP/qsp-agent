@@ -245,15 +245,15 @@ impl CommandSession {
         let start = transceiver_manager.ask_to_transmit(client.id, activity);
         let manager = transceiver_manager.clone();
         let voice = self.resources.voice.clone();
-        let output_wanted = self.resources.output_wanted.clone();
+        let audio_tx_wanted = self.resources.audio_tx_wanted.clone();
         // The manager tells the client the outcome
         let queued = service.queue(move || {
             // Read once the start is known to the manager: the loss of the output ends it if it comes later
             let voice = voice.borrow().clone();
-            let without_output = voice.is_none();
+            let without_audio_tx = voice.is_none();
             let started = manager.start_transmitting(start, voice);
-            if without_output && started == Err(TransmitEnd::NoAudio) {
-                output_wanted.notify_one();
+            if without_audio_tx && started == Err(TransmitEnd::NoAudio) {
+                audio_tx_wanted.notify_one();
             }
         });
         if !queued {

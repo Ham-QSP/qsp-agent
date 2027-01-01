@@ -52,12 +52,12 @@ pub struct WebrtcSession {
     peer_rtc_connection: Option<Arc<dyn PeerConnection>>,
     command_session: Arc<Mutex<Option<CommandSession>>>,
     pub agent_sdp: Arc<String>,
-    audio_start: Arc<Notify>,
+    audio_rx_start: Arc<Notify>,
     connected: Arc<AtomicBool>,
     /// Signalled when the peer connection is over (failed or closed) or the session is dropped.
     ended: Arc<Notify>,
     /// Stopped with the session, also while it waits for an audio capture.
-    audio_sender: Option<tokio::task::AbortHandle>,
+    audio_rx_sender: Option<tokio::task::AbortHandle>,
     voice: Arc<VoiceTasks>,
     /// What the session uses (the audio capture, the rig): it stays open as long as the session lives.
     resources: Option<Box<dyn std::any::Any + Send + Sync>>,
@@ -93,7 +93,7 @@ impl VoiceTasks {
 /// Receives the events of the agent peer connection (the callbacks of webrtc 0.17).
 struct SessionEventHandler {
     /// Wakes the audio sender once the ICE connection is established.
-    audio_start: Arc<Notify>,
+    audio_rx_start: Arc<Notify>,
     /// Cleared when the peer connection fails, stops the audio sender.
     connected: Arc<AtomicBool>,
     /// Signalled (with a stored permit) once ICE gathering is complete.
@@ -117,7 +117,7 @@ impl PeerConnectionEventHandler for SessionEventHandler {
     async fn on_ice_connection_state_change(&self, connection_state: RTCIceConnectionState) {
         info!("Ice Connection State has changed {}", connection_state);
         if connection_state == RTCIceConnectionState::Connected {
-            self.audio_start.notify_waiters();
+            self.audio_rx_start.notify_waiters();
         }
     }
 
@@ -257,14 +257,14 @@ impl WebrtcSession {
             })
             .build();
 
-        let audio_start = Arc::new(Notify::new());
+        let audio_rx_start = Arc::new(Notify::new());
         let connected = Arc::new(AtomicBool::new(true));
         let gathering_complete = Arc::new(Notify::new());
         let ended = Arc::new(Notify::new());
         let command_session = Arc::new(Mutex::new(None));
         let voice = Arc::new(VoiceTasks::default());
         let handler = Arc::new(SessionEventHandler {
-            audio_start: audio_start.clone(),
+            audio_rx_start: audio_rx_start.clone(),
             connected: connected.clone(),
             gathering_complete: gathering_complete.clone(),
             ended: ended.clone(),
@@ -293,17 +293,17 @@ impl WebrtcSession {
             peer_rtc_connection: Some(peer_connection.clone()),
             command_session,
             agent_sdp: Arc::new(String::new()),
-            audio_start: audio_start.clone(),
+            audio_rx_start: audio_rx_start.clone(),
             connected: connected.clone(),
             ended,
-            audio_sender: None,
+            audio_rx_sender: None,
             voice,
             resources: None,
         };
 
         // Create a audio track
-        let audio_ssrc = Uuid::new_v4().as_u128() as u32;
-        let audio_track = Arc::new(TrackLocalStaticSample::new(
+        let audio_rx_ssrc = Uuid::new_v4().as_u128() as u32;
+        let audio_rx_track = Arc::new(TrackLocalStaticSample::new(
             Instant::now(),
             MediaStreamTrack::new(
                 "webrtc-rs".to_owned(),
@@ -312,7 +312,7 @@ impl WebrtcSession {
                 RtpCodecKind::Audio,
                 vec![RTCRtpEncodingParameters {
                     rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(audio_ssrc),
+                        ssrc: Some(audio_rx_ssrc),
                         ..Default::default()
                     },
                     codec: RTCRtpCodec {
@@ -330,17 +330,17 @@ impl WebrtcSession {
         // Add this newly created track to the PeerConnection
         // (RTCP is read by the interceptors of the peer connection driver)
         let rtp_sender = peer_connection
-            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal>)
+            .add_track(Arc::clone(&audio_rx_track) as Arc<dyn TrackLocal>)
             .await?;
 
         // SENDER
         let connected_sender = connected.clone();
-        let mut audio = resources.audio;
-        let audio_sender = tokio::task::Builder::new()
+        let mut audio_rx = resources.audio_rx;
+        let audio_rx_sender = tokio::task::Builder::new()
             .name("Audio sender")
             .spawn(async move {
                 // Wait for connection established
-                let _ = audio_start.notified().await;
+                let _ = audio_rx_start.notified().await;
                 if !connected_sender.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -357,29 +357,29 @@ impl WebrtcSession {
 
                 debug!("Start thread : Send the audio from the encoder");
                 // The encoded audio of the capture: none until it is open, a new one when it is opened again.
-                let mut frames = audio.borrow_and_update().clone();
+                let mut frames = audio_rx.borrow_and_update().clone();
                 while connected_sender.load(Ordering::Relaxed) {
                     let Some(current) = frames.as_ref() else {
                         // Nothing to send until a capture is published (the session ends otherwise)
-                        if audio.changed().await.is_err() {
+                        if audio_rx.changed().await.is_err() {
                             break;
                         }
-                        frames = audio.borrow_and_update().clone();
+                        frames = audio_rx.borrow_and_update().clone();
                         continue;
                     };
                     tokio::select! {
-                        changed = audio.changed() => {
+                        changed = audio_rx.changed() => {
                             if changed.is_err() {
                                 break;
                             }
                             debug!("The audio capture changed");
-                            frames = audio.borrow_and_update().clone();
+                            frames = audio_rx.borrow_and_update().clone();
                         }
                         frame = current.recv_async() => match frame {
                             Ok(frame) => {
-                                audio_track
+                                audio_rx_track
                                     .write_sample(
-                                        audio_ssrc,
+                                        audio_rx_ssrc,
                                         payload_type,
                                         &Sample {
                                             data: frame.bytes,
@@ -400,7 +400,7 @@ impl WebrtcSession {
                 Result::<()>::Ok(())
             });
 
-        session.audio_sender = audio_sender.ok().map(|task| task.abort_handle());
+        session.audio_rx_sender = audio_rx_sender.ok().map(|task| task.abort_handle());
         debug!("Audio track created");
 
         // Wait for the offer to be pasted
@@ -458,9 +458,9 @@ impl Drop for WebrtcSession {
         // Stop the audio sender, also when it still waits for the connection
         // (stored permit: it may not be waiting yet).
         self.connected.store(false, Ordering::SeqCst);
-        self.audio_start.notify_one();
-        if let Some(audio_sender) = self.audio_sender.take() {
-            audio_sender.abort();
+        self.audio_rx_start.notify_one();
+        if let Some(audio_rx_sender) = self.audio_rx_sender.take() {
+            audio_rx_sender.abort();
         }
         self.voice.lock().abort_all();
         self.ended.notify_one();
@@ -521,12 +521,12 @@ mod tests {
             client,
             statuses: watch::channel(SubsystemStatuses::default()).1,
             transceiver: watch::channel(Some(transceiver.clone())).1,
-            audio: watch::channel(None).1,
+            audio_rx: watch::channel(None).1,
             voice: watch::channel(None).1,
-            output_wanted: Arc::default(),
+            audio_tx_wanted: Arc::default(),
         };
         let new_handler = || SessionEventHandler {
-            audio_start: Arc::default(),
+            audio_rx_start: Arc::default(),
             connected: Arc::new(AtomicBool::new(true)),
             gathering_complete: Arc::default(),
             ended: Arc::default(),

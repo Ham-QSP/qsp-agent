@@ -25,8 +25,8 @@ mod webrtc;
 
 use crate::audio::{AudioSink, AudioSource};
 use crate::configuration::{Configuration, TracingLogLevel};
-use crate::hardware::audio_device::AudioSession;
-use crate::hardware::audio_output::AudioOutput;
+use crate::hardware::audio_rx::AudioRx;
+use crate::hardware::audio_tx::AudioTx;
 use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_manager::{
     Recovery, RigPort, TransceiverManager, PORT_WAIT, RELEASE_WAIT,
@@ -34,7 +34,7 @@ use crate::hardware::transceiver::transceiver_manager::{
 use crate::on_demand::OnDemand;
 use crate::signaling::signaling_server_manager::{IrrecoverableError, SignalingServerManager};
 use crate::webrtc::webrtc_session_manager::{
-    AudioOutputResource, AudioResource, TransceiverResource, WebrtcSessionManager,
+    AudioRxResource, AudioTxResource, TransceiverResource, WebrtcSessionManager,
 };
 use anyhow::anyhow;
 use clap::Parser;
@@ -330,23 +330,23 @@ fn on_demand_resources(
     config: &Configuration,
     band_memory: Arc<BandMemory>,
     port: Arc<RigPort>,
-) -> (AudioResource, AudioOutputResource, TransceiverResource) {
+) -> (AudioRxResource, AudioTxResource, TransceiverResource) {
     let rig_idle_delay = Duration::from_secs(config.transceiver.idle_delay_seconds);
-    let audio_idle_delay = Duration::from_secs(config.transceiver.audio.idle_delay_seconds);
+    let audio_rx_idle_delay = Duration::from_secs(config.transceiver.audio.idle_delay_seconds);
     let transceiver = rig_resource(config, rig_idle_delay, band_memory, port);
-    let audio_configuration = config.transceiver.audio.clone();
-    let audio = OnDemand::new(
+    let audio_rx_configuration = config.transceiver.audio.clone();
+    let audio_rx = OnDemand::new(
         "Audio capture",
-        move || Ok(Box::new(AudioSession::new(&audio_configuration)?) as Box<dyn AudioSource>),
-        audio_idle_delay,
+        move || Ok(Box::new(AudioRx::new(&audio_rx_configuration)?) as Box<dyn AudioSource>),
+        audio_rx_idle_delay,
     );
-    let output_configuration = config.transceiver.audio.clone();
-    let output = OnDemand::new(
+    let audio_tx_configuration = config.transceiver.audio.clone();
+    let audio_tx = OnDemand::new(
         "Audio output",
-        move || Ok(Box::new(AudioOutput::new(&output_configuration)?) as Box<dyn AudioSink>),
+        move || Ok(Box::new(AudioTx::new(&audio_tx_configuration)?) as Box<dyn AudioSink>),
         Duration::ZERO,
     );
-    (audio, output, transceiver)
+    (audio_rx, audio_tx, transceiver)
 }
 
 /// The rig: connected, and powered on with `autoPower`, for the first client; powered off, with `autoPower`, then
@@ -455,10 +455,10 @@ async fn start_server(config: Configuration, band_memory: Arc<BandMemory>) -> St
         return Stop::Signal(name);
     }
 
-    let (audio, output, transceiver) = on_demand_resources(&config, band_memory, port);
+    let (audio_rx, audio_tx, transceiver) = on_demand_resources(&config, band_memory, port);
     let webrtc_session_manager = Arc::new(WebrtcSessionManager::new(
-        audio,
-        output,
+        audio_rx,
+        audio_tx,
         transceiver.clone(),
         config.transceiver.auto_power,
     ));
@@ -564,12 +564,12 @@ mod resources_tests {
     #[tokio::test]
     async fn nothing_is_open_until_a_client_needs_it_and_the_rig_opens_from_the_configuration() {
         let _guard = hamlib_test_guard().await;
-        let (audio, output, transceiver) = on_demand_resources(
+        let (audio_rx, audio_tx, transceiver) = on_demand_resources(
             &configuration("model = 1\nidleDelaySeconds = 0"),
             Arc::new(BandMemory::in_memory()),
             Arc::default(),
         );
-        assert!(!audio.is_open() && !output.is_open() && !transceiver.is_open());
+        assert!(!audio_rx.is_open() && !audio_tx.is_open() && !transceiver.is_open());
 
         let lease = transceiver.acquire().expect("the dummy rig opens");
         assert!(transceiver.is_open());

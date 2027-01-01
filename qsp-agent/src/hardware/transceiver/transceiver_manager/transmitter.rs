@@ -1088,8 +1088,8 @@ impl TransceiverManager {
         }
 
         // A tuning has no voice, and needs no output. One just opened that has not played anything yet is none.
-        let output = voice.filter(|output| output.plays());
-        if output.is_none() && activity == Activity::Transmit {
+        let audio_tx = voice.filter(|audio_tx| audio_tx.plays());
+        if audio_tx.is_none() && activity == Activity::Transmit {
             return self.refuse(client, TransmitEnd::NoAudio);
         }
 
@@ -1106,8 +1106,8 @@ impl TransceiverManager {
             return self.refuse(client, TransmitEnd::Frequency);
         }
         // Nobody is on the air: whatever is left there is nobody's
-        if let Some(output) = &output {
-            output.clear();
+        if let Some(audio_tx) = &audio_tx {
+            audio_tx.clear();
         }
         self.transmitter.voice.wait_for_the_tail();
         // After the tail: from here on, an error of the card finds nothing left of that voice in it
@@ -1134,8 +1134,8 @@ impl TransceiverManager {
             let mut receivers = self.update_receivers();
             let tell = self.transmitter.keyed(client, activity, ordered.is_ok())?;
             // Before the client is told: from then on it is heard
-            if let (Activity::Transmit, Some(output)) = (activity, output) {
-                self.transmitter.voice.open(client, output);
+            if let (Activity::Transmit, Some(audio_tx)) = (activity, audio_tx) {
+                self.transmitter.voice.open(client, audio_tx);
             }
             if tell {
                 send_parameter(&mut receivers, None, self.transmitter.status(None));

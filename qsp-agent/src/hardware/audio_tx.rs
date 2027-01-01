@@ -30,8 +30,8 @@ use tracing::{debug, info, warn};
 use crate::audio::playout::{Playout, SAMPLE_RATE};
 use crate::audio::{AudioSink, SHORTEST_TAIL};
 use crate::configuration::Audio;
-use crate::hardware::audio_device::device_id;
 use crate::hardware::audio_io::{capture_buffer_sizes, find_named};
+use crate::hardware::audio_rx::device_id;
 
 /// The sample formats that can be played, the preferred one first.
 const FORMATS: [SampleFormat; 4] = [
@@ -59,13 +59,13 @@ const LONGEST_TAIL: Duration = Duration::from_millis(500);
 const LOUDEST: f32 = 1.0 - f32::EPSILON;
 
 /// The output of the voice: it stops when it is dropped.
-pub struct AudioOutput {
+pub struct AudioTx {
     _stream: Mutex<Stream>,
     player: Arc<Mutex<Player>>,
     monitor: Arc<PlaybackMonitor>,
 }
 
-impl AudioSink for AudioOutput {
+impl AudioSink for AudioTx {
     fn push(&self, samples: &[f32]) {
         lock(&self.player).playout.push(samples);
     }
@@ -92,7 +92,7 @@ impl AudioSink for AudioOutput {
     }
 }
 
-impl Drop for AudioOutput {
+impl Drop for AudioTx {
     fn drop(&mut self) {
         self.log_untold_errors(Duration::ZERO);
     }
@@ -103,7 +103,7 @@ fn lock(player: &Mutex<Player>) -> MutexGuard<'_, Player> {
     player.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl AudioOutput {
+impl AudioTx {
     fn log_untold_errors(&self, every: Duration) {
         if let Some(count) = self.monitor.untold_errors(every, Instant::now()) {
             warn!("{count} more errors occurred on the audio output");
@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn the_output_is_opened_as_the_card_takes_it() {
+    fn the_audio_tx_is_opened_as_the_card_takes_it() {
         use SampleFormat::{F32, F64, I16, I24, U8};
         // A `plughw` device takes everything
         let everything = [1, 2, 6]

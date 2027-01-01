@@ -774,7 +774,7 @@ mod server_tests {
     #[tokio::test]
     async fn a_client_has_the_right_to_transmit_only_when_the_server_gives_it() {
         let _guard = hamlib_test_guard().await;
-        let sessions = Arc::new(WebrtcSessionManager::with_audio(
+        let sessions = Arc::new(WebrtcSessionManager::with_audio_rx(
             Default::default(),
             dummy_transceiver(),
         ));
@@ -986,7 +986,7 @@ mod server_tests {
             "#
         ))
         .expect("valid test configuration");
-        let webrtc = Arc::new(WebrtcSessionManager::with_audio(
+        let webrtc = Arc::new(WebrtcSessionManager::with_audio_rx(
             Default::default(),
             dummy_transceiver(),
         ));

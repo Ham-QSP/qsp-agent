@@ -126,12 +126,12 @@ mod tests {
 
     #[test]
     fn every_subscriber_gets_every_frame() {
-        let audio = AudioBroadcast::default();
-        let first = audio.subscribe();
-        let second = audio.subscribe();
+        let audio_rx = AudioBroadcast::default();
+        let first = audio_rx.subscribe();
+        let second = audio_rx.subscribe();
 
-        audio.send(frame(1));
-        audio.send(frame(2));
+        audio_rx.send(frame(1));
+        audio_rx.send(frame(2));
 
         assert_eq!(values(&first), [1, 2]);
         assert_eq!(values(&second), [1, 2]);
@@ -139,12 +139,12 @@ mod tests {
 
     #[test]
     fn a_late_subscriber_misses_frames_without_delaying_the_others() {
-        let audio = AudioBroadcast::default();
-        let late = audio.subscribe();
-        let on_time = audio.subscribe();
+        let audio_rx = AudioBroadcast::default();
+        let late = audio_rx.subscribe();
+        let on_time = audio_rx.subscribe();
 
         for value in 0..SUBSCRIBER_FRAMES as u8 + 2 {
-            audio.send(frame(value));
+            audio_rx.send(frame(value));
             assert_eq!(values(&on_time), [value]);
         }
 
@@ -156,13 +156,13 @@ mod tests {
 
     #[test]
     fn a_dropped_subscriber_is_forgotten() {
-        let audio = AudioBroadcast::default();
-        drop(audio.subscribe());
-        let kept = audio.subscribe();
+        let audio_rx = AudioBroadcast::default();
+        drop(audio_rx.subscribe());
+        let kept = audio_rx.subscribe();
 
-        audio.send(frame(1));
+        audio_rx.send(frame(1));
 
-        assert_eq!(audio.subscribers.lock().unwrap().len(), 1);
+        assert_eq!(audio_rx.subscribers.lock().unwrap().len(), 1);
         assert_eq!(values(&kept), [1]);
     }
 }

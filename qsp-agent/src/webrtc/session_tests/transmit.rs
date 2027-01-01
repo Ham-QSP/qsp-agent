@@ -253,7 +253,7 @@ async fn a_client_allowed_changes_the_transmit_settings_and_everyone_sees_them()
 async fn a_client_that_leaves_is_cut() {
     let _guard = hamlib_test_guard().await;
     let (transceiver, _, _state) = rig();
-    let manager = Arc::new(WebrtcSessionManager::with_audio(
+    let manager = Arc::new(WebrtcSessionManager::with_audio_rx(
         Default::default(),
         transceiver.clone(),
     ));
