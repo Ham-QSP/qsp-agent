@@ -181,6 +181,18 @@ default, with a warning in the log):
   mode and filter of each band in `band-memory.json`, in `stateDirectory`, written when the rig closes and when the
   agent stops (SIGTERM, SIGINT). Default: `auto`
 
+#### `[transceiver.functions]`
+
+Functions of the rig that QSP offers. The section is optional.
+
+- `enableCompressor`: the speech compressor and its level. Default: `true`
+- `enableSquelch`: the squelch level. Default: `true`
+
+With `false`, the clients do not see the function and the agent refuses their commands for it. `true` adds nothing to a
+rig that lacks the function. The agent leaves the setting of the rig as it is: a squelch closed on the rig stays closed,
+and a compressor that is on stays on. Any other value or key in this section stops the agent at its start. Restart the
+agent after a change.
+
 #### `[transceiver.port]`
 
 This section is passed directly to Hamlib configuration tokens. Typical values
