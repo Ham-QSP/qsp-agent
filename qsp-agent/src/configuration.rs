@@ -141,6 +141,28 @@ pub struct Transceiver {
     /// Transmits in the data mode of the voice mode (LSB-D for LSB), which the clients do not see.
     #[serde(rename = "overrideWithDataMode", default)]
     pub override_with_data_mode: bool,
+    #[serde(default)]
+    pub functions: Functions,
+}
+
+/// The functions of the rig that QSP offers when the rig has them; `false` takes one out. An unknown key is refused: a
+/// function thought to be disabled would stay on.
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(default, deny_unknown_fields)]
+pub struct Functions {
+    #[serde(rename = "enableCompressor")]
+    pub compressor: bool,
+    #[serde(rename = "enableSquelch")]
+    pub squelch: bool,
+}
+
+impl Default for Functions {
+    fn default() -> Self {
+        Self {
+            compressor: true,
+            squelch: true,
+        }
+    }
 }
 
 const TRANSMIT_TIME_LIMIT_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 10..=900;
@@ -431,6 +453,51 @@ mod tests {
             assert!(error.contains("transmitTimeLimitSeconds"), "{error}");
             assert!(error.contains("10") && error.contains("900"), "{error}");
         }
+    }
+
+    #[test]
+    fn the_functions_are_enabled_unless_the_configuration_disables_them() {
+        let enabled = |extra: &str| {
+            let functions = transceiver(extra).functions;
+            (functions.compressor, functions.squelch)
+        };
+        assert_eq!(enabled(""), (true, true));
+        assert_eq!(enabled("[functions]"), (true, true));
+        assert_eq!(
+            enabled("[functions]\nenableCompressor = false"),
+            (false, true)
+        );
+        assert_eq!(enabled("[functions]\nenableSquelch = false"), (true, false));
+    }
+
+    #[test]
+    fn a_wrong_value_or_an_unknown_key_of_the_functions_is_refused_with_the_key() {
+        for (key, value) in [("enableSquelch", "\"no\""), ("enableSquelsh", "false")] {
+            let error = load(&format!(
+                "serverUrl = \"https://qspradio.top\"\n[transceiver.functions]\n{key} = {value}"
+            ))
+            .unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
+    }
+
+    /// Once their line is uncommented.
+    #[test]
+    fn the_packaged_configuration_shows_the_functions_in_their_section() {
+        let packaged = include_str!("../../package/config.toml");
+        let read = |text: &str| {
+            let functions = toml::from_str::<Configuration>(text)
+                .unwrap()
+                .transceiver
+                .functions;
+            (functions.compressor, functions.squelch)
+        };
+        assert_eq!(read(packaged), (true, true));
+
+        let uncommented = packaged
+            .replace("#enableCompressor = true", "enableCompressor = false")
+            .replace("#enableSquelch = true", "enableSquelch = false");
+        assert_eq!(read(&uncommented), (false, false));
     }
 
     #[test]

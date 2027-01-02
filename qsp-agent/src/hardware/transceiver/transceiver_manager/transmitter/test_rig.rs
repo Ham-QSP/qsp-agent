@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>
 //! The dummy rig as the tests of the parent modules drive it.
 
 use super::{Hamlib, Keying, Supervision, TransceiverManager, TransmitSetup, TUNER_TUNING};
-use crate::configuration::Configuration;
+use crate::configuration::{Configuration, Functions};
 use crate::hardware::transceiver::band::BandMemory;
 use crate::hardware::transceiver::transceiver_state::{TransceiverBand, TransceiverMode};
 use crate::webrtc::session_tests::TemporaryState;
@@ -305,6 +305,24 @@ pub fn rig_with_override(
     manager.rig().set_freq(0, 3_650_000.0);
     manager.rig().set_mode(0, "LSB").unwrap();
     manager.full_state_update().unwrap();
+    (manager, script, state)
+}
+
+/// `rig`, with these functions in its configuration.
+pub fn rig_with_functions(
+    functions: Functions,
+) -> (Arc<TransceiverManager>, Arc<Script>, TemporaryState) {
+    let state = TemporaryState::new();
+    let script = script(&state);
+    let mut configuration = configuration(state.path(), 1);
+    configuration.transceiver.functions = functions;
+    let manager = TransceiverManager::open(
+        configuration,
+        script.band_memory.clone(),
+        setup(&script, LONG),
+        None,
+    )
+    .expect("the dummy rig opens");
     (manager, script, state)
 }
 

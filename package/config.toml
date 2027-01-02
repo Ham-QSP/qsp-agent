@@ -124,6 +124,18 @@ syncTime = true
 #overrideWithDataMode = false
 
 ###############################################################################
+# Functions of the rig that QSP offers, all of them by default. `false` hides the
+# function from the clients and refuses their commands for it; `true` adds nothing
+# to a rig that lacks it. The agent leaves the setting of the rig as it is: a
+# squelch closed on the rig stays closed, and a compressor that is on stays on.
+# Restart the agent after a change.
+[transceiver.functions]
+# The speech compressor and its level
+#enableCompressor = true
+# The squelch level
+#enableSquelch = true
+
+###############################################################################
 # Transceiver connection parameters. This parameters depends of your
 # transceiver model and connection type
 # These parameters are directly hamlib configuration
